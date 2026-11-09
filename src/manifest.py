@@ -55,6 +55,7 @@ class SegmentRow:
     clock_start: str = ""        # 画面内置时间，起点
     clock_end: str = ""          # 画面内置时间，终点
     ts_offset: float = -1.0      # 段文件时间戳基准（画面时间当天秒）；<0 表示用实际起点
+    pts_start: float = -1.0      # 实际写入文件的首帧 PTS 基准（keep_pts 时=ts_base，否则=0）；<0 表示旧清单未记录
 
     def to_csv_row(self) -> list:
         return [

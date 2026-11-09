@@ -55,9 +55,14 @@ def verify_job(job_dir: str, tol_frames: float = 1.5) -> dict:
         total_packets += max(0, packets)
         expect_dur = float(seg.get("duration", 0.0))
         expect_start = float(seg.get("actual_start", 0.0))
-        # 按画面时间切分时，段文件时间戳写的是画面时间（ts_offset），不是源内 PTS
+        # 首帧 PTS 期望以清单记录的「实际写入基准」为准（pts_start）；
+        # 旧清单没有该字段时回退：ts_offset>=0 按画面时间，否则按源内 PTS（均为旧行为）
         ts_offset = float(seg.get("ts_offset", -1.0))
-        expect_pts = ts_offset if ts_offset >= 0 else expect_start
+        pts_start = float(seg.get("pts_start", -1.0))
+        if pts_start >= 0:
+            expect_pts = pts_start
+        else:
+            expect_pts = ts_offset if ts_offset >= 0 else expect_start
 
         if abs(info.duration - expect_dur) > frame + 0.08:
             issues.append(f"段 {idx} 时长 {info.duration:.3f}s ≠ 清单 {expect_dur:.3f}s")

@@ -44,6 +44,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="只切段 / 只抽帧 / 都做")
     p.add_argument("--task-dir", default="",
                    help="复用已有任务目录（配合 --only frames，只补抽帧不重切）")
+    p.add_argument("--keep-pts", action="store_true",
+                   help="段文件保留画面时间轴（start_time=当天秒）；默认关闭，时间轴从 0 开始")
     p.add_argument("--check", action="store_true", help="只预演：打印张数、策略与输出位置")
     p.add_argument("--json", action="store_true", help="结束时输出 JSON 摘要")
     p.add_argument("--quiet", action="store_true", help="不打印过程日志")
@@ -97,6 +99,8 @@ def _apply_args(s, args) -> None:
     if args.retries is not None:
         s.frame_retries = max(0, min(3, args.retries))
     s.extract_frames = args.only != "segment"
+    if args.keep_pts:
+        s.keep_pts = True
 
 
 def _check(files: list[str], ranges_text: str, s) -> int:

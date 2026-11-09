@@ -397,6 +397,8 @@ class JobWorker(QThread):
                 mode=stats.mode,
                 policy=stats.policy,
                 ts_offset=round(seg.ts_base, 3) if seg.ts_offset >= 0 else -1.0,
+                pts_start=(round(seg.ts_base, 3) if seg.ts_offset >= 0
+                           else round(seg.start, 3)) if s.keep_pts else 0.0,
             )
             fallback_end = segs[seg.idx].target_start if seg.idx < len(segs) else info.duration
             r.target_end = round(seg.target_end or fallback_end, 3)
@@ -651,7 +653,7 @@ class JobWorker(QThread):
             log_path = os.path.join(log_dir, f"seg_{seg.idx:04d}_ffmpeg.log")
             rc, err = run_segment(
                 info, seg, out_path, os.path.splitext(out_path)[1].lstrip("."), s,
-                absolute_ts=True, cancel=self._cancel, log_path=log_path,
+                absolute_ts=s.keep_pts, cancel=self._cancel, log_path=log_path,
                 precision=precision,
             )
             if rc == -2 or self.cancelled:
@@ -663,10 +665,12 @@ class JobWorker(QThread):
                 return r
             update_row_from_file(r, out_path)
             r.status = "done"
-            # 按画面时间切分时段文件时间戳是「画面时间」而非源内 PTS，校验要对齐时间戳基准
-            expect_pts = seg.ts_base if seg.ts_offset >= 0 else seg.start
+            # 校验首帧 PTS 要按实际写入的时间轴：keep_pts=True 时是画面时间当天秒，
+            # False 时段文件从 0 开始（兼容性最好）
+            expect_pts = (seg.ts_base if seg.ts_offset >= 0 else seg.start) \
+                if s.keep_pts else 0.0
             check = verify_segment(out_path, expect_pts, seg.dur, info.fps_float,
-                                   absolute_ts=True) if s.verify_after else {
+                                   absolute_ts=s.keep_pts) if s.verify_after else {
                 "ok": True, "packets": -1, "notes": ""}
             r.packets = check.get("packets", -1)
             r.verify_ok = int(bool(check.get("ok")))

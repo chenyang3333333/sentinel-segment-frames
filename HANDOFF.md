@@ -144,8 +144,8 @@
 
 > 2026-11-09 已全量清理（10.9GB → 963MB）：`_probe\`、`build\`、`dist_next\`、`dist\_stage1\` 与 7 个 `dist\哨兵分段抽帧_旧_*` 备份均已删除；基线 csv 迁至 `tests\baseline_p0\`（16 个，48KB，供回归对照）。
 
-- `dist\哨兵分段抽帧\` 553MB（2026-11-09 重打，含界面美化）：分发版 `哨兵分段抽帧.exe`。**onedir 模式，必须整个文件夹一起拷贝**，单独拿 exe 会在目标机报缺 `_internal`；ffmpeg、OCR 模型都在 `_internal\` 里。
-- `dist\哨兵分段抽帧_v1.0.0_win64_20261109.zip` 230MB：上述目录的分发压缩包（376 文件，zipfile.testzip 通过），直接发给别的电脑解压即用。
+- `dist\哨兵分段抽帧\` 553MB（2026-11-09 v1.0.1 重打，含界面美化与时间轴修复）：分发版 `哨兵分段抽帧.exe`。**onedir 模式，必须整个文件夹一起拷贝**，单独拿 exe 会在目标机报缺 `_internal`；ffmpeg、OCR 模型都在 `_internal\` 里。
+- `dist\哨兵分段抽帧_v1.0.1_win64_20261109.zip`（v1.0.0 已删，段文件时间轴修复版）：上述目录的分发压缩包（376 文件，zipfile.testzip 通过），直接发给别的电脑解压即用。
 - `third_party\ffmpeg\` 181MB：必需的 ffmpeg/ffprobe 与运行库。
 - `output\`：默认输出根目录。
 - `config\settings.json`：参数持久化。
@@ -158,9 +158,17 @@
 - 拿到仓库后要跑起来还需：`pip install -r requirements.txt`，并把 `third_party\ffmpeg\`（ffmpeg.exe/ffprobe.exe + 运行库）放回原位，否则切段与读画面时间不可用。
 - 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（62 项）。
 
-## 已知问题 / 待确认
+## 已修复：段文件「电影和电视」打不开（2026-11-09）
 
-- **段文件时间戳起点过大**：`src\segmenter.py` 默认 `absolute_ts=True`，写 `-output_ts_offset <画面时间当天秒>`，实测 3s 段 `start_time=64998.000`（即 18:03:18）。
-  - 已验证：文件本身完好（ffmpeg 全解码无错、1920×1536 h264 High/yuv420p、90 帧、3.000s），Windows Media Foundation（QtMultimedia）能解析时长并正常推进播放（33ms→2066ms），首末帧水印 18:03:18 / 18:03:20 正确。
-  - 风险：部分播放器（Windows 旧版播放器、手机相册、剪辑软件）对超大 start_time 兼容差，表现为黑屏/打不开。
-  - 待定方案：改为默认时间轴从 0 开始（`absolute_ts=False`），画面时间只保留在文件名、清单与烧录水印里；若要改，需同步调整 `src\verify.py`（`expect_pts` 用 ts_offset 的逻辑）、`worker.py` 的两处 `absolute_ts=True` 与 `manifest` 的 ts_offset 记录。
+- 根因：段文件写 `-output_ts_offset <画面时间当天秒>`，`start_time=64998s`（18:03:18），
+  Windows「电影和电视」等播放器对超大 start_time 兼容差，表现为黑屏/打不开。
+- 修复：新增 `Settings.keep_pts`（**默认 False**，段文件时间轴从 0 开始），界面「输出」页有勾选框
+  「段文件保留画面时间轴（部分播放器打不开，默认关闭）」，CLI 对应 `--keep-pts`。
+- 改动：`src/config.py`（字段）、`src/worker.py`（`absolute_ts=s.keep_pts` + 校验期望 PTS）、
+  `src/manifest.py`（`SegmentRow.pts_start` 记录实际写入基准）、`src/verify.py`（优先 pts_start，
+  旧清单无该字段回退 ts_offset→actual_start，向后兼容）、`src/ui/main_window.py`、`src/cli.py`。
+- 验证：默认切段 start_time=0.066s、时长 3.000s、独立校验通过；`--keep-pts` 切段
+  start_time=64998s、独立校验通过；模拟无 pts_start 的旧清单校验通过；62 项单测通过；
+  打包版 `--selftest` 全 OK 且实切 start_time=0.066s。
+- 注意：**修复前切好的段仍是旧时间轴**，要么重切，要么用 PotPlayer/ffmpeg 播放；
+  画面时间不受影响（文件名、清单、烧录水印都在）。

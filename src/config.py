@@ -41,6 +41,8 @@ class Settings:
     preset: str = "medium"
     base_wallclock: str = ""              # 视频 0 点对应的墙钟时间，可空
     verify_after: bool = True
+    keep_pts: bool = False                # 段文件保留画面时间轴（start_time=当天秒）；
+                                          # 关闭时时间轴从 0 开始（播放器兼容性最好）
     # 界面
     dark: bool = True
     window_w: int = 1440

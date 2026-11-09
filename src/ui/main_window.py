@@ -603,7 +603,14 @@ class MainWindow(QMainWindow):
         self.ck_verify = QCheckBox("每段落盘后自动校验时长、帧数与首帧时间戳")
         self.ck_verify.setChecked(True)
         g.addWidget(self.ck_verify, 5, 0, 1, 2)
-        g.setRowStretch(6, 1)
+
+        self.ck_keep_pts = QCheckBox("段文件保留画面时间轴（部分播放器打不开，默认关闭）")
+        self.ck_keep_pts.setToolTip(
+            "打开后段文件时间戳从当天秒数开始（如 18:03:18），在本软件里播放时\n"
+            "进度条直接对应画面时间；但「电影和电视」等播放器可能打不开。\n"
+            "关闭（默认）时段文件从 00:00 开始，任何播放器都能正常播放。")
+        g.addWidget(self.ck_keep_pts, 6, 0, 1, 2)
+        g.setRowStretch(7, 1)
         return w
 
     # ------------------------------------------------------------ 设置同步
@@ -627,6 +634,7 @@ class MainWindow(QMainWindow):
         self.cmb_preset.setCurrentText(s.preset)
         self.ed_wallclock.setText(s.base_wallclock)
         self.ck_verify.setChecked(s.verify_after)
+        self.ck_keep_pts.setChecked(s.keep_pts)
         self._schedule_replan()
 
     def collect_settings(self) -> Settings:
@@ -654,6 +662,7 @@ class MainWindow(QMainWindow):
         s.preset = self.cmb_preset.currentText()
         s.base_wallclock = self.ed_wallclock.text().strip()
         s.verify_after = self.ck_verify.isChecked()
+        s.keep_pts = self.ck_keep_pts.isChecked()
         s.window_w, s.window_h = self.width(), self.height()
         return s
 
