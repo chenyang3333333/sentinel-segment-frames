@@ -149,3 +149,18 @@
 - `third_party\ffmpeg\` 181MB：必需的 ffmpeg/ffprobe 与运行库。
 - `output\`：默认输出根目录。
 - `config\settings.json`：参数持久化。
+
+## 版本管理（本地 git）
+
+- 2026-11-09 初始化：`git init`，首次提交 `e6bacd1`（53 个文件），仓库身份 repo 级配置为 `sentinel-dev <sentinel@localhost>`，未配置远程。
+- 纳入版本库：`main.py`、`src\`、`tests\`（含 `tests\baseline_p0\` 16 个回归基线）、`sentinel.spec`、`requirements.txt`、`README.md`、`HANDOFF.md`、`.gitignore`、`打包.bat`、三个启动脚本。
+- 不入库（见 `.gitignore`）：`dist\`、`build\`、`_probe\`、`output\`、`logs\`、`third_party\`（181MB 二进制）、`config\settings.json`、`config\_ui\`、`config\clock_cache.json`、`.workbuddy\`、`.stfolder\`。
+- 拿到仓库后要跑起来还需：`pip install -r requirements.txt`，并把 `third_party\ffmpeg\`（ffmpeg.exe/ffprobe.exe + 运行库）放回原位，否则切段与读画面时间不可用。
+- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（62 项）。
+
+## 已知问题 / 待确认
+
+- **段文件时间戳起点过大**：`src\segmenter.py` 默认 `absolute_ts=True`，写 `-output_ts_offset <画面时间当天秒>`，实测 3s 段 `start_time=64998.000`（即 18:03:18）。
+  - 已验证：文件本身完好（ffmpeg 全解码无错、1920×1536 h264 High/yuv420p、90 帧、3.000s），Windows Media Foundation（QtMultimedia）能解析时长并正常推进播放（33ms→2066ms），首末帧水印 18:03:18 / 18:03:20 正确。
+  - 风险：部分播放器（Windows 旧版播放器、手机相册、剪辑软件）对超大 start_time 兼容差，表现为黑屏/打不开。
+  - 待定方案：改为默认时间轴从 0 开始（`absolute_ts=False`），画面时间只保留在文件名、清单与烧录水印里；若要改，需同步调整 `src\verify.py`（`expect_pts` 用 ts_offset 的逻辑）、`worker.py` 的两处 `absolute_ts=True` 与 `manifest` 的 ts_offset 记录。
