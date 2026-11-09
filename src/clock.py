@@ -1,0 +1,595 @@
+"""画面内置时间（OSD 烧录时码）的识别与锚定。
+
+监控 / 行车记录仪通常把日期时间烧在画面角上，这是唯一可信的真实时间来源
+（文件的 PTS 只是容器时间轴，跟墙钟没有直接关系）。本模块负责：
+
+    1. 从视频开头连续解码若干帧，OCR 读出画面上的「YYYY-MM-DD HH:MM:SS」；
+    2. 找到 OSD 秒数真正跳变的那一帧，从而把「画面时间」与「视频 PTS」
+       锚定到 1 帧精度（OSD 只显示到秒，直接拿首帧相减会有 ±1s 误差）；
+    3. 在视频中段、尾段抽样交叉校验，发现中途跳变就报告。
+
+锚定后：   画面时间(epoch) = PTS + offset
+反向映射： 目标 PTS = 目标画面时间 - offset
+
+识别结果按「路径 + 大小 + 修改时间」缓存，重复选同一个视频不再重算。
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import os
+import re
+import subprocess
+import threading
+from dataclasses import asdict, dataclass, field
+
+from .ffmpeg_bin import ffmpeg_path
+from .paths import config_dir, long_path
+
+_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_CACHE_NAME = "clock_cache.json"
+
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_PTS_RE = re.compile(r"pts_time:\s*(-?[\d.]+)")
+
+# 常见的 OCR 误识替换：下划线/全角/中文标点 → 标准符号
+_FIX = {
+    "：": ":", "；": ";", "，": ",", "。": ".", "．": ".",
+    "—": "-", "–": "-", "－": "-", "＿": "_", "｜": "|",
+    "／": "/", "　": " ",
+}
+_DT_RE = re.compile(r"(\d{4})\s*[-_/.]\s*(\d{1,2})\s*[-_/.]\s*(\d{1,2})")
+_HMS_RE = re.compile(r"(\d{1,2})\s*:\s*(\d{1,2})(?:\s*:\s*(\d{1,2}))?")
+
+
+@dataclass
+class ClockAnchor:
+    """画面时间与视频 PTS 的锚定关系。"""
+    ok: bool = False
+    offset: float = 0.0                 # epoch 秒：画面时间 - PTS
+    first_osd: str = ""                 # 首帧 OSD 原文，如 2026-11-08 18:03:13
+    first_pts: float = 0.0
+    jump_pts: float = 0.0               # OSD 秒跳变那一帧的 PTS
+    jump_error: float = 0.0             # 锚定误差上限（秒）
+    message: str = ""
+    samples: list = field(default_factory=list)   # [(pts, 预测, 实测, 是否一致)]
+
+    # ---------- 换算 ----------
+    def osd_epoch_at(self, pts: float) -> float:
+        return self.offset + pts
+
+    def osd_text_at(self, pts: float, with_date: bool = True) -> str:
+        try:
+            value = _dt.datetime.fromtimestamp(self.osd_epoch_at(pts))
+        except (OverflowError, OSError, ValueError):
+            return "--:--:--"
+        return value.strftime("%Y-%m-%d %H:%M:%S" if with_date else "%H:%M:%S")
+
+    def pts_of_epoch(self, epoch: float) -> float:
+        return epoch - self.offset
+
+    def frame_of_epoch(self, epoch: float, fps: float) -> int:
+        """画面时间（epoch 秒）→ 该视频里的帧序号。
+
+        以「OSD 秒跳变帧」为基准换算：基准帧的画面时间正好是整数秒，所以任意
+        整秒与它的差都是 fps 的整数倍，round 不会产生浮点累积误差，也不会因为
+        各镜头 offset 的细微差别而各自偏一帧。未捕获秒跳变时退回 offset 换算。
+        """
+        if fps <= 0:
+            return -1
+        if self.jump_pts > 0:
+            base_frame = int(round(self.jump_pts * fps))
+            base_epoch = self.osd_epoch_at(self.jump_pts)   # 恰好是整秒
+            return base_frame + int(round((epoch - base_epoch) * fps))
+        return int(round(self.pts_of_epoch(epoch) * fps))
+
+    def osd_range_text(self, duration: float) -> str:
+        if not self.ok:
+            return ""
+        return f"{self.osd_text_at(0)} → {self.osd_text_at(duration)}"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ClockAnchor":
+        known = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in (data or {}).items() if k in known})
+
+
+# ---------------------------------------------------------------- OCR 引擎
+_ocr_lock = threading.Lock()
+_ocr_engine = None
+_ocr_failed = False
+
+
+def ocr_available() -> bool:
+    global _ocr_failed
+    if _ocr_engine is not None:
+        return True
+    if _ocr_failed:
+        return False
+    try:
+        import rapidocr_onnxruntime  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _engine():
+    """懒加载 RapidOCR（首次约 1.5s），失败只记一次。"""
+    global _ocr_engine, _ocr_failed
+    if _ocr_engine is not None:
+        return _ocr_engine
+    with _ocr_lock:
+        if _ocr_engine is not None:
+            return _ocr_engine
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            _ocr_engine = RapidOCR()
+        except Exception as exc:  # noqa: BLE001
+            _ocr_failed = True
+            raise RuntimeError(f"OCR 引擎不可用：{exc}") from exc
+    return _ocr_engine
+
+
+def _normalize(text: str) -> str:
+    out = str(text or "")
+    for src, dst in _FIX.items():
+        out = out.replace(src, dst)
+    return out.replace("_", "-").strip()
+
+
+def parse_osd_text(text: str) -> "_dt.datetime | None":
+    """从 OCR 文本里抽出日期时间。允许日期与时间之间没有空格。"""
+    s = _normalize(text)
+    m = _DT_RE.search(s)
+    if not m:
+        return None
+    try:
+        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    except ValueError:
+        return None
+    rest = s[m.end():]
+    hms = _HMS_RE.search(rest)
+    if not hms:
+        return None
+    try:
+        hour, minute = int(hms.group(1)), int(hms.group(2))
+        second = int(hms.group(3)) if hms.group(3) else 0
+    except ValueError:
+        return None
+    if not (1970 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31
+            and 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return None
+    try:
+        return _dt.datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        return None
+
+
+def _decode(png: bytes):
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return None
+    if not png:
+        return None
+    return cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+
+class _Ocr:
+    """一个视频对应一个实例：第一次全图检测定位时码框，之后只在框内做识别。
+
+    实测定位一次约 0.4s，框内纯识别 12~30ms，比反复全图检测快 50 倍。
+    """
+
+    def __init__(self) -> None:
+        self.engine = _engine()
+        self.roi: tuple[int, int, int, int] | None = None   # x0, y0, x1, y1（原图坐标）
+        self.size: tuple[int, int] | None = None
+
+    # ---- 内部 ----
+    @staticmethod
+    def _first_text(result) -> str:
+        """兼容两种返回：检测模式 [[box, text, score], ...]，纯识别 [(text, score), ...]。"""
+        if not result:
+            return ""
+        item = result[0]
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            return str(item[1]) if isinstance(item[0], (list, tuple)) else str(item[0])
+        return ""
+
+    def _detect(self, img) -> "tuple[int, int, int, int] | None":
+        import cv2
+        h, w = img.shape[:2]
+        top = img[: max(80, int(h * 0.22)), :]
+        scale = min(1.0, 1024.0 / max(1, w))
+        probe = (cv2.resize(top, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                 if scale < 1.0 else top)
+        try:
+            result, _ = self.engine(probe)
+        except Exception:  # noqa: BLE001
+            return None
+        for item in result or []:
+            box, text = item[0], item[1]
+            if parse_osd_text(text) is None:
+                continue
+            xs = [float(p[0]) / scale for p in box]
+            ys = [float(p[1]) / scale for p in box]
+            pad = 6
+            return (max(0, int(min(xs)) - pad), max(0, int(min(ys)) - pad),
+                    min(w, int(max(xs)) + pad), min(h, int(max(ys)) + pad))
+        return None
+
+    def _rec_in_roi(self, img) -> str:
+        import cv2
+        x0, y0, x1, y1 = self.roi  # type: ignore[misc]
+        sub = img[y0:y1, x0:x1]
+        if sub.size == 0:
+            return ""
+        scale = 48.0 / max(1, sub.shape[0])
+        sub = cv2.resize(sub, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        try:
+            result, _ = self.engine(sub, use_det=False, use_cls=False, use_rec=True)
+        except Exception:  # noqa: BLE001
+            return ""
+        return self._first_text(result)
+
+    # ---- 对外 ----
+    def read(self, png: bytes) -> "_dt.datetime | None":
+        img = _decode(png)
+        if img is None:
+            return None
+        shape = img.shape[:2]
+        if self.roi is not None and self.size == shape:
+            value = parse_osd_text(self._rec_in_roi(img))
+            if value is not None:
+                return value
+            self.roi = None                       # 位置失效，退回全图重新定位
+        roi = self._detect(img)
+        if roi is None:
+            return None
+        self.roi, self.size = roi, shape
+        value = parse_osd_text(self._rec_in_roi(img))
+        if value is None:                          # 识别失败时用检测结果兜底
+            try:
+                result, _ = self.engine(img[: max(80, int(shape[0] * 0.22)), :])
+            except Exception:  # noqa: BLE001
+                return None
+            for item in result or []:
+                value = parse_osd_text(item[1])
+                if value is not None:
+                    return value
+        return value
+
+
+# ---------------------------------------------------------------- 解码取帧
+def grab_head_frames(path: str, count: int = 48,
+                     timeout: float = 120.0) -> tuple[list[float], list[bytes]]:
+    """一次调用解出前 count 帧，返回 ([pts_time], [png_bytes])。
+
+    用 image2pipe + showinfo，帧序与 pts 一一对应（-fps_mode passthrough 不做重采样）。
+    """
+    cmd = [
+        ffmpeg_path(), "-hide_banner", "-nostdin", "-v", "info",
+        "-i", long_path(path),
+        "-frames:v", str(max(1, count)),
+        "-vf", "showinfo",
+        "-fps_mode", "passthrough",
+        "-f", "image2pipe", "-vcodec", "png", "-",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            creationflags=_CREATE_NO_WINDOW)
+    err_chunks: list[bytes] = []
+
+    def _drain() -> None:
+        try:
+            for chunk in proc.stderr:  # type: ignore[union-attr]
+                err_chunks.append(chunk)
+        except Exception:
+            pass
+
+    drain = threading.Thread(target=_drain, daemon=True)
+    drain.start()
+    data = proc.stdout.read() if proc.stdout else b""
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    drain.join(timeout=3)
+
+    stderr_text = b"".join(err_chunks).decode("utf-8", "replace")
+    pts = [float(v) for v in _PTS_RE.findall(stderr_text)]
+
+    frames: list[bytes] = []
+    pos = 0
+    while True:
+        start = data.find(_PNG_SIG, pos)
+        if start < 0:
+            break
+        end = data.find(_PNG_SIG, start + len(_PNG_SIG))
+        chunk = data[start:end] if end > 0 else data[start:]
+        frames.append(chunk)
+        if end < 0:
+            break
+        pos = end
+
+    n = min(len(frames), len(pts))
+    return pts[:n], frames[:n]
+
+
+def grab_frame_at(path: str, seconds: float, timeout: float = 60.0) -> tuple[float, bytes]:
+    """抽取指定时间附近的一帧，返回 (精确 pts, png)。用于交叉校验。"""
+    cmd = [
+        ffmpeg_path(), "-hide_banner", "-nostdin", "-v", "info",
+        "-ss", f"{max(0.0, seconds):.3f}", "-i", long_path(path),
+        "-copyts", "-frames:v", "1",
+        "-vf", "showinfo",
+        "-fps_mode", "passthrough",
+        "-f", "image2pipe", "-vcodec", "png", "-",
+    ]
+    cp = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                        creationflags=_CREATE_NO_WINDOW)
+    pts = [float(v) for v in _PTS_RE.findall(cp.stderr.decode("utf-8", "replace"))]
+    data = cp.stdout or b""
+    start = data.find(_PNG_SIG)
+    return (pts[0] if pts else seconds), (data[start:] if start >= 0 else b"")
+
+
+# ---------------------------------------------------------------- 锚定
+def _scan_for_jump(ocr: "_Ocr", pts: list[float], frames: list[bytes],
+                   base_dt: "_dt.datetime") -> tuple[int, int] | None:
+    """逐帧找 OSD 秒数跳变的位置，返回 (最后一帧旧值下标, 第一帧新值下标)。
+
+    单帧纯识别只要 10~30ms，逐帧扫一整个窗口也比二分 + 反复全图检测更快更稳。
+    """
+    known: dict[int, "_dt.datetime | None"] = {0: base_dt}
+
+    def _at(i: int) -> "_dt.datetime | None":
+        if i not in known:
+            known[i] = ocr.read(frames[i])
+        return known[i]
+
+    for idx in range(1, len(frames)):
+        value = _at(idx)
+        if value is not None and value != base_dt:
+            lo = idx - 1
+            while lo > 0 and _at(lo) != base_dt:
+                lo -= 1
+            return lo, idx
+    return None
+
+
+def read_clock(path: str, duration: float = 0.0, use_cache: bool = True) -> ClockAnchor:
+    """读画面内置时间并锚定到 PTS。失败返回 ok=False 的锚点，不抛异常。"""
+    if not ocr_available():
+        return ClockAnchor(ok=False, message="未安装 OCR 组件，无法读取画面时间")
+
+    key = _cache_key(path)
+    if use_cache:
+        cached = _load_cache().get(key)
+        if cached:
+            anchor = ClockAnchor.from_dict(cached)
+            if anchor.ok:
+                return anchor
+
+    try:
+        pts, frames = grab_head_frames(path, 48)
+    except Exception as exc:  # noqa: BLE001
+        return ClockAnchor(ok=False, message=f"解码首帧失败：{exc}")
+    if not frames:
+        return ClockAnchor(ok=False, message="未能解出画面帧")
+
+    try:
+        reader = _Ocr()
+    except RuntimeError as exc:
+        return ClockAnchor(ok=False, message=str(exc))
+
+    base = None
+    base_idx = -1
+    for i in range(min(len(frames), 12)):
+        base = reader.read(frames[i])
+        if base is not None:
+            base_idx = i
+            break
+    if base is None:
+        return ClockAnchor(ok=False, message="画面里未识别到时间水印")
+
+    first_pts = pts[base_idx] if base_idx < len(pts) else 0.0
+    anchor = ClockAnchor(ok=True, first_osd=base.strftime("%Y-%m-%d %H:%M:%S"),
+                         first_pts=first_pts)
+
+    jump = _scan_for_jump(reader, pts[base_idx:], frames[base_idx:], base)
+    if jump is None:
+        # 窗口内没抓到秒跳变：退化为按首帧锚定，误差最多 1 秒
+        anchor.offset = base.timestamp() - first_pts
+        anchor.jump_error = 1.0
+        anchor.message = "未捕获秒跳变，锚定精度约 1 秒"
+    else:
+        lo, hi = jump
+        p_old = pts[base_idx + lo]
+        p_new = pts[base_idx + hi]
+        boundary = base + _dt.timedelta(seconds=1)
+        anchor.offset = boundary.timestamp() - p_new
+        anchor.jump_pts = p_new
+        anchor.jump_error = max(0.0, p_new - p_old)
+        anchor.message = f"锚定于 {anchor.osd_text_at(p_new)}，误差 ±{anchor.jump_error * 1000:.0f}ms"
+
+    if duration > 1.0:
+        for ratio in (0.45, 0.85):
+            t = max(1.0, min(duration - 0.5, duration * ratio))
+            try:
+                p, png = grab_frame_at(path, t)
+                real = reader.read(png)
+            except Exception:  # noqa: BLE001
+                continue
+            if real is None:
+                continue
+            predicted = anchor.osd_text_at(p)
+            diff = abs((real.timestamp() - anchor.osd_epoch_at(p)))
+            anchor.samples.append([round(p, 3), predicted, real.strftime("%Y-%m-%d %H:%M:%S"),
+                                   int(diff <= 1.01)])
+            if diff > 1.01:
+                anchor.message += f"｜注意：{predicted} 处画面显示 {real.strftime('%H:%M:%S')}，时钟可能有跳变"
+
+    if use_cache and anchor.ok and not any(x[3] == 0 for x in anchor.samples):
+        _save_cache(key, anchor)
+    return anchor
+
+
+def clock_ranges_to_pts(ranges: list[tuple[float, float]], anchor: ClockAnchor,
+                        duration: float, fps: float = 0.0,
+                        ) -> tuple[list[tuple[float, float]], list[str], float,
+                                   list[tuple[float, float]]]:
+    """把用户输入的「画面时间」区间校准到内置时间，再映射成视频 PTS 区间。
+
+    两条硬规则：
+
+    1. **秒级四舍五入**：OSD 只有秒精度，用户看画面抄下来的时间也可能带小数或
+       偏半秒，起点/终点统一 round 到最近的整秒，四个镜头用同一套秒数。
+    2. **帧数固定**：段内帧数 n = round((止 - 起) × fps)，由秒数算出后不再随
+       各镜头各自的时间基准漂移；起点用「秒跳变帧」换算成帧序号，因此同一段在
+       四个镜头上帧数完全相同，不会有的多有的少。
+
+    返回 (PTS 区间列表, 提示信息, 当天零点 epoch, 校准后的秒级区间列表)。
+    后两项一一对应，用来给段文件/报表打「画面时间」时戳，避免再用 PTS 反推
+    （反推会带上不到一帧的锚定残差，四个镜头会各自差几毫秒）。
+    超出视频范围的区间会被裁剪并提示；完全落在范围外的直接丢弃。
+    """
+    notes: list[str] = []
+    pairs: list[tuple[float, float]] = []
+    if not anchor.ok or not ranges:
+        return [], notes, 0.0, pairs
+
+    start_epoch = anchor.osd_epoch_at(0.0)
+    try:
+        base_day = _dt.datetime.fromtimestamp(start_epoch).date()
+    except (OverflowError, OSError, ValueError):
+        return [], ["画面时间超出可处理范围"], 0.0, pairs
+    day0 = _dt.datetime.combine(base_day, _dt.time()).timestamp()
+
+    out: list[tuple[float, float]] = []
+    for begin, finish in ranges:
+        sb, sf = float(round(begin)), float(round(finish))
+        if abs(sb - begin) > 1e-6 or abs(sf - finish) > 1e-6:
+            notes.append(f"按内置时间校准：{_hms_frac(begin)}-{_hms_frac(finish)}"
+                         f" → {_hms(sb)}-{_hms(sf)}")
+        if sf - sb < 1.0:
+            notes.append(f"{_hms(sb)}-{_hms(sf)} 四舍五入到整秒后不足 1 秒，已跳过")
+            continue
+
+        if fps > 0:
+            frames = int(round((sf - sb) * fps))
+        else:
+            frames = int(round(sf - sb))
+        if frames < 1:
+            notes.append(f"{_hms(sb)}-{_hms(sf)} 算不出有效帧数，已跳过")
+            continue
+
+        ea = day0 + sb
+        # 视频跨零点时，用户填的 00:0x 会比视频起点「早一天」，这里补正
+        if ea < start_epoch - 43200.0:
+            ea += 86400.0
+            sb += 86400.0
+            sf += 86400.0
+
+        if fps > 0:
+            p0 = anchor.frame_of_epoch(ea, fps) / fps
+            p1 = p0 + frames / fps
+        else:
+            p0 = anchor.pts_of_epoch(ea)
+            p1 = p0 + float(frames)
+
+        if p1 <= 0.0 or p0 >= duration:
+            notes.append(f"{_hms(sb)}-{_hms(sf)} 不在视频画面时间范围内，已跳过")
+            continue
+        if p0 < 0.0:
+            notes.append(f"{_hms(sb)} 早于画面首帧，起点已对齐到画面开头")
+            p0 = 0.0
+            sb = float(round(anchor.osd_epoch_at(0.0) - day0))
+        if p1 > duration:
+            notes.append(f"{_hms(sf)} 晚于画面末帧，终点已收拢到视频结尾（该段帧数会少于标称）")
+            p1 = duration
+            sf = float(round(anchor.osd_epoch_at(p1) - day0))
+        if p1 - p0 <= 1e-3:
+            notes.append(f"{_hms(sb)}-{_hms(sf)} 落在视频两端之外，已跳过")
+            continue
+        out.append((p0, p1))
+        pairs.append((sb, sf))
+
+    if not out:
+        return [], notes, day0, []
+
+    # 排序会打乱与 pairs 的对应关系，这里按 PTS 一起排
+    order = sorted(range(len(out)), key=lambda i: out[i])
+    out = [out[i] for i in order]
+    pairs = [pairs[i] for i in order]
+    for (s1, e1), (s2, _e2) in zip(out, out[1:]):
+        if s2 < e1 - 1e-6:
+            notes.append("时间段在映射后出现重叠，已按输入顺序处理")
+            break
+    return out, notes, day0, pairs
+
+
+def clock_stamp(day0: float, seconds: float, with_date: bool = True) -> str:
+    """当天秒数 → `YYYY-MM-DD HH:MM:SS`（报表 / 日志用，永远按内置时间口径）。"""
+    try:
+        value = _dt.datetime.fromtimestamp(day0 + seconds)
+    except (OverflowError, OSError, ValueError):
+        return "--:--:--"
+    return value.strftime("%Y-%m-%d %H:%M:%S" if with_date else "%H:%M:%S")
+
+
+def _hms(seconds: float) -> str:
+    total = int(round(seconds)) % 86400
+    return f"{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
+
+
+def _hms_frac(seconds: float) -> str:
+    """带毫秒的时:分:秒，用来显示用户原始输入，让校准前后能看出差别。"""
+    total = max(0.0, seconds) % 86400
+    h = int(total // 3600)
+    m = int((total % 3600) // 60)
+    return f"{h:02d}:{m:02d}:{total % 60:06.3f}"
+
+
+# ---------------------------------------------------------------- 缓存
+def _cache_key(path: str) -> str:
+    try:
+        st = os.stat(path)
+        return f"{os.path.normcase(os.path.abspath(path))}|{st.st_size}|{int(st.st_mtime)}"
+    except OSError:
+        return os.path.normcase(os.path.abspath(path))
+
+
+def _cache_path() -> str:
+    return os.path.join(config_dir(), _CACHE_NAME)
+
+
+def _load_cache() -> dict:
+    try:
+        with open(_cache_path(), "r", encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def _save_cache(key: str, anchor: ClockAnchor) -> None:
+    try:
+        data = _load_cache()
+        data[key] = anchor.to_dict()
+        os.makedirs(config_dir(), exist_ok=True)
+        with open(_cache_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def clear_cache() -> None:
+    try:
+        os.remove(_cache_path())
+    except OSError:
+        pass

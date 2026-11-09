@@ -1,0 +1,1646 @@
+"""主窗口：队列、参数、预览、时间轴、日志与任务调度。"""
+from __future__ import annotations
+
+import datetime as _dt
+import html
+import os
+import time
+from dataclasses import replace
+
+from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices
+from PyQt6.QtCore import QUrl
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
+                             QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+                             QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                             QMainWindow, QMessageBox, QProgressBar,
+                             QPushButton, QSpinBox, QSplitter,
+                             QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
+                             QVBoxLayout, QWidget)
+
+from .. import sampling
+from ..config import Settings, load_settings, sampling_arg, save_settings, set_sampling_arg
+from ..clock import clock_ranges_to_pts, clock_stamp, read_clock
+from ..manifest import (camera_tag, load_payload, make_batch_dir,
+                        rows_from_payload)
+from ..paths import allow_run, logs_dir, output_root
+from ..planner import parse_ranges, plan, plan_ranges, resolve_targets
+from ..probe import keyframe_stats, list_keyframes, probe_media
+from ..quality import pct_to_qv
+from ..report import from_segments, write_report
+from ..timecode import (format_clock, format_tc, format_tc_short, parse_clock_ranges,
+                        parse_clock_value, parse_mmss, parse_timecode)
+from ..verify import verify_job
+from ..worker import JobWorker
+from .styles import dark_qss
+from .widgets import DropTable, ThumbGrid, TimelineWidget, VideoPlayer
+
+LEVEL_COLOR = {"info": "#b8bec5", "ok": "#7bdc8a", "warn": "#ffb020", "error": "#ff8a80"}
+STATUS_TEXT = {
+    "pending": "等待", "running": "处理中", "done": "完成",
+    "failed": "失败", "skipped": "已存在", "cancelled": "已停止",
+}
+
+
+class _TaskSignals(QObject):
+    done = pyqtSignal(str, object)
+    error = pyqtSignal(str, str)
+
+
+class _ProbeTask(QRunnable):
+    """后台探测媒体信息与关键帧表。"""
+
+    def __init__(self, path: str, want_keys: bool):
+        super().__init__()
+        self.path = path
+        self.want_keys = want_keys
+        self.signals = _TaskSignals()
+
+    def run(self) -> None:
+        try:
+            info = probe_media(self.path)
+            keys = list_keyframes(self.path) if self.want_keys else []
+            self.signals.done.emit(self.path, {"info": info, "keys": keys})
+        except Exception as exc:  # noqa: BLE001
+            self.signals.error.emit(self.path, str(exc))
+
+
+class _VerifyTask(QRunnable):
+    def __init__(self, job_dir: str):
+        super().__init__()
+        self.job_dir = job_dir
+        self.signals = _TaskSignals()
+
+    def run(self) -> None:
+        try:
+            self.signals.done.emit(self.job_dir, verify_job(self.job_dir))
+        except Exception as exc:  # noqa: BLE001
+            self.signals.error.emit(self.job_dir, str(exc))
+
+
+class _ClockTask(QRunnable):
+    """后台读画面内置时间（OCR 首次约数秒，不能卡界面）。"""
+
+    def __init__(self, path: str, duration: float):
+        super().__init__()
+        self.path = path
+        self.duration = duration
+        self.signals = _TaskSignals()
+
+    def run(self) -> None:
+        try:
+            self.signals.done.emit(self.path, read_clock(self.path, self.duration))
+        except Exception as exc:  # noqa: BLE001
+            self.signals.error.emit(self.path, str(exc))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.settings: Settings = load_settings()
+        self.files: list[str] = []
+        self.rows: dict[str, int] = {}
+        self.cache: dict[str, dict] = {}
+        self.cur_path = ""
+        self.cur_info = None
+        self.cur_keys: list[float] = []
+        self.cur_segments: list = []
+        self.cur_clock = None
+        self._cur_clock_pairs = []
+        self.mark_in: float | None = None
+        self.mark_out: float | None = None
+        self._summary: dict[str, list] = {}
+        self._jobs: list[dict] = []
+        self._history: list[dict] = []          # 撤销栈：每步前的首尾标记与任务快照          # 本次要跑的任务：{ranges, master, label}
+        self._last_batch: str = ""
+        self.worker: JobWorker | None = None
+        self.last_job_dir = ""
+        self._replan_timer = QTimer(self)
+        self._replan_timer.setSingleShot(True)
+        self._replan_timer.setInterval(280)
+        self._replan_timer.timeout.connect(self.replan)
+
+        self.setWindowTitle("哨兵分段抽帧")
+        self.setMinimumSize(1120, 700)
+        avail = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(max(self.settings.window_w, 1660), max(1120, avail.width() - 40)),
+                    min(max(self.settings.window_h, 980), max(700, avail.height() - 60)))
+        self.setStyleSheet(dark_qss())
+        self._build_ui()
+        self._apply_settings()
+        self.log("info", "就绪。添加视频后可预览切点，点「开始处理」一次完成切分与抽帧。")
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self) -> None:
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
+
+        # 顶部工具栏
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.btn_add = QPushButton("添加文件")
+        self.btn_add_dir = QPushButton("添加文件夹")
+        self.btn_remove = QPushButton("移除选中")
+        self.btn_clear = QPushButton("清空")
+        self.btn_start = QPushButton("开始处理")
+        self.btn_start.setObjectName("primary")
+        self.btn_start.setToolTip("一次跑完：按时间段切分 + 按段抽帧（抽帧页可关掉抽帧）")
+        self.btn_pause = QPushButton("暂停")
+        self.btn_stop = QPushButton("停止")
+        self.btn_stop.setObjectName("danger")
+        self.btn_open = QPushButton("打开输出")
+        self.btn_verify = QPushButton("校验结果")
+        self.btn_table = QPushButton("导出表格")
+        self.btn_table.setToolTip("把当前视频的切分时间区间导出成 Excel / CSV")
+        for b in (self.btn_add, self.btn_add_dir, self.btn_remove, self.btn_clear,
+                  self.btn_start, self.btn_pause, self.btn_stop,
+                  self.btn_open, self.btn_verify, self.btn_table):
+            b.setFixedHeight(30)
+
+        def vline() -> QFrame:
+            f = QFrame()
+            f.setFrameShape(QFrame.Shape.VLine)
+            f.setFixedSize(1, 20)
+            f.setStyleSheet("background:#3d434c; border:none;")
+            return f
+
+        for b in (self.btn_add, self.btn_add_dir, self.btn_remove, self.btn_clear):
+            bar.addWidget(b)
+        bar.addSpacing(4)
+        bar.addWidget(vline())
+        bar.addSpacing(4)
+        for b in (self.btn_start, self.btn_pause, self.btn_stop):
+            bar.addWidget(b)
+        bar.addStretch(1)
+        bar.addWidget(vline())
+        bar.addSpacing(4)
+        for b in (self.btn_table, self.btn_open, self.btn_verify):
+            bar.addWidget(b)
+        root.addLayout(bar)
+
+        self.btn_add.clicked.connect(self.add_files)
+        self.btn_add_dir.clicked.connect(self.add_folder)
+        self.btn_remove.clicked.connect(self.remove_selected)
+        self.btn_clear.clicked.connect(self.clear_queue)
+        self.btn_start.clicked.connect(self.start_job)
+        self.btn_pause.clicked.connect(self.toggle_pause)
+        self.btn_stop.clicked.connect(self.stop_job)
+        self.btn_open.clicked.connect(self.open_output_dir)
+        self.btn_verify.clicked.connect(self.verify_result)
+        self.btn_table.clicked.connect(self.export_table)
+
+        body = QSplitter(Qt.Orientation.Horizontal)
+        root.addWidget(body, 1)
+
+        # -------------------------------------------------- 左栏：队列 + 参数
+        # 队列与参数用可拖动分隔：默认各占一半，窗口矮时也不会把参数区压没
+        left = QSplitter(Qt.Orientation.Vertical)
+        left.setChildrenCollapsible(False)
+        left.setMinimumWidth(470)
+        left.setMaximumWidth(760)
+
+        box_queue = QGroupBox("输入队列")
+        box_queue.setToolTip("可把视频或文件夹直接拖进来；只读文件名与秒数，不改源文件")
+        lq = QVBoxLayout(box_queue)
+        lq.setContentsMargins(8, 6, 8, 8)
+        self.table = DropTable(0, 5)
+        self.table.setHorizontalHeaderLabels(["文件", "时长", "分辨率", "状态", "进度"])
+        self.table.setSelectionBehavior(DropTable.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(DropTable.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for i, w in ((1, 96), (2, 112), (3, 66), (4, 66)):
+            hh.setSectionResizeMode(i, QHeaderView.ResizeMode.Fixed)
+            self.table.setColumnWidth(i, w)
+        self.table.itemSelectionChanged.connect(self.on_select)
+        self.table.filesDropped.connect(self.add_paths)
+        lq.addWidget(self.table)
+        left.addWidget(box_queue)
+
+        # 左栏下部：参数
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._tab_segment(), "分段")
+        self.tabs.addTab(self._tab_frames(), "抽帧")
+        self.tabs.addTab(self._tab_output(), "输出")
+        left.addWidget(self.tabs)
+        left.setSizes([280, 500])
+        left.setStretchFactor(0, 1)
+        left.setStretchFactor(1, 2)
+        body.addWidget(left)
+
+        # -------------------------------------------- 右栏：播放器 + 时间轴
+        right = QSplitter(Qt.Orientation.Vertical)
+
+        box_play = QGroupBox("预览与时间轴")
+        lp = QVBoxLayout(box_play)
+        lp.setContentsMargins(8, 6, 8, 8)
+        lp.setSpacing(6)
+        self.vplayer = VideoPlayer()
+        self.vplayer.positionChanged.connect(self.timeline_follow)
+        self.vplayer.backendFailed.connect(self._on_backend_failed)
+        lp.addWidget(self.vplayer, 1)
+
+        # 标记首尾：播放到位置直接点按钮，起止同时标在进度条与时间轴上
+        mark = QHBoxLayout()
+        mark.setSpacing(6)
+        cap = QLabel("标记片段")
+        cap.setObjectName("hint")
+        mark.addWidget(cap)
+
+        self.ed_mark_in = QLineEdit()
+        self.ed_mark_in.setPlaceholderText("起点")
+        self.ed_mark_in.setFixedWidth(128)
+        self.ed_mark_in.setToolTip("当前起点；也可直接输入时间后回车")
+        self.btn_set_in = QPushButton("设为起点")
+        self.btn_set_in.setFixedSize(84, 28)
+        self.btn_set_in.setToolTip("把播放器当前画面设为这一段起点；时间轴上的「起」标记也能拖")
+        mark.addWidget(self.ed_mark_in)
+        mark.addWidget(self.btn_set_in)
+
+        arrow = QLabel("→")
+        arrow.setObjectName("hint")
+        mark.addWidget(arrow)
+
+        self.ed_mark_out = QLineEdit()
+        self.ed_mark_out.setPlaceholderText("终点")
+        self.ed_mark_out.setFixedWidth(128)
+        self.ed_mark_out.setToolTip("当前终点；也可直接输入时间后回车")
+        self.btn_set_out = QPushButton("设为终点")
+        self.btn_set_out.setFixedSize(84, 28)
+        self.btn_set_out.setToolTip("设为终点，这一段直接排进任务列表")
+        mark.addWidget(self.ed_mark_out)
+        mark.addWidget(self.btn_set_out)
+
+        self.btn_mark_undo = QPushButton("撤销")
+        self.btn_mark_undo.setFixedSize(56, 28)
+        self.btn_mark_undo.setToolTip("撤销上一步：首尾标记与任务列表一起回退")
+        self.btn_mark_undo.clicked.connect(self.undo_job)
+        mark.addWidget(self.btn_mark_undo)
+
+        self.btn_mark_reset = QPushButton("重置")
+        self.btn_mark_reset.setFixedSize(56, 28)
+        self.btn_mark_reset.setToolTip("清掉任务列表里的全部任务，并清除首尾标记")
+        self.btn_mark_reset.clicked.connect(self.reset_jobs)
+        mark.addWidget(self.btn_mark_reset)
+
+        self.lbl_mark = QLabel("")
+        self.lbl_mark.setObjectName("hint")
+        mark.addWidget(self.lbl_mark, 1)
+        lp.addLayout(mark)
+
+        self.timeline = TimelineWidget()
+        self.timeline.seekRequested.connect(self.seek_preview)
+        self.timeline.markMoved.connect(self.on_mark_moved)
+        self.timeline.markReleased.connect(self.on_mark_released)
+        self.timeline.setMinimumHeight(96)
+        lp.addWidget(self.timeline)
+
+        self.btn_set_in.clicked.connect(lambda: self.set_mark("in"))
+        self.btn_set_out.clicked.connect(lambda: self.set_mark("out"))
+        self.ed_mark_in.returnPressed.connect(lambda: self.apply_typed_mark("in"))
+        self.ed_mark_out.returnPressed.connect(lambda: self.apply_typed_mark("out"))
+        right.addWidget(box_play)
+
+        # 右栏下部：缩略图 + 日志
+        bottom = QSplitter(Qt.Orientation.Horizontal)
+        box_thumb = QGroupBox("抽帧预览")
+        box_thumb.setToolTip("双击缩略图跳到该位置播放")
+        lt = QVBoxLayout(box_thumb)
+        lt.setContentsMargins(8, 6, 8, 8)
+        self.thumbs = ThumbGrid()
+        self.thumbs.frameActivated.connect(self.seek_preview)
+        lt.addWidget(self.thumbs)
+        bottom.addWidget(box_thumb)
+
+        box_log = QGroupBox("运行日志")
+        ll = QVBoxLayout(box_log)
+        ll.setContentsMargins(8, 6, 8, 8)
+        self.log_view = QTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.document().setMaximumBlockCount(5000)
+        ll.addWidget(self.log_view)
+        bottom.addWidget(box_log)
+        bottom.setSizes([600, 640])
+        right.addWidget(bottom)
+
+        right.setSizes([660, 270])
+        right.setStretchFactor(0, 3)
+        right.setStretchFactor(1, 1)
+        body.addWidget(right)
+        body.setSizes([540, 1120])
+        body.setStretchFactor(0, 0)
+        body.setStretchFactor(1, 1)
+
+        self.setCentralWidget(central)
+
+        self.progress = QProgressBar()
+        self.progress.setFixedWidth(240)
+        self.progress.setRange(0, 100)
+        self.status_label = QLabel("空闲")
+        self.statusBar().addPermanentWidget(self.status_label)
+        self.statusBar().addPermanentWidget(self.progress)
+
+    FIELD_W = 76
+
+    def _field(self, text: str) -> QLabel:
+        """参数页统一宽度的标签，让各页控件左边缘对齐成一条线。"""
+        lb = QLabel(text)
+        lb.setFixedWidth(self.FIELD_W)
+        lb.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        lb.setStyleSheet("color:#9aa3ad;")
+        return lb
+
+    def _tab_segment(self) -> QWidget:
+        """本次任务列表：预览区标记好起止点，点「设为终点」就直接排进来。"""
+        w = QWidget()
+        g = QVBoxLayout(w)
+        g.setContentsMargins(8, 8, 8, 8)
+        g.setSpacing(6)
+
+        box = QGroupBox("本次任务")
+        box.setToolTip(
+            "每条任务 = 一个时间段 + 一个主镜头；点「开始处理」按顺序一次跑完。\n"
+            "在预览区标好起点和终点，点「设为终点」即排进这里；换主镜头再标一段就多一条。")
+        bv = QVBoxLayout(box)
+        bv.setContentsMargins(8, 6, 8, 6)
+        bv.setSpacing(6)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self._field("主镜头"))
+        self.cmb_master = QComboBox()
+        self.cmb_master.setToolTip(
+            "只对这一次运行生效：主镜头定下画面内置时间（如 18:03:30-18:03:40），"
+            "其余镜头各自读自己的画面时间，在各自的视频里找同一段内置时间再切，"
+            "因此每段画面上的秒数与主镜头一致；读不到本镜头画面时间时改按主镜头的切点切。")
+        self._refresh_master_combo()
+        row.addWidget(self.cmb_master, 1)
+        bv.addLayout(row)
+
+        self.lbl_clock = QLabel("选择视频后自动读取画面上的时间")
+        self.lbl_clock.setObjectName("hint")
+        self.lbl_clock.setWordWrap(True)
+        bv.addWidget(self.lbl_clock)
+
+        self.lbl_plan = QLabel("在预览区标一段起止，点「设为终点」即加入任务")
+        self.lbl_plan.setObjectName("hint")
+        self.lbl_plan.setWordWrap(True)
+        bv.addWidget(self.lbl_plan)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.btn_del_job = QPushButton("删除选中")
+        self.btn_del_job.setToolTip("删掉选中的任务行（可按住 Ctrl 多选）")
+        self.btn_del_job.clicked.connect(self.del_job)
+        self.btn_clear_jobs = QPushButton("清空")
+        self.btn_clear_jobs.setToolTip("清掉任务列表里的全部任务")
+        self.btn_clear_jobs.clicked.connect(self.clear_jobs)
+        bar.addWidget(self.btn_del_job)
+        bar.addWidget(self.btn_clear_jobs)
+        bar.addStretch(1)
+        bv.addLayout(bar)
+
+        self.tbl_jobs = QTableWidget(0, 4)
+        self.tbl_jobs.setHorizontalHeaderLabels(["#", "时间段（内置时间）", "主镜头", "段数"])
+        self.tbl_jobs.verticalHeader().setVisible(False)
+        self.tbl_jobs.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_jobs.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tbl_jobs.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_jobs.setMinimumHeight(108)
+        jh = self.tbl_jobs.horizontalHeader()
+        jh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_jobs.setColumnWidth(0, 34)
+        jh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        jh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.tbl_jobs.setColumnWidth(2, 88)
+        jh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.tbl_jobs.setColumnWidth(3, 56)
+        bv.addWidget(self.tbl_jobs, 1)
+        g.addWidget(box, 1)
+
+        return w
+
+    def _tab_frames(self) -> QWidget:
+        w = QWidget()
+        g = QGridLayout(w)
+        g.setContentsMargins(10, 10, 10, 10)
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+
+        self.ck_extract = QCheckBox("同时抽帧（关掉只切分）")
+        self.ck_extract.setChecked(True)
+        g.addWidget(self.ck_extract, 0, 0, 1, 2)
+
+        g.addWidget(self._field("抽帧方式"), 1, 0)
+        row_m = QHBoxLayout()
+        self.cmb_sampling = QComboBox()
+        for key in sampling.MODES:
+            self.cmb_sampling.addItem(sampling.MODE_LABELS[key], key)
+        self.cmb_sampling.setToolTip("四种口径：每 N 秒 / 每秒 N 张 / 每 N 帧 / 每段指定张数")
+        self.cmb_sampling.currentIndexChanged.connect(self._on_sampling_changed)
+        row_m.addWidget(self.cmb_sampling)
+        self.lbl_sampling_hint = QLabel(sampling.MODE_HINTS["time"])
+        self.lbl_sampling_hint.setObjectName("hint")
+        self.lbl_sampling_hint.setWordWrap(True)
+        row_m.addWidget(self.lbl_sampling_hint, 1)
+        g.addLayout(row_m, 1, 1)
+
+        g.addWidget(self._field("抽样参数"), 2, 0)
+        row_v = QHBoxLayout()
+        self.sp_sampling = QDoubleSpinBox()
+        self.sp_sampling.setRange(0.2, 3600)
+        self.sp_sampling.setValue(5.0)
+        self.sp_sampling.setDecimals(1)
+        self.sp_sampling.setSuffix(" 秒/张")
+        row_v.addWidget(self.sp_sampling)
+        row_v.addStretch(1)
+        g.addLayout(row_v, 2, 1)
+
+        g.addWidget(self._field("图片质量"), 3, 0)
+        row2 = QHBoxLayout()
+        self.sp_quality = QSpinBox()
+        self.sp_quality.setRange(1, 100)
+        self.sp_quality.setValue(92)
+        self.sp_quality.setToolTip("1~100，数值越大越清晰、文件越大；"
+                                   "92 约等于 ffmpeg -q:v 4，100 约等于 -q:v 2")
+        row2.addWidget(self.sp_quality)
+        self.lbl_quality = QLabel("1~100，越大越清晰")
+        self.lbl_quality.setObjectName("hint")
+        row2.addWidget(self.lbl_quality)
+        row2.addStretch(1)
+        g.addLayout(row2, 3, 1)
+
+        g.addWidget(self._field("图片格式"), 4, 0)
+        self.cmb_format = QComboBox()
+        for text, val in (("JPG（体积小）", "jpg"), ("PNG（无损）", "png")):
+            self.cmb_format.addItem(text, val)
+        g.addWidget(self.cmb_format, 4, 1)
+
+        g.addWidget(self._field("长边尺寸"), 5, 0)
+        self.cmb_scale = QComboBox()
+        for text, val in (("原始尺寸", 0), ("1920", 1920), ("1280", 1280), ("640", 640)):
+            self.cmb_scale.addItem(text, val)
+        g.addWidget(self.cmb_scale, 5, 1)
+
+        g.addWidget(self._field("密集阈值"), 6, 0)
+        row_d = QHBoxLayout()
+        self.sp_dense = QSpinBox()
+        self.sp_dense.setRange(20, 20000)
+        self.sp_dense.setValue(240)
+        self.sp_dense.setSuffix(" 张")
+        self.sp_dense.setToolTip("单段张数超过该值时改用一次解码批量取帧（更快）；\n"
+                                 "段太短或张数少时仍逐张精确 seek")
+        row_d.addWidget(self.sp_dense)
+        row_d.addStretch(1)
+        g.addLayout(row_d, 6, 1)
+
+        g.addWidget(self._field("失败重试"), 7, 0)
+        row_r = QHBoxLayout()
+        self.sp_retries = QSpinBox()
+        self.sp_retries.setRange(0, 3)
+        self.sp_retries.setValue(1)
+        self.sp_retries.setSuffix(" 次")
+        self.sp_retries.setToolTip("单张抽不出来时同参数再试几次，仍失败就记进 _failures.csv")
+        row_r.addWidget(self.sp_retries)
+        row_r.addStretch(1)
+        g.addLayout(row_r, 7, 1)
+
+        self.ck_skip_first = QCheckBox("跳过每段首帧（相邻段首尾重复时使用）")
+        g.addWidget(self.ck_skip_first, 8, 0, 1, 2)
+        g.setRowStretch(9, 1)
+        return w
+
+    _SAMPLING_SPIN = {
+        "time": (0.2, 3600.0, 1, " 秒/张"),
+        "fps": (0.01, 60.0, 2, " 张/秒"),
+        "frame": (1, 100000, 0, " 帧/张"),
+        "count": (1, 100000, 0, " 张/段"),
+    }
+
+    def _on_sampling_changed(self) -> None:
+        """换口径时把参数框的量纲与提示一起换掉，旧值记在 _mode_values 里。"""
+        mode = self.cmb_sampling.currentData() or "time"
+        prev = getattr(self, "_mode_values", {})
+        prev[getattr(self, "_mode_shown", mode)] = self.sp_sampling.value()
+        self._mode_values = prev
+        self._mode_shown = mode
+        lo, hi, dec, suffix = self._SAMPLING_SPIN[mode]
+        self.sp_sampling.blockSignals(True)
+        self.sp_sampling.setDecimals(dec)
+        self.sp_sampling.setRange(lo, hi)
+        self.sp_sampling.setSuffix(suffix)
+        self.sp_sampling.setValue(prev.get(mode, {"time": 5.0, "fps": 1.0,
+                                                  "frame": 25.0, "count": 20.0}[mode]))
+        self.sp_sampling.blockSignals(False)
+        self.lbl_sampling_hint.setText(sampling.MODE_HINTS[mode])
+
+    def _sync_sampling_from_settings(self, s: Settings) -> None:
+        mode = s.sampling_mode if s.sampling_mode in sampling.MODES else "time"
+        self._mode_values = {mode: sampling_arg(s)}
+        self._mode_shown = mode
+        self.cmb_sampling.blockSignals(True)
+        self.cmb_sampling.setCurrentIndex(max(0, self.cmb_sampling.findData(mode)))
+        self.cmb_sampling.blockSignals(False)
+        self._on_sampling_changed()
+
+    def _tab_output(self) -> QWidget:
+        w = QWidget()
+        g = QGridLayout(w)
+        g.setContentsMargins(10, 10, 10, 10)
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+
+        g.addWidget(self._field("输出根目录"), 0, 0)
+        row = QHBoxLayout()
+        self.ed_out = QLineEdit()
+        self.ed_out.setPlaceholderText(output_root())
+        btn = QPushButton("浏览…")
+        btn.clicked.connect(self.choose_output)
+        row.addWidget(self.ed_out, 1)
+        row.addWidget(btn)
+        g.addLayout(row, 0, 1)
+
+        g.addWidget(self._field("输出容器"), 1, 0)
+        self.cmb_container = QComboBox()
+        for text, val in (("跟随源格式", "auto"), ("MP4", "mp4"), ("MKV", "mkv"), ("TS", "ts")):
+            self.cmb_container.addItem(text, val)
+        g.addWidget(self.cmb_container, 1, 1)
+
+        g.addWidget(self._field("并发段数"), 2, 0)
+        row3 = QHBoxLayout()
+        self.sp_conc = QSpinBox()
+        self.sp_conc.setRange(1, 4)
+        self.sp_conc.setValue(2)
+        row3.addWidget(self.sp_conc)
+        row3.addWidget(QLabel("重编码模式固定串行"))
+        row3.addStretch(1)
+        g.addLayout(row3, 2, 1)
+
+        g.addWidget(self._field("重编码质量"), 3, 0)
+        row4 = QHBoxLayout()
+        self.sp_crf = QSpinBox()
+        self.sp_crf.setRange(16, 32)
+        self.sp_crf.setValue(20)
+        row4.addWidget(self.sp_crf)
+        self.cmb_preset = QComboBox()
+        for p in ("veryfast", "fast", "medium", "slow"):
+            self.cmb_preset.addItem(p, p)
+        self.cmb_preset.setCurrentText("medium")
+        row4.addWidget(self.cmb_preset)
+        row4.addWidget(QLabel("CRF 越小越清晰；预设越慢画质越好"))
+        row4.addStretch(1)
+        g.addLayout(row4, 3, 1)
+
+        g.addWidget(self._field("基准墙钟"), 4, 0)
+        self.ed_wallclock = QLineEdit()
+        self.ed_wallclock.setPlaceholderText("可选，视频 0 点对应的真实时间，如 2026-11-09 08:00:00")
+        g.addWidget(self.ed_wallclock, 4, 1)
+
+        self.ck_verify = QCheckBox("每段落盘后自动校验时长、帧数与首帧时间戳")
+        self.ck_verify.setChecked(True)
+        g.addWidget(self.ck_verify, 5, 0, 1, 2)
+        g.setRowStretch(6, 1)
+        return w
+
+    # ------------------------------------------------------------ 设置同步
+    def _apply_settings(self) -> None:
+        s = self.settings
+        self._restore_jobs_from_text(s.custom_ranges)
+        self.ed_mark_in.setPlaceholderText("起点 时:分:秒")
+        self.ed_mark_out.setPlaceholderText("终点 时:分:秒")
+        self.ck_extract.setChecked(s.extract_frames)
+        self.ck_skip_first.setChecked(s.skip_first_frame)
+        self.sp_quality.setValue(max(1, min(100, s.quality_pct)))
+        self.cmb_format.setCurrentIndex(max(0, self.cmb_format.findData(s.image_format)))
+        self.sp_dense.setValue(max(20, min(20000, s.dense_threshold)))
+        self.sp_retries.setValue(max(0, min(3, s.frame_retries)))
+        self._sync_sampling_from_settings(s)
+        self.cmb_scale.setCurrentIndex(max(0, self.cmb_scale.findData(s.scale_long)))
+        self.ed_out.setText(s.output_root)
+        self.cmb_container.setCurrentIndex(max(0, self.cmb_container.findData(s.container_mode)))
+        self.sp_conc.setValue(s.concurrency)
+        self.sp_crf.setValue(s.crf)
+        self.cmb_preset.setCurrentText(s.preset)
+        self.ed_wallclock.setText(s.base_wallclock)
+        self.ck_verify.setChecked(s.verify_after)
+        self._schedule_replan()
+
+    def collect_settings(self) -> Settings:
+        s = self.settings
+        # 只保留「按画面内置时间 + 时间段列表 + 精确重编码」这一条路径
+        s.time_base = "clock"
+        s.segment_mode = "ranges"
+        s.precision_mode = "encode"
+        s.snap_policy = "floor"
+        # 任务列表就是唯一的时间段来源，顺带存进设置里，下次启动自动恢复
+        s.custom_ranges = "\n".join(j.get("ranges", "") for j in self._jobs if j.get("ranges"))
+        s.extract_frames = self.ck_extract.isChecked()
+        s.sampling_mode = self.cmb_sampling.currentData() or "time"
+        set_sampling_arg(s, self.sp_sampling.value())
+        s.skip_first_frame = self.ck_skip_first.isChecked()
+        s.quality_pct = self.sp_quality.value()
+        s.image_format = self.cmb_format.currentData() or "jpg"
+        s.dense_threshold = self.sp_dense.value()
+        s.frame_retries = self.sp_retries.value()
+        s.scale_long = self.cmb_scale.currentData()
+        s.output_root = self.ed_out.text().strip()
+        s.container_mode = self.cmb_container.currentData()
+        s.concurrency = self.sp_conc.value()
+        s.crf = self.sp_crf.value()
+        s.preset = self.cmb_preset.currentText()
+        s.base_wallclock = self.ed_wallclock.text().strip()
+        s.verify_after = self.ck_verify.isChecked()
+        s.window_w, s.window_h = self.width(), self.height()
+        return s
+
+    def _refresh_master_combo(self) -> None:
+        """主镜头下拉：列出本次队列里的镜头，默认「自动」。"""
+        if not hasattr(self, "cmb_master"):
+            return
+        keep = self.cmb_master.currentData() or ""
+        self.cmb_master.blockSignals(True)
+        self.cmb_master.clear()
+        self.cmb_master.addItem("自动（各镜头各读自己的画面时间）", "")
+        for p in self.files:
+            self.cmb_master.addItem(f"{camera_tag(p)}（{os.path.basename(p)}）", p)
+        i = self.cmb_master.findData(keep)
+        self.cmb_master.setCurrentIndex(max(0, i))
+        self.cmb_master.blockSignals(False)
+
+    def clock_mode(self) -> bool:
+        """始终按画面内置时间切分（其余口径已下线）。"""
+        return True
+
+    def _schedule_replan(self) -> None:
+        self._replan_timer.start()
+
+    # ------------------------------------------------------------ 队列操作
+    def add_files(self) -> None:
+        if not allow_run("add_files"):
+            return
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "选择视频", self.settings.last_input_dir or "",
+            "视频 (*.mp4 *.mov *.mkv *.avi *.ts *.m2ts *.mts *.dav *.flv *.wmv);;所有文件 (*.*)")
+        if paths:
+            self.settings.last_input_dir = os.path.dirname(paths[0])
+            self.add_paths(paths)
+
+    def add_folder(self) -> None:
+        if not allow_run("add_folder"):
+            return
+        folder = QFileDialog.getExistingDirectory(self, "选择文件夹", self.settings.last_input_dir or "")
+        if not folder:
+            return
+        self.settings.last_input_dir = folder
+        found = [os.path.join(folder, n) for n in sorted(os.listdir(folder))
+                 if os.path.splitext(n)[1].lower() in
+                 {".mp4", ".mov", ".mkv", ".avi", ".ts", ".m2ts", ".mts", ".dav", ".flv", ".wmv"}]
+        self.add_paths(found)
+
+    def add_paths(self, paths: list[str]) -> None:
+        if not allow_run("add_paths"):
+            return
+        added = 0
+        for p in paths:
+            p = os.path.abspath(p)
+            if p in self.rows:
+                continue
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            item = QTableWidgetItem(os.path.basename(p))
+            item.setToolTip(p)
+            item.setData(Qt.ItemDataRole.UserRole, p)
+            self.table.setItem(row, 0, item)
+            for col in (1, 2, 3, 4):
+                self.table.setItem(row, col, QTableWidgetItem("—" if col < 3 else STATUS_TEXT["pending"]))
+            self.files.append(p)
+            self.rows[p] = row
+            added += 1
+            self._start_probe(p)
+        if added:
+            self._refresh_master_combo()
+            self.log("info", f"已加入 {added} 个文件")
+            if self.table.currentRow() < 0:
+                self.table.selectRow(0)
+
+    def _start_probe(self, path: str) -> None:
+        task = _ProbeTask(path, want_keys=True)
+        task.signals.done.connect(self._on_probe_done)
+        task.signals.error.connect(self._on_probe_error)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_probe_done(self, path: str, payload: object) -> None:
+        data = payload or {}
+        info = data.get("info")
+        keys = data.get("keys") or []
+        self.cache[path] = {"info": info, "keys": keys}
+        row = self.rows.get(path)
+        if row is None:
+            return
+        if info is not None:
+            self.table.item(row, 1).setText(format_tc_short(info.duration))
+            self.table.item(row, 2).setText(f"{info.width}×{info.height}")
+        if path == self.cur_path:
+            self.cur_info = info
+            self.cur_keys = keys
+            self.vplayer.open(path, info.fps_float, info.rotation)
+            self.timeline.set_media(info.duration, keys)
+            self.replan()
+            if self.clock_mode() and self.cur_clock is None:
+                self._load_clock(path)
+
+    def _on_probe_error(self, path: str, message: str) -> None:
+        row = self.rows.get(path)
+        if row is not None:
+            self.table.item(row, 3).setText("不可用")
+        self.log("error", f"{os.path.basename(path)} 探测失败：{message}")
+
+    def remove_selected(self) -> None:
+        if not allow_run("remove_selected"):
+            return
+        rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
+        for row in rows:
+            path = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            self.table.removeRow(row)
+            self.files = [f for f in self.files if f != path]
+            self.rows.pop(path, None)
+            self.cache.pop(path, None)
+        self.rows = {self.table.item(r, 0).data(Qt.ItemDataRole.UserRole): r
+                     for r in range(self.table.rowCount())}
+        self._refresh_master_combo()
+        if self.table.rowCount() and self.table.currentRow() < 0:
+            self.table.selectRow(0)
+
+    def clear_queue(self) -> None:
+        if not allow_run("clear_queue"):
+            return
+        self.table.setRowCount(0)
+        self.files.clear()
+        self.rows.clear()
+        self.cache.clear()
+        self.cur_path = ""
+        self.cur_info = None
+        self.cur_keys = []
+        self.cur_segments = []
+        self.clear_marks()
+        self.timeline.set_media(0, [])
+        self.timeline.set_segments([])
+        self.thumbs.clear_frames()
+        self.vplayer.stop()
+        self.vplayer.fallback.image_label.setText("未载入视频")
+        self._refresh_master_combo()
+
+    def on_select(self) -> None:
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        item = self.table.item(row, 0)
+        if item is None:
+            return
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if path == self.cur_path:
+            return
+        self.cur_path = path
+        self.cur_clock = None
+        self.clear_marks()
+        self.thumbs.clear_frames()
+        cached = self.cache.get(path)
+        if cached and cached.get("info") is not None:
+            info = cached["info"]
+            self.cur_info = info
+            self.cur_keys = cached.get("keys") or []
+            self.vplayer.open(path, info.fps_float, info.rotation)
+            self.timeline.set_media(info.duration, self.cur_keys)
+            self.replan()
+            if self.clock_mode():
+                self._load_clock(path)
+        else:
+            self.cur_info = None
+            self.cur_keys = []
+            self.timeline.set_media(0, [])
+            self.vplayer.fallback.image_label.setText("正在探测…")
+
+    # ------------------------------------------------------------ 画面内置时间
+    def _load_clock(self, path: str) -> None:
+        if not allow_run("load_clock"):
+            return
+        self.cur_clock = None
+        self.lbl_clock.setText("正在读取画面内置时间（首次约需数秒，之后走缓存）…")
+        task = _ClockTask(path, self.cur_info.duration if self.cur_info else 0.0)
+        task.signals.done.connect(self._on_clock_done)
+        task.signals.error.connect(self._on_clock_error)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_clock_done(self, path: str, anchor) -> None:
+        if path != self.cur_path or not self.clock_mode():
+            return
+        self.cur_clock = anchor
+        if not anchor.ok:
+            self.lbl_clock.setText(
+                f"<span style='color:#ff8a80'>未读到画面时间：{html.escape(anchor.message)}"
+                f"；请换一个画面时间清晰的视频</span>")
+        else:
+            dur = self.cur_info.duration if self.cur_info else 0.0
+            self.lbl_clock.setText(
+                f"画面时间 <b>{anchor.osd_text_at(0)}</b> → <b>{anchor.osd_text_at(dur)}</b>"
+                f"　<span style='color:#8ab4f8'>{html.escape(anchor.message)}</span>")
+        self._schedule_replan()
+
+    def _on_clock_error(self, path: str, message: str) -> None:
+        if path != self.cur_path:
+            return
+        self.lbl_clock.setText(
+            f"<span style='color:#ff8a80'>读取画面时间失败：{html.escape(message)}</span>")
+
+    # ------------------------------------------------------------ 规划预览
+    def _mark_range_text(self) -> str:
+        """当前首尾标记 → 「起-止」文本；画面时间按整秒（与落地口径一致）。"""
+        if self.mark_in is None or self.mark_out is None:
+            return ""
+        if self.mark_out <= self.mark_in:
+            return ""
+        if self.clock_mode() and self.cur_clock is not None and self.cur_clock.ok:
+            def _tod(pts: float) -> int:
+                ep = self.cur_clock.osd_epoch_at(pts)
+                return int(round(ep - self._day_base(ep))) % 86400
+            return f"{format_clock(_tod(self.mark_in))}-{format_clock(_tod(self.mark_out))}"
+        return f"{format_tc_short(self.mark_in)}-{format_tc_short(self.mark_out)}"
+
+    def _plan_ranges_text(self) -> str:
+        """预览口径：正在标的这一段优先，没标就显示任务列表里已排的全部段。"""
+        mine = self._mark_range_text()
+        if mine:
+            return mine
+        return "\n".join(j.get("ranges", "") for j in self._jobs if j.get("ranges"))
+
+    def replan(self) -> None:
+        if not allow_run("replan"):
+            return
+        info = self.cur_info
+        if info is None:
+            self.lbl_plan.setText("在预览区标一段起止，点「设为终点」即加入任务")
+            return
+        fps = info.fps_float
+        anchor = self.cur_clock
+        if anchor is None:
+            self.cur_segments = []
+            self.timeline.set_segments([])
+            self.lbl_plan.setText("正在读取画面内置时间…")
+            return
+        if not anchor.ok:
+            self.cur_segments = []
+            self.timeline.set_segments([])
+            self.lbl_plan.setText(
+                "<span style='color:#ff8a80'>未读到画面时间水印，无法按画面时间切分</span>")
+            return
+        try:
+            ranges_osd = parse_clock_ranges(self._plan_ranges_text())
+        except ValueError as exc:
+            self.cur_segments = []
+            self.timeline.set_segments([])
+            self.lbl_plan.setText(f"<span style='color:#ff8a80'>{html.escape(str(exc))}</span>")
+            return
+        if not ranges_osd:
+            self.cur_segments = []
+            self.timeline.set_segments([])
+            n = len(self._jobs)
+            self.lbl_plan.setText(
+                "<span style='color:#ffb020'>用「设为起点」「设为终点」标一段，点完终点就排进任务列表"
+                + (f"（已排 {n} 条）" if n else "") + "</span>")
+            return
+        # 输入时间四舍五入到最近整秒，段长按帧数固定（四个镜头帧数一致）
+        ranges, clock_notes, day0, clock_pairs = clock_ranges_to_pts(
+            ranges_osd, anchor, info.duration, fps)
+        if not ranges:
+            self.cur_segments = []
+            self.timeline.set_segments([])
+            self.lbl_plan.setText(
+                "<span style='color:#ff8a80'>时间段全部落在视频画面时间范围之外（"
+                f"{anchor.osd_text_at(0)} ~ {anchor.osd_text_at(info.duration)}）</span>")
+            return
+        segs, stats = plan_ranges(ranges, self.cur_keys, info.duration, fps, "floor", "encode")
+        if len(clock_pairs) == len(segs):
+            segs = [replace(seg, ts_offset=pair[0])
+                    for seg, pair in zip(segs, clock_pairs)]
+            self._cur_clock_pairs = clock_pairs
+        else:
+            segs = [replace(seg, ts_offset=round(anchor.osd_epoch_at(seg.start) - day0))
+                    for seg in segs]
+            self._cur_clock_pairs = []
+        self.cur_segments = segs
+        self.timeline.set_segments(segs)
+        total = sum(seg.dur for seg in segs)
+        parts = [f"<b>{len(segs)}</b> 段｜按画面时间切｜总时长 <b>{total:.3f}s</b>｜精确重编码（严格等长）"]
+        if segs:
+            if self._cur_clock_pairs:
+                parts.append("首段画面时间 <b>"
+                             + clock_stamp(day0, self._cur_clock_pairs[0][0]) + "</b>")
+            else:
+                parts.append("首段画面时间 <b>" + anchor.osd_text_at(segs[0].start) + "</b>")
+        counts = sorted({seg.frames for seg in segs})
+        if counts:
+            # 只显示一个数字就说明每段帧数完全一致（四个镜头也是同一套数）
+            parts.append("段帧数 <b>" + "、".join(str(c) for c in counts) + "</b>")
+        if clock_notes:
+            calib = [n for n in clock_notes if "校准" in n]
+            rest = [n for n in clock_notes if "校准" not in n]
+            if calib:
+                parts.append("<span style='color:#8ab4f8'>" + "；".join(calib) + "</span>")
+            if rest:
+                parts.append("<span style='color:#ffb020'>" + "；".join(rest) + "</span>")
+        self.lbl_plan.setText("<br>".join(parts))
+
+    def seek_preview(self, seconds: float) -> None:
+        if not allow_run("seek_preview"):
+            return
+        self.timeline.set_playhead(seconds)
+        if self.cur_path:
+            self.vplayer.seek(seconds)
+
+    def timeline_follow(self, seconds: float) -> None:
+        """播放时让时间轴播放头跟着走。"""
+        self.timeline.set_playhead(seconds)
+
+    def _on_backend_failed(self, message: str) -> None:
+        self.log("warn", f"{message}（切分与抽帧在后台进行，不受影响）")
+
+    # ------------------------------------------------------------ 标记首尾
+    @staticmethod
+    def _day_base(epoch: float) -> float:
+        """某个时刻所在「本地零点」的 epoch。
+
+        画面时间是本地时间，不能直接拿 epoch % 86400 取时分秒（那是 UTC）。
+        """
+        d = _dt.datetime.fromtimestamp(epoch)
+        return _dt.datetime.combine(d.date(), _dt.time()).timestamp()
+
+    def _mark_text(self, seconds: float) -> str:
+        """标记显示文本：按画面时间切分时显示画面上烧录的时间。"""
+        if self.clock_mode() and self.cur_clock is not None and self.cur_clock.ok:
+            return self.cur_clock.osd_text_at(seconds, with_date=False)
+        return format_tc_short(seconds)
+
+    def _sync_marks(self) -> None:
+        """把首尾同步到时间轴与播放进度条上的标记。"""
+        self.timeline.set_marks(self.mark_in, self.mark_out)
+        self.vplayer.slider.set_marks(self.mark_in, self.mark_out)
+
+    def set_mark(self, which: str) -> None:
+        """把播放器当前画面设为起点/终点；终点设好即自动加入时间段。"""
+        if not allow_run("mark_point"):
+            return
+        if not self.cur_path or self.cur_info is None:
+            QMessageBox.information(self, "提示", "先在左侧队列里选一个视频。")
+            return
+        seconds = self.vplayer.current_seconds()
+        self._snapshot()
+        if which == "in":
+            if self.mark_out is not None and seconds >= self.mark_out - 1e-3:
+                self.mark_out = None
+                self.ed_mark_out.clear()
+            self.mark_in = seconds
+            self.ed_mark_in.setText(self._mark_text(seconds))
+            self.lbl_mark.setText(f"起点 {self._mark_text(seconds)}，再点「设为终点」"
+                                  if self.mark_out is None else
+                                  f"起点改为 {self._mark_text(seconds)}")
+        else:
+            if self.mark_in is None:
+                QMessageBox.information(
+                    self, "还没有起点", "先点「设为起点」，或者拖动时间轴上的「起」标记。")
+                return
+            if seconds <= self.mark_in + 1e-3:
+                QMessageBox.warning(self, "终点有误", "终点要在起点之后。")
+                return
+            self.mark_out = seconds
+            self.ed_mark_out.setText(self._mark_text(seconds))
+        self._sync_marks()
+        if which == "out":
+            self.commit_mark_range(snapshot=False)
+
+    def on_mark_moved(self, which: str, seconds: float) -> None:
+        """在时间轴上拖动「起」/「止」标记。"""
+        if which == "in":
+            self.mark_in = seconds
+        else:
+            self.mark_out = seconds
+        self.ed_mark_in.setText(
+            self._mark_text(self.mark_in) if self.mark_in is not None else "")
+        self.ed_mark_out.setText(
+            self._mark_text(self.mark_out) if self.mark_out is not None else "")
+        self.vplayer.slider.set_marks(self.mark_in, self.mark_out)
+
+    def on_mark_released(self, which: str, seconds: float) -> None:
+        self.on_mark_moved(which, seconds)
+        if (self.mark_in is not None and self.mark_out is not None
+                and self.mark_out - self.mark_in >= 1.0):
+            self.commit_mark_range()
+        else:
+            self.lbl_mark.setText("区间不足 1 秒，未加入时间段")
+
+    def apply_typed_mark(self, which: str) -> None:
+        """回车提交手输时间（保留原来的 5.10 / 18:03:30 等写法）。"""
+        widget = self.ed_mark_in if which == "in" else self.ed_mark_out
+        seconds = self._parse_mark_text(widget.text())
+        if seconds is None:
+            old = self.mark_in if which == "in" else self.mark_out
+            widget.setText(self._mark_text(old) if old is not None else "")
+            return
+        self._snapshot()
+        if which == "in":
+            # 新起点越过旧终点时顺手清掉终点，和「设为起点」按钮一个行为
+            if self.mark_out is not None and seconds >= self.mark_out - 1e-3:
+                self.mark_out = None
+                self.ed_mark_out.clear()
+            self.mark_in = seconds
+        else:
+            self.mark_out = seconds
+        self._sync_marks()
+        if self.mark_in is not None and self.mark_out is not None:
+            if self.mark_out <= self.mark_in:
+                QMessageBox.warning(self, "时间段有误", "终点必须大于起点。")
+                return
+            self.commit_mark_range(snapshot=False)
+
+    def _parse_mark_text(self, text: str) -> float | None:
+        text = (text or "").strip()
+        if not text:
+            return None
+        try:
+            if self.clock_mode():
+                tod = parse_clock_value(text)[0]
+                if self.cur_clock is None or not self.cur_clock.ok:
+                    raise ValueError("这个视频的画面时间还没读出来")
+                first = self.cur_clock.osd_epoch_at(0.0)
+                target = self._day_base(first) + tod
+                if target < first - 43200:      # 视频跨零点
+                    target += 86400.0
+                return self.cur_clock.pts_of_epoch(target)
+            return parse_mmss(text)
+        except ValueError as exc:
+            hint = ("支持 18:03:30 / 18：03：30 / 18.03.30 / 18:03 / "
+                    "2026-11-08 18:03:30") if self.clock_mode() else \
+                   "支持：5.10 / 5-10 / 5：10 / 5:10 / 00:05:10，纯数字按秒（如 310 = 5分10秒）。"
+            QMessageBox.warning(self, "时间格式有误", f"{exc}\n\n{hint}")
+            return None
+
+    def clear_marks(self) -> None:
+        self.mark_in = None
+        self.mark_out = None
+        self.ed_mark_in.clear()
+        self.ed_mark_out.clear()
+        self.lbl_mark.clear()
+        self._sync_marks()
+
+    def commit_mark_range(self, snapshot: bool = True) -> None:
+        """把当前首尾直接排进任务列表（画面时间吸附到整秒，四镜头才切出同样帧数）。"""
+        if not allow_run("mark_range"):
+            return
+        if self.mark_in is None or self.mark_out is None:
+            return
+        if self.mark_out <= self.mark_in:
+            QMessageBox.warning(self, "时间段有误", "终点必须大于起点。")
+            return
+        if self.clock_mode():
+            if self.cur_clock is None or not self.cur_clock.ok:
+                QMessageBox.warning(
+                    self, "还没有画面时间",
+                    "这个视频的画面时间还没读出来，等状态栏显示画面时间后再标记。")
+                return
+            first = self.cur_clock.osd_epoch_at(0.0)
+            base = self._day_base(first)
+            ei = self.cur_clock.osd_epoch_at(self.mark_in)
+            eo = self.cur_clock.osd_epoch_at(self.mark_out)
+            start = round(ei - self._day_base(ei)) % 86400
+            end = round(eo - self._day_base(eo)) % 86400
+            if end <= start:
+                QMessageBox.information(
+                    self, "这一段跨了零点",
+                    "时间段是「当天时:分:秒」口径，跨零点请分两次各标一段。")
+                return
+            # 标记也吸附到整秒，进度条上看得到实际会切的位置
+            d_in = int((ei - base) // 86400)
+            d_out = int((eo - base) // 86400)
+            self.mark_in = self.cur_clock.pts_of_epoch(base + d_in * 86400 + start)
+            self.mark_out = self.cur_clock.pts_of_epoch(base + d_out * 86400 + end)
+            self.ed_mark_in.setText(format_clock(start))
+            self.ed_mark_out.setText(format_clock(end))
+            line = f"{format_clock(start)}-{format_clock(end)}"
+        else:
+            start, end = self.mark_in, self.mark_out
+            if self.cur_info is not None and end > self.cur_info.duration + 0.05:
+                self.log("warn", f"终点 {format_tc_short(end)} 超出视频时长 "
+                                 f"{format_tc_short(self.cur_info.duration)}，超出部分会被截断")
+            line = f"{format_tc_short(start)}-{format_tc_short(end)}"
+        self._sync_marks()
+        self._push_job(line, snapshot=snapshot)
+        self._schedule_replan()
+
+    # ------------------------------------------------------------ 撤销
+    def _snapshot(self) -> None:
+        """记下当前首尾标记与任务列表，供「撤销」整步回退。"""
+        self._history.append({
+            "in": self.mark_in,
+            "out": self.mark_out,
+            "jobs": [dict(j) for j in self._jobs],
+        })
+        if len(self._history) > 60:
+            self._history.pop(0)
+
+    def _restore(self, snap: dict) -> None:
+        self.mark_in = snap["in"]
+        self.mark_out = snap["out"]
+        self.ed_mark_in.setText(
+            self._mark_text(self.mark_in) if self.mark_in is not None else "")
+        self.ed_mark_out.setText(
+            self._mark_text(self.mark_out) if self.mark_out is not None else "")
+        self._jobs = [dict(j) for j in snap["jobs"]]
+        self._refresh_jobs()
+        self._sync_marks()
+        self._schedule_replan()
+
+    # ------------------------------------------------------------ 任务列表
+    def _push_job(self, text: str, master: str | None = None, snapshot: bool = True) -> bool:
+        """把一段「起-止」排进任务列表；同一段 + 同一主镜头不重复加。"""
+        if not allow_run("add_job"):
+            return False
+        text = (text or "").strip()
+        try:
+            pairs = parse_clock_ranges(text)
+        except ValueError as exc:
+            QMessageBox.warning(self, "时间段有误", str(exc))
+            return False
+        if not pairs:
+            return False
+        master = (self.cmb_master.currentData() or "") if master is None else master
+        if any(j.get("ranges") == text and (j.get("master") or "") == master
+               for j in self._jobs):
+            self.lbl_mark.setText(f"{text} 已在任务列表里（换个终点或换主镜头会另排一条）")
+            return False
+        head = f"{format_clock(round(pairs[0][0]))} → {format_clock(round(pairs[0][1]))}"
+        label = head + (f" 等 {len(pairs)} 段" if len(pairs) > 1 else "")
+        if snapshot:
+            self._snapshot()
+        self._jobs.append({"ranges": text, "master": master,
+                           "label": label, "count": len(pairs)})
+        self._refresh_jobs()
+        self.tbl_jobs.scrollToBottom()
+        who = camera_tag(master) if master else "自动（各镜头各读自己的画面时间）"
+        self.log("info", f"已排任务 {len(self._jobs)}：{text}｜主镜头 {who}")
+        return True
+
+    def _restore_jobs_from_text(self, text: str) -> None:
+        """上次保存的时间段 → 任务列表（主镜头一律按「自动」）。"""
+        self._jobs = []
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                pairs = parse_clock_ranges(line)
+            except ValueError:
+                continue
+            if not pairs:
+                continue
+            head = f"{format_clock(round(pairs[0][0]))} → {format_clock(round(pairs[0][1]))}"
+            self._jobs.append({
+                "ranges": line, "master": "",
+                "label": head + (f" 等 {len(pairs)} 段" if len(pairs) > 1 else ""),
+                "count": len(pairs)})
+        self._refresh_jobs()
+
+    def del_job(self) -> None:
+        rows = sorted({i.row() for i in self.tbl_jobs.selectedIndexes()}, reverse=True)
+        if not rows:
+            QMessageBox.information(self, "提示", "先在任务列表里选一行（可按住 Ctrl 多选）。")
+            return
+        self._snapshot()
+        for r in rows:
+            if 0 <= r < len(self._jobs):
+                self._jobs.pop(r)
+        self._refresh_jobs()
+        self.log("info", f"已删除 {len(rows)} 条任务，剩 {len(self._jobs)} 条")
+
+    def clear_jobs(self) -> None:
+        if not self._jobs:
+            return
+        self._snapshot()
+        self._jobs.clear()
+        self._refresh_jobs()
+        self.log("info", "已清空任务列表")
+
+    def reset_jobs(self) -> None:
+        """重置：清掉任务列表里的全部任务，并把首尾标记一起清掉。"""
+        n = len(self._jobs)
+        self._snapshot()
+        self._jobs.clear()
+        self._refresh_jobs()
+        self.clear_marks()
+        self.lbl_mark.setText("已重置：清空任务列表与首尾标记")
+        self.status_label.setText("空闲")
+        self.log("info", f"已重置（清掉 {n} 条任务与首尾标记）")
+
+    def undo_job(self) -> None:
+        """撤销上一步：首尾标记与任务列表一起回到操作前。"""
+        if not self._history:
+            self.lbl_mark.setText("没有可撤销的操作")
+            self.status_label.setText(f"已排 {len(self._jobs)} 条任务" if self._jobs else "空闲")
+            return
+        self._restore(self._history.pop())
+        mark = "无标记"
+        if self.mark_in is not None and self.mark_out is not None:
+            mark = f"{self._mark_text(self.mark_in)}~{self._mark_text(self.mark_out)}"
+        elif self.mark_in is not None:
+            mark = f"起点 {self._mark_text(self.mark_in)}"
+        self.lbl_mark.setText(
+            f"已撤销一步：标记 {mark}｜任务 {len(self._jobs)} 条")
+        self.status_label.setText(f"已排 {len(self._jobs)} 条任务" if self._jobs else "空闲")
+        self.log("info", f"撤销一步：标记 {mark}，任务剩 {len(self._jobs)} 条")
+
+    def _refresh_jobs(self) -> None:
+        self.tbl_jobs.setRowCount(len(self._jobs))
+        for i, job in enumerate(self._jobs):
+            values = [str(i + 1), job.get("label", ""),
+                      camera_tag(job["master"]) if job.get("master") else "自动",
+                      str(job.get("count", 1))]
+            for j, v in enumerate(values):
+                item = QTableWidgetItem(v)
+                if j in (0, 2, 3):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.tbl_jobs.setItem(i, j, item)
+
+    # ------------------------------------------------------------ 任务执行
+    def start_job(self) -> None:
+        """一个按钮跑完整流程：分段 → 抽帧（抽帧可在「抽帧」页关掉）。"""
+        if not allow_run("start_job"):
+            return
+        self._start_task("both")
+
+    def _range_label(self, text: str, clock: bool) -> str:
+        """时间段文本 → 显示用标签（内置时间口径）。"""
+        try:
+            pairs = parse_clock_ranges(text) if clock else parse_ranges(text)
+        except ValueError:
+            return ""
+        if not pairs:
+            return ""
+        if clock:
+            head = f"{format_clock(round(pairs[0][0]))} → {format_clock(round(pairs[0][1]))}"
+        else:
+            head = f"{format_tc_short(pairs[0][0])} → {format_tc_short(pairs[0][1])}"
+        return head + (f" 等 {len(pairs)} 段" if len(pairs) > 1 else "")
+
+    def _start_task(self, task: str) -> None:
+        if not self.files:
+            QMessageBox.information(self, "提示", "队列为空，请先添加视频。")
+            return
+        # 每次运行都新建批次目录（历史结果原样保留），所以处理过的文件也允许再跑
+        pending = list(self.files)
+        s = self.collect_settings()
+        clock = True
+
+        jobs = [dict(j) for j in self._jobs]
+        if not jobs:
+            # 任务列表空但标记还在：按当前标记的这一段跑一条
+            text = self._mark_range_text()
+            if text:
+                jobs = [{"ranges": text, "master": self.cmb_master.currentData() or "",
+                         "label": self._range_label(text, clock), "count": 0}]
+                self.log("info", "任务列表为空，按当前标记的这段时间跑一条任务")
+        if not jobs:
+            QMessageBox.information(self, "提示", "还没有任务：先在预览区标好起点和终点，"
+                                            "点「设为终点」就会排进任务列表。")
+            return
+
+        for job in jobs:
+            text = job.get("ranges") or ""
+            if not text:
+                QMessageBox.warning(self, "提示", "任务里的时间段是空的，请先填入时间。")
+                return
+            try:
+                pairs = parse_clock_ranges(text)
+            except ValueError as exc:
+                QMessageBox.warning(self, "时间段有误",
+                                    f"{job.get('label') or text}\n{exc}")
+                return
+            if not pairs:
+                QMessageBox.warning(self, "提示",
+                                    "请先填入时间段，例如 18:03:30-18:03:45")
+                return
+            job["count"] = len(pairs)
+            if not job.get("label"):
+                job["label"] = self._range_label(text, clock)
+
+        save_settings(s)
+        root = s.output_root or output_root()
+        os.makedirs(root, exist_ok=True)
+        batch = make_batch_dir(root)
+        self._last_batch = batch
+        self.thumbs.clear_frames()
+        self.log("info", f"本次批次：{batch}｜{len(jobs)} 条任务")
+        for i, job in enumerate(jobs, 1):
+            master = job.get("master") or ""
+            self.log("info", f"任务 {i}：{job.get('label') or '按设置'}｜主镜头 "
+                             f"{camera_tag(master) if master else '自动（各镜头各读自己的画面时间）'}")
+
+        self.worker = JobWorker(pending, s, root, task=task, batch_dir=batch,
+                                jobs=jobs, parent=self)
+        self.worker.log_signal.connect(self.log)
+        self.worker.file_started.connect(self._on_file_started)
+        self.worker.plan_ready.connect(self._on_plan_ready)
+        self.worker.seg_done.connect(self._on_seg_done)
+        self.worker.frames_done.connect(self._on_frames)
+        self.worker.file_done.connect(self._on_file_done)
+        self.worker.overall.connect(self._on_overall)
+        self.worker.finished_all.connect(self._on_finished)
+        self.worker.start()
+
+        self._summary = {}
+        for f in pending:
+            row = self.rows[f]
+            self.table.item(row, 3).setText(STATUS_TEXT["running"])
+            self.table.item(row, 4).setText("0%")
+        self.btn_start.setEnabled(False)
+        self.btn_pause.setEnabled(True)
+        for b in (self.btn_del_job, self.btn_clear_jobs,
+                  self.btn_mark_reset, self.btn_mark_undo):
+            b.setEnabled(False)
+        self.status_label.setText("分段 + 抽帧中")
+
+    def toggle_pause(self) -> None:
+        if not allow_run("pause_job"):
+            return
+        if not self.worker:
+            return
+        if self.btn_pause.text() == "暂停":
+            self.worker.pause()
+            self.btn_pause.setText("继续")
+            self.status_label.setText("已暂停")
+        else:
+            self.worker.resume()
+            self.btn_pause.setText("暂停")
+            self.status_label.setText("处理中")
+
+    def stop_job(self) -> None:
+        if not allow_run("stop_job"):
+            return
+        if self.worker:
+            self.worker.cancel()
+            self.status_label.setText("正在停止…")
+
+    def _on_file_started(self, row: int, path: str) -> None:
+        self.thumbs.clear_frames()
+        self.last_job_dir = ""
+        self._set_row_status(path, "处理中")
+
+    def _on_plan_ready(self, row: int, segments: list, stats: dict) -> None:
+        job_dir = stats.get("job_dir", "")
+        if job_dir:
+            self.last_job_dir = job_dir
+        if self.cur_path and row < len(self.files) and self.files[row] == self.cur_path:
+            self.cur_segments = segments
+            self.timeline.set_segments(segments)
+
+    def _on_seg_done(self, row: int, idx: int, payload: dict) -> None:
+        if row >= len(self.files):
+            return
+        path = self.files[row]
+        total = max(1, len(self.cur_segments)) if path == self.cur_path else None
+        if total:
+            done = sum(1 for r in range(self.table.rowCount())
+                       if self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) == path)
+            pct = min(99, int(idx / total * 100))
+            self._set_row_progress(path, f"{pct}%")
+        status = payload.get("status")
+        if status == "failed":
+            self._set_row_status(path, "有失败段")
+
+    def _on_frames(self, row: int, idx: int, paths: list) -> None:
+        if not paths:
+            return
+        items = []
+        for p in paths:
+            try:
+                base = os.path.splitext(os.path.basename(p))[0]
+                parts = base.split("_")
+                tc = parts[-1].replace("-", ":")
+                sec = parse_timecode(tc)
+            except Exception:
+                sec = 0.0
+            items.append((p, sec))
+        self.thumbs.add_frames(items)
+
+    def _on_file_done(self, row: int, ok: bool, message: str) -> None:
+        if row >= len(self.files):
+            return
+        path = self.files[row]
+        self._set_row_status(path, "完成" if ok else "失败")
+        self._set_row_progress(path, "100%" if ok else "—")
+        if ok:
+            self.last_job_dir = message
+            self._collect_summary(os.path.basename(path), message)
+
+    def _collect_summary(self, name: str, job_dir: str) -> None:
+        """从一个任务目录读出每段的画面时间/帧数/抽帧张数，留给跑完做跨镜头对照。"""
+        payload = load_payload(job_dir)
+        if not payload:
+            return
+        # 多任务时同名文件会重复，按「任务目录/文件名」分开记
+        task = os.path.basename(os.path.dirname(os.path.abspath(job_dir)))
+        key = f"{task}/{name}"
+        items = []
+        for r in rows_from_payload(payload):
+            items.append({
+                "idx": r.seg_index,
+                "clock": (r.clock_start, r.clock_end),
+                "frames": r.frames,
+                "extracted": r.frames_extracted,
+                "file": os.path.basename(r.rel_path),
+            })
+        if items:
+            self._summary[key] = items
+            self.log("info", f"{key}：{len(items)} 段｜"
+                             + "｜".join(f"{i['clock'][0][-8:] if i['clock'][0] else i['idx']} "
+                                         f"{i['frames']}帧 {i['extracted']}张" for i in items))
+
+    def _report_consistency(self) -> None:
+        """所有文件跑完后，按任务分组、按段号横向比：画面时间、帧数、抽帧张数都要一样。"""
+        groups: dict[str, dict[str, list]] = {}
+        for key, items in self._summary.items():
+            task, _sep, fname = key.partition("/")
+            groups.setdefault(task or "本次任务", {})[fname] = items
+        for task, files in groups.items():
+            if len(files) < 2:
+                continue
+            self._report_task(task, files)
+
+    def _report_task(self, task: str, files: dict[str, list]) -> None:
+        names = list(files)
+        count = min(len(files[n]) for n in names)
+        bad: list[str] = []
+        self.log("info", f"[{task}] 跨镜头对照（同段：画面时间应相同、帧数与抽帧张数应完全一致）")
+        for i in range(count):
+            clocks = {files[n][i]["clock"] for n in names}
+            frames = {files[n][i]["frames"] for n in names}
+            shots = {files[n][i]["extracted"] for n in names}
+            head = files[names[0]][i]
+            tail = ""
+            if len(clocks) > 1:
+                tail += "｜画面时间不一致：" + ", ".join(
+                    f"{n}={files[n][i]['clock'][0]}-{files[n][i]['clock'][1]}" for n in names)
+            if len(frames) > 1:
+                tail += "｜帧数不一致：" + ", ".join(
+                    f"{n}={files[n][i]['frames']}" for n in names)
+            if len(shots) > 1:
+                tail += "｜张数不一致：" + ", ".join(
+                    f"{n}={files[n][i]['extracted']}" for n in names)
+            line = (f"段 {head['idx']:02d}：{head['clock'][0]} → {head['clock'][1]}｜"
+                    f"{head['frames']} 帧｜{head['extracted']} 张")
+            if tail:
+                bad.append(line + tail)
+                self.log("warn", line + tail)
+            else:
+                self.log("ok", line + f"｜{len(names)} 个文件一致")
+        lens = {n: len(v) for n, v in files.items()}
+        if len(set(lens.values())) > 1:
+            self.log("warn", f"[{task}] 段数不一致：" + "，".join(f"{n}={c} 段" for n, c in lens.items()))
+        if bad:
+            self.log("warn", f"[{task}] 有 {len(bad)} 段在文件之间不一致，请核对源视频的时间段设置")
+        else:
+            self.log("ok", f"[{task}] {len(names)} 个文件的每段画面时间、帧数、抽帧张数完全一致")
+
+    def _on_overall(self, done: int, total: int, frac: float) -> None:
+        if total <= 0:
+            return
+        self.progress.setValue(min(100, int((done + frac) / total * 100)))
+
+    def _on_finished(self, ok: bool, message: str) -> None:
+        self.btn_start.setEnabled(True)
+        self.btn_pause.setEnabled(False)
+        for b in (self.btn_del_job, self.btn_clear_jobs,
+                  self.btn_mark_reset, self.btn_mark_undo):
+            b.setEnabled(True)
+        self.btn_pause.setText("暂停")
+        self.status_label.setText("完成" if ok else "结束（有错误）")
+        self.progress.setValue(100 if ok else self.progress.value())
+        self.log("ok" if ok else "warn", message)
+        self._report_consistency()
+        self.worker = None
+
+    def _set_row_status(self, path: str, text: str) -> None:
+        row = self.rows.get(path)
+        if row is not None and self.table.item(row, 3):
+            self.table.item(row, 3).setText(text)
+
+    def _set_row_progress(self, path: str, text: str) -> None:
+        row = self.rows.get(path)
+        if row is not None and self.table.item(row, 4):
+            self.table.item(row, 4).setText(text)
+
+    # ------------------------------------------------------------ 输出/校验
+    def choose_output(self) -> None:
+        if not allow_run("choose_output"):
+            return
+        folder = QFileDialog.getExistingDirectory(self, "选择输出根目录",
+                                                  self.ed_out.text() or output_root())
+        if folder:
+            self.ed_out.setText(folder)
+
+    def open_output_dir(self) -> None:
+        if not allow_run("open_output_dir"):
+            return
+        target = (self._last_batch or self.last_job_dir
+                  or self.ed_out.text().strip() or output_root())
+        os.makedirs(target, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+
+    def _mode_label(self, s: Settings) -> str:
+        return "时间段列表（画面内置时间）/ 精确重编码"
+
+    def export_table(self) -> None:
+        """把当前视频的切分时间区间导出成 Excel / CSV。"""
+        if not allow_run("export_table"):
+            return
+        if self.cur_info is None or not self.cur_segments:
+            QMessageBox.information(
+                self, "提示",
+                "当前没有可导出的切分区间。\n先添加视频、填好时间段，"
+                "右侧时间轴出现段块后再导出。")
+            return
+        s = self.collect_settings()
+        stem = os.path.splitext(os.path.basename(self.cur_path))[0]
+        folder = (self.settings.last_input_dir or os.path.dirname(self.cur_path)
+                  or os.path.expanduser("~"))
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出时间区间表格", os.path.join(folder, f"{stem}_时间区间.xlsx"),
+            "Excel 表格 (*.xlsx);;CSV 表格 (*.csv)")
+        if not path:
+            return
+        rows = from_segments(self.cur_segments)
+        meta = [
+            ("源文件", os.path.basename(self.cur_path)),
+            ("源时长", format_tc(self.cur_info.duration)),
+            ("输出段数", f"{len(rows)} 段"),
+            ("区间合计", format_tc(sum(r.dur for r in rows))),
+            ("切分方式", self._mode_label(s)),
+            ("切点精度", "精确重编码"),
+            ("生成时间", time.strftime("%Y-%m-%d %H:%M:%S")),
+        ]
+        try:
+            files = write_report(path, os.path.basename(self.cur_path), rows, meta,
+                                 also_csv=False)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+        self.log("ok", f"时间区间表格已导出：{files[0]}")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(files[0])))
+
+    def verify_result(self) -> None:
+        if not allow_run("verify_segments"):
+            return
+        target = self.last_job_dir
+        if not target or not os.path.exists(os.path.join(target, "manifest.json")):
+            target = QFileDialog.getExistingDirectory(self, "选择包含 manifest.json 的任务目录")
+        if not target:
+            return
+        self.log("info", f"开始校验：{target}")
+        task = _VerifyTask(target)
+        task.signals.done.connect(self._on_verify_done)
+        task.signals.error.connect(lambda _p, e: self.log("error", f"校验失败：{e}"))
+        QThreadPool.globalInstance().start(task)
+
+    def _on_verify_done(self, job_dir: str, result: object) -> None:
+        data = result or {}
+        if data.get("ok"):
+            self.log("ok", f"校验通过：{data.get('segments')} 段，报告 {data.get('report')}")
+        else:
+            self.log("warn", f"校验发现问题 {len(data.get('issues', []))} 条：")
+            for issue in data.get("issues", [])[:20]:
+                self.log("warn", "  · " + issue)
+        if data.get("report"):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(data["report"])))
+
+    # ------------------------------------------------------------ 日志
+    def log(self, level: str, message: str) -> None:
+        color = LEVEL_COLOR.get(level, "#b8bec5")
+        stamp = time.strftime("%H:%M:%S")
+        self.log_view.append(
+            f'<span style="color:#6b737b">[{stamp}]</span> '
+            f'<span style="color:{color}">{html.escape(str(message))}</span>')
+        bar = self.log_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    # ------------------------------------------------------------ 关闭
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self.worker is not None:
+            self.worker.cancel()
+            self.worker.wait(4000)
+        try:
+            self.vplayer.stop()
+        except Exception:
+            pass
+        save_settings(self.collect_settings())
+        super().closeEvent(event)

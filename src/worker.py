@@ -1,0 +1,784 @@
+"""后台任务线程：探测 → 规划 → 切段 → 抽帧 → 校验 → 写清单。"""
+from __future__ import annotations
+
+import os
+import shutil
+import threading
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, replace
+
+from PyQt6.QtCore import QThread, pyqtSignal
+
+from . import sampling
+from .config import Settings, params_fingerprint, sampling_arg
+from .clock import clock_ranges_to_pts, clock_stamp, read_clock
+from .extractor import extract_segment
+from .manifest import (DIR_FRAMES, DIR_LOGS, DIR_ORIGIN, DIR_SEGMENTS, RunState,
+                       SegmentRow, build_plan_id, build_seg_name, camera_tag,
+                       load_payload, make_batch_dir, rows_from_payload,
+                       segments_from_payload, update_frames, update_row_from_file,
+                       write_manifest)
+from .paths import logs_dir  # noqa: F401  (保留给日志路径扩展)
+from .planner import (PlanStats, Segment, parse_ranges, plan, plan_ranges,
+                      resolve_targets)
+from .preflight import PreflightError, check_writable, free_gb
+from .probe import keyframe_stats, list_keyframes, probe_media, verify_segment
+from .quality import pct_to_qv
+from .segmenter import container_for, run_segment, tail_error
+from .timecode import format_clock, parse_clock_ranges, safe_name
+
+
+class JobWorker(QThread):
+    log_signal = pyqtSignal(str, str)            # level, message
+    file_started = pyqtSignal(int, str)          # row, path
+    probe_done = pyqtSignal(int, dict)           # row, info
+    plan_ready = pyqtSignal(int, list, dict)     # row, segments, stats
+    seg_started = pyqtSignal(int, int, str)      # row, seg_idx, name
+    seg_done = pyqtSignal(int, int, dict)        # row, seg_idx, row_dict
+    frames_done = pyqtSignal(int, int, list)     # row, seg_idx, [paths]
+    file_done = pyqtSignal(int, bool, str)       # row, ok, message
+    overall = pyqtSignal(int, int, float)        # 已完成文件, 总文件, 当前文件进度 0..1
+    finished_all = pyqtSignal(bool, str)
+
+    def __init__(self, files: list[str], settings: Settings, output_root: str,
+                 task: str = "both", batch_dir: str = "", master: str = "",
+                 parent=None, jobs: list[dict] | None = None,
+                 job_dirs: list[str] | None = None):
+        super().__init__(parent)
+        self.files = list(files)
+        self.settings = settings
+        self.output_root = output_root
+        self.task = task                          # segment | frames | both
+        self.batch_dir = batch_dir                # 本次运行的批次目录，空则 run 里新建
+        self.master = master or ""                # 没有 jobs 时的主镜头（兼容旧调用）
+        self.jobs = list(jobs or [])              # [{ranges, master, label}, ...]
+        self.job_dirs = list(job_dirs or [])      # 指定任务目录（只抽帧时复用已有目录）
+        self._master: dict | None = None          # 当前任务主镜头算出的切分基准
+        self._job_dir = ""                        # 当前任务的输出目录
+        self._job_meta = {"idx": 1, "label": "", "master": ""}   # 当前任务（映射记录用）
+        self._map_rows: list[dict] = []           # 内置时间 ↔ 本镜头 PTS 的映射记录
+        self._tags: dict[str, str] = {}           # 镜头标识 → 源文件路径
+        self._cancel = threading.Event()
+        self._pause = threading.Event()
+        self._pause.set()                        # set 表示允许继续
+        self._lock = threading.Lock()
+        self.current_proc = None
+
+    # ---------- 控制 ----------
+    def pause(self) -> None:
+        self._pause.clear()
+        self.log_signal.emit("info", "已暂停：当前段结束后不再启动新段")
+
+    def resume(self) -> None:
+        self._pause.set()
+        self.log_signal.emit("info", "已继续")
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        self._pause.set()
+        self.log_signal.emit("warn", "正在停止，等待当前 ffmpeg 退出…")
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    def _wait_if_paused(self) -> bool:
+        while not self._pause.wait(timeout=0.2):
+            if self._cancel.is_set():
+                return False
+        return not self._cancel.is_set()
+
+    # ---------- 主流程 ----------
+    def run(self) -> None:  # noqa: C901
+        ok_count, fail_count = 0, 0
+        try:
+            if not self.batch_dir:
+                self.batch_dir = make_batch_dir(self.output_root)
+            # 先确认输出目录真能写，别跑了一半才发现是只读盘
+            try:
+                check_writable(self.batch_dir, "批次输出目录")
+            except PreflightError as exc:
+                self.log_signal.emit("error", str(exc))
+                self.finished_all.emit(False, str(exc))
+                return
+            free = free_gb(self.batch_dir)
+            if 0 <= free < 2.0:
+                self.log_signal.emit("warn", f"输出所在磁盘只剩 {free:.1f}GB，"
+                                             f"抽帧与镜像原视频可能写不下")
+            jobs = self.jobs or [{"ranges": "", "master": self.master, "label": ""}]
+            total = max(1, len(jobs) * len(self.files))
+            done = 0
+            for ji, job in enumerate(jobs, 1):
+                if self.cancelled:
+                    break
+                # 每条任务都重新定基准：主镜头和时间段都可能换成另一组
+                self._master = None
+                self._tags.clear()
+                master = job.get("master") or ""
+                ranges_text = job.get("ranges") or ""
+                label = job.get("label") or self._range_label(ranges_text)
+                self._job_dir = (self.job_dirs[ji - 1] if ji - 1 < len(self.job_dirs)
+                                 and self.job_dirs[ji - 1]
+                                 else self._task_dir(ji, label, master))
+                os.makedirs(self._job_dir, exist_ok=True)
+                check_writable(self._job_dir, f"任务 {ji} 目录")
+                self._job_meta = {
+                    "idx": ji, "label": label,
+                    "master": camera_tag(master) if master else "自动",
+                }
+                self.log_signal.emit(
+                    "info", f"任务 {ji}/{len(jobs)}：{label or '按设置'}"
+                            f"｜主镜头 {camera_tag(master) if master else '自动（各镜头各读自己的画面时间）'}"
+                            f"｜输出 {os.path.basename(self._job_dir)}")
+
+                order = list(enumerate(self.files))
+                if master:
+                    if any(os.path.normcase(p) == os.path.normcase(master)
+                           for p in self.files):
+                        # 主镜头先跑：它定下内置时间，其余镜头照着对齐
+                        order.sort(key=lambda t: 0 if os.path.normcase(t[1])
+                                   == os.path.normcase(master) else 1)
+                        self.log_signal.emit(
+                            "info", f"本次以 {camera_tag(master)} 为主镜头："
+                                    f"它定下画面内置时间，其余镜头各自按自己的内置时间对齐切分")
+                    else:
+                        self.log_signal.emit(
+                            "warn", "选定的主镜头不在本次队列里，改按各镜头自己的画面时间切分")
+                        master = ""
+                for row, path in order:
+                    if self.cancelled:
+                        break
+                    self.overall.emit(done, total, 0.0)
+                    try:
+                        self._process_file(row, path, job_dir=self._job_dir,
+                                           ranges_text=ranges_text, master=master)
+                        ok_count += 1
+                    except Exception as exc:  # noqa: BLE001
+                        fail_count += 1
+                        self.log_signal.emit("error", f"{os.path.basename(path)}：{exc}")
+                        self.log_signal.emit("error", traceback.format_exc(limit=3))
+                        self.file_done.emit(row, False, str(exc))
+                    done += 1
+                    self.overall.emit(done, total, 1.0)
+            self._write_mapping()
+            msg = f"完成 {ok_count} 个文件" + (f"，失败 {fail_count} 个" if fail_count else "")
+            if len(jobs) > 1:
+                msg += f"（{len(jobs)} 个任务）"
+            self.finished_all.emit(fail_count == 0, msg)
+        except Exception as exc:  # noqa: BLE001
+            self.finished_all.emit(False, f"任务异常：{exc}")
+            self.log_signal.emit("error", traceback.format_exc())
+
+    # ---------- 任务目录 / 映射记录 ----------
+    def _range_label(self, text: str) -> str:
+        """把时间段文本变成显示用的内置时间标签，如 18:03:30 → 18:03:40。"""
+        try:
+            pairs = parse_clock_ranges(text)
+        except ValueError:
+            return ""
+        if not pairs:
+            return ""
+        head = f"{format_clock(round(pairs[0][0]))} → {format_clock(round(pairs[0][1]))}"
+        return head + (f" 等 {len(pairs)} 段" if len(pairs) > 1 else "")
+
+    def _task_dir(self, idx: int, label: str, master: str) -> str:
+        """批次下的任务目录：任务01_18-03-30__18-03-40_主F。"""
+        tag = camera_tag(master) if master else "自动"
+        name = f"任务{idx:02d}"
+        if label:
+            clean = (label.replace(":", "-").replace("→", "__").replace(" ", "")
+                     .replace("等", "_等"))
+            name += f"_{clean}"
+        name += f"_主{tag}"
+        path = os.path.join(self.batch_dir, safe_name(name, 80))
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def _write_mapping(self) -> None:
+        """把本次所有任务的内置时间 → 本镜头 PTS 映射写成表格，放在批次根目录。"""
+        if not self._map_rows:
+            return
+        try:
+            from .report import write_mapping_report
+
+            files = write_mapping_report(self.batch_dir, self._map_rows)
+            if files:
+                self.log_signal.emit("ok", f"映射记录：{os.path.basename(files[0])}")
+        except Exception as exc:  # noqa: BLE001
+            self.log_signal.emit("warn", f"映射记录写入失败：{exc}")
+
+    # ---------- 输出目录 ----------
+    def _camera_dir(self, path: str, job_dir: str) -> str:
+        """任务目录下的镜头子文件夹：<批次>\\<任务>\\<镜头>\\。"""
+        tag = camera_tag(path)
+        holder = self._tags.get(tag)
+        if holder is not None and os.path.normcase(holder) != os.path.normcase(path):
+            n = 2
+            while f"{tag}_{n}" in self._tags:
+                n += 1
+            tag = f"{tag}_{n}"
+        self._tags[tag] = path
+        cam_dir = os.path.join(job_dir, tag)
+        os.makedirs(cam_dir, exist_ok=True)
+        return cam_dir
+
+    def _mirror_source(self, path: str, job_dir: str) -> None:
+        """原视频放进镜头目录的「原视频」：同盘用硬链接，跨盘才真复制。"""
+        dst_dir = os.path.join(job_dir, DIR_ORIGIN)
+        os.makedirs(dst_dir, exist_ok=True)
+        dst = os.path.join(dst_dir, os.path.basename(path))
+        try:
+            if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(path):
+                return
+            if os.path.exists(dst):
+                os.remove(dst)
+            try:
+                os.link(path, dst)
+                way = "硬链接"
+            except OSError:
+                shutil.copy2(path, dst)
+                way = "复制"
+            self.log_signal.emit(
+                "info", f"原视频已放入（{way}）：{DIR_ORIGIN}\\{os.path.basename(dst)}")
+        except OSError as exc:
+            self.log_signal.emit("warn", f"原视频放入失败：{exc}")
+
+    def _process_file(self, row: int, path: str, job_dir: str = "",
+                      ranges_text: str = "", master: str = "") -> None:
+        s = self.settings
+        self.file_started.emit(row, path)
+        self.log_signal.emit("info", f"开始处理：{path}")
+
+        info = probe_media(path)
+        keys = list_keyframes(path) if self.task != "frames" else []
+        kstats = keyframe_stats(keys) if keys else keyframe_stats([])
+        info_dict = info.to_dict()
+        info_dict["keyframe"] = kstats
+        self.probe_done.emit(row, info_dict)
+        self.log_signal.emit(
+            "info",
+            f"时长 {info.duration:.1f}s｜{info.width}×{info.height}｜{info.fps_float:.3f}fps"
+            + (f"｜关键帧 {kstats['count']} 个（GOP 中位 {kstats['median_gop']}s，最大 {kstats['max_gop']}s）"
+               if keys else ""))
+
+        fp = params_fingerprint(s)
+        job_dir = self._camera_dir(path, job_dir or self.batch_dir)
+        prev_state = None
+        self._mirror_source(path, job_dir)
+        if self.task == "frames":
+            self._process_frames_only(row, path, info, job_dir)
+            return
+
+        clock_anchor = None
+        clock_day0 = 0.0
+        clock_pairs: list[tuple[float, float]] = []
+        precision = s.precision_mode
+        is_master = bool(master) and os.path.normcase(path) == os.path.normcase(master)
+        follow = (self._master is not None and not is_master
+                  and s.segment_mode == "ranges" and s.time_base == "clock")
+
+        if follow:
+            segs, stats, clock_day0, clock_pairs, precision = self._follow_master(
+                self._master, info, path, s)
+        elif s.segment_mode == "ranges":
+            if s.time_base == "clock":
+                clock_anchor, precision = self._resolve_clock(path, info, s)
+                ranges_osd = parse_clock_ranges(ranges_text or s.custom_ranges)
+                # 输入时间统一四舍五入到最近整秒，并按帧数固定段长：
+                # 四个镜头用同一套秒数 → 同一段帧数完全一致
+                ranges, notes, clock_day0, clock_pairs = clock_ranges_to_pts(
+                    ranges_osd, clock_anchor, info.duration, info.fps_float)
+                for note in notes:
+                    level = "warn" if ("跳过" in note or "收拢" in note or "重叠" in note) else "info"
+                    self.log_signal.emit(level, note)
+                if not ranges:
+                    raise RuntimeError("时间段全部落在视频画面时间范围之外，请核对输入时间")
+            else:
+                ranges = parse_ranges(ranges_text or s.custom_ranges)
+            segs, stats = plan_ranges(ranges, keys, info.duration, info.fps_float,
+                                      s.snap_policy, precision)
+        else:
+            targets = resolve_targets(s.segment_mode, info.duration, s.seg_length,
+                                      s.custom_cuts, info.fps_float)
+            segs, stats = plan(s.precision_mode, targets, info.duration, info.fps_float,
+                               keys, s.snap_policy, s.min_tail)
+
+        clock_sec: dict[int, tuple[float, float]] = {}
+        if clock_pairs and len(clock_pairs) == len(segs):
+            # 段文件时间戳直接用校准后的整秒（内置时间口径），播放器时间轴与画面
+            # 烧录时间逐秒对齐；不拿 PTS 反推，避免各镜头带进不到一帧的锚定残差。
+            segs = [replace(seg, ts_offset=pair[0])
+                    for seg, pair in zip(segs, clock_pairs)]
+            clock_sec = {seg.idx: pair for seg, pair in zip(segs, clock_pairs)}
+        elif clock_anchor is not None:
+            segs = [replace(seg, ts_offset=round(
+                clock_anchor.osd_epoch_at(seg.start) - clock_day0))
+                for seg in segs]
+
+        if not segs:
+            raise RuntimeError("没有可切分的段，请检查时间段/段长设置")
+        # 主镜头定下的切点：其余镜头照此切（帧数、时长、文件名时间完全一致）
+        if is_master and clock_anchor is not None:
+            self._master = {
+                "path": path,
+                "tag": camera_tag(path),
+                "day0": clock_day0,
+                "ranges": [(seg.start, seg.end) for seg in segs],
+                "frames": [seg.frames for seg in segs],
+                "pairs": [clock_sec.get(seg.idx,
+                                        (seg.ts_offset, seg.ts_offset + seg.dur))
+                          for seg in segs],
+            }
+            self.log_signal.emit(
+                "ok", f"主镜头 {self._master['tag']} 已定下 {len(segs)} 段的切点，"
+                      f"其余镜头将按此切分")
+        if clock_sec or clock_anchor is not None:
+            # 逐段报出画面时间与帧数：四个镜头对照着看，帧数应当完全一致
+            for seg in segs:
+                sb, sf = clock_sec.get(seg.idx, (None, None))
+                if sb is None:
+                    cs = clock_anchor.osd_text_at(seg.start, False)
+                    ce = clock_anchor.osd_text_at(seg.end, False)
+                else:
+                    cs = clock_stamp(clock_day0, sb, False)
+                    ce = clock_stamp(clock_day0, sf, False)
+                self.log_signal.emit(
+                    "info",
+                    f"段 {seg.idx:04d}：画面 {cs} → {ce}｜{seg.frames} 帧｜{seg.dur:.3f}s")
+        for w in stats.warnings:
+            self.log_signal.emit("warn", w)
+        if (s.precision_mode == "copy" and s.segment_mode == "fixed" and s.seg_length
+                and s.seg_length <= kstats["max_gop"]):
+            self.log_signal.emit(
+                "warn", f"段长 {s.seg_length:.0f}s 不大于最大关键帧间隔 {kstats['max_gop']}s，"
+                        f"无损模式会产生合并切点")
+
+        ext = container_for(path, s.container_mode)
+        plan_id = (prev_state or {}).get("plan_id") or build_plan_id(fp, path)
+        seg_dir = os.path.join(job_dir, DIR_SEGMENTS)
+        frames_root = os.path.join(job_dir, DIR_FRAMES)
+        log_dir = os.path.join(job_dir, DIR_LOGS)
+        for d in (seg_dir, frames_root, log_dir):
+            os.makedirs(d, exist_ok=True)
+        if s.extract_frames and self.task != "segment":
+            check_writable(frames_root, "抽帧目录")
+
+        state = RunState(job_dir)
+        try:
+            st = os.stat(path)
+            state.reset_if_changed(plan_id, params_fingerprint(s), path, st.st_size, st.st_mtime)
+        except OSError:
+            pass
+
+        self.plan_ready.emit(row, segs, {**asdict(stats), "ext": ext, "job_dir": job_dir,
+                                         "clock": clock_anchor.to_dict() if clock_anchor else {}})
+        self.log_signal.emit(
+            "info", f"规划 {len(segs)} 段｜模式 {stats.mode}｜最大吸附偏差 {stats.max_dev:.3f}s")
+
+        rows: list[SegmentRow] = []
+        pending: list[tuple] = []
+        for seg in segs:
+            name = build_seg_name(path, seg, ext, plan_id)
+            out_path = os.path.join(seg_dir, name)
+            r = SegmentRow(
+                plan_id=plan_id,
+                source_file=os.path.basename(path),
+                source_duration=round(info.duration, 3),
+                source_fps=f"{info.fps.numerator}/{info.fps.denominator}",
+                seg_index=seg.idx,
+                target_start=round(seg.target_start, 3),
+                actual_start=round(seg.start, 3),
+                actual_end=round(seg.end, 3),
+                duration=round(seg.dur, 3),
+                frames=seg.frames,
+                snap_dev=round(seg.snap_dev, 3),
+                rel_path=os.path.relpath(out_path, job_dir),
+                mode=stats.mode,
+                policy=stats.policy,
+                ts_offset=round(seg.ts_base, 3) if seg.ts_offset >= 0 else -1.0,
+            )
+            fallback_end = segs[seg.idx].target_start if seg.idx < len(segs) else info.duration
+            r.target_end = round(seg.target_end or fallback_end, 3)
+            if seg.idx in clock_sec:
+                sb, sf = clock_sec[seg.idx]
+                r.clock_start = clock_stamp(clock_day0, sb)
+                r.clock_end = clock_stamp(clock_day0, sf)
+            elif clock_anchor is not None:
+                r.clock_start = clock_anchor.osd_text_at(seg.start)
+                r.clock_end = clock_anchor.osd_text_at(seg.end)
+
+            if state.is_seg_done(seg.idx, out_path):
+                r.status = "skipped"
+                r.packets = state.seg_entry(seg.idx).get("packets", -1)
+                r.verify_ok = int(bool(state.seg_entry(seg.idx).get("verify_ok", 0)))
+                update_row_from_file(r, out_path)
+                self.log_signal.emit("info", f"段 {seg.idx:04d} 已存在，跳过切分")
+            else:
+                pending.append((seg, out_path, name, r))
+            rows.append(r)
+
+        if pending:
+            self._run_segments(row, info, pending, seg_dir, log_dir, precision)
+
+        # 抽帧（串行，避免与切段抢磁盘）；「仅分段」任务不抽帧
+        if s.extract_frames and self.task != "segment":
+            arg = sampling_arg(s)
+            for r in rows:
+                if self.cancelled:
+                    break
+                seg = segs[r.seg_index - 1]
+                self._extract_one(row, info, seg, r, frames_root, job_dir)
+                # 张数按「段内帧数」算，同一段在任何镜头上都应当是同一张数
+                want = sampling.expected_count(
+                    s.sampling_mode, arg, seg.dur, r.frames, info.fps_float,
+                    s.skip_first_frame)
+                if r.frames_extracted and r.frames_extracted != want:
+                    self.log_signal.emit(
+                        "warn", f"段 {r.seg_index:04d} 抽帧 {r.frames_extracted} 张，"
+                                f"按帧数应为 {want} 张（差 {r.frames_extracted - want}）")
+            done_shots = [f"段 {r.seg_index:04d} {r.frames_extracted} 张"
+                          for r in sorted(rows, key=lambda x: x.seg_index)
+                          if r.frames_extracted]
+            if done_shots:
+                self.log_signal.emit("info", "抽帧汇总：" + "｜".join(done_shots))
+            failed = [r for r in rows if r.status == "partial"]
+            if failed:
+                self.log_signal.emit(
+                    "warn", f"{len(failed)} 个段有缺帧，详见各段 _failures.csv；"
+                            f"重跑只补失败的点")
+
+        write_manifest(job_dir, rows, asdict(s), info_dict, stats, kstats)
+        self._write_range_report(job_dir, rows, path, info, s)
+        self._record_mapping(rows, path)
+        self.file_done.emit(row, True, job_dir)
+        self.log_signal.emit("ok", f"完成：{job_dir}")
+
+    def _record_mapping(self, rows, path: str) -> None:
+        """记一行「内置时间 → 本镜头 PTS」，批次结束后汇总成一份映射表。"""
+        meta = self._job_meta
+        tag = camera_tag(path)
+        with self._lock:
+            for r in rows:
+                self._map_rows.append({
+                    "task": meta.get("idx", 1),
+                    "label": meta.get("label", ""),
+                    "master": meta.get("master", ""),
+                    "camera": tag,
+                    "source": os.path.basename(path),
+                    "idx": r.seg_index,
+                    "clock_start": r.clock_start,
+                    "clock_end": r.clock_end,
+                    "pts_start": r.actual_start,
+                    "pts_end": r.actual_end,
+                    "frames": r.frames,
+                    "extracted": r.frames_extracted,
+                    "file": os.path.basename(r.rel_path),
+                })
+
+    def _follow_master(self, mst: dict, info, path: str, s: Settings,
+                       ) -> tuple[list[Segment], PlanStats, float,
+                                  list[tuple[float, float]], str]:
+        """跟随主镜头：内置时间照抄主镜头，切点按本镜头自己的画面时间换算。
+
+        主镜头定下的是「画面内置时间」区间（已校准到整秒，如 18:03:30→18:03:40）。
+        其余镜头各自读自己的 OSD 锚点，在**自己的视频**里找同一段内置时间，换成
+        自己的帧号——这样每段画面上的秒数与主镜头完全一致。直接把主镜头的 PTS
+        搬过来是不行的：各镜头时钟本身就差着零点几秒，搬过来后画面水印会对不上。
+        读不到本镜头画面时间时退回照抄主镜头 PTS，并明确提示。
+        """
+        anchor = None
+        if s.time_base == "clock":
+            tag = camera_tag(path)
+            self.log_signal.emit(
+                "info", f"跟随主镜头 {mst['tag']}：用它的内置时间在本镜头画面里找同样的段")
+            self.log_signal.emit("info", f"读取 {tag} 自己的画面时间，用于对齐主镜头的内置时间…")
+            anchor = read_clock(path, info.duration)
+            if anchor.ok:
+                self.log_signal.emit(
+                    "info", f"{tag} 画面时间 {anchor.osd_text_at(0)} → "
+                            f"{anchor.osd_text_at(info.duration)}（{anchor.message}）")
+            else:
+                self.log_signal.emit(
+                    "warn", f"{tag} 读不到画面时间（{anchor.message}），"
+                            f"改按主镜头的 PTS 直接切分，本镜头画面秒数可能与主镜头差半秒")
+        return self._segs_following(mst, info, anchor, camera_tag(path),
+                                    bool(s.time_base == "clock"))
+
+    def _segs_following(self, mst: dict, info, anchor, tag: str = "",
+                        use_clock: bool = True,
+                        ) -> tuple[list[Segment], PlanStats, float,
+                                   list[tuple[float, float]], str]:
+        """按主镜头的内置时间区间，在 (本镜头 + 本镜头锚点) 上重算切点。
+
+        anchor 为空或不 ok 时退回照抄主镜头的 PTS。
+        返回 (段列表, 统计, 当天零点, 各段内置秒区间, 精度)。
+        """
+        fps = info.fps_float or 25.0
+        stats = PlanStats(mode="encode", policy="frame", targets=len(mst["ranges"]))
+        segs: list[Segment] = []
+        pairs: list[tuple[float, float]] = []
+        day0 = mst["day0"]
+        has_clock = use_clock and anchor is not None and getattr(anchor, "ok", False)
+
+        for idx, ((p0_m, _p1_m), frames_m, pair) in enumerate(
+                zip(mst["ranges"], mst["frames"], mst["pairs"]), start=1):
+            want_b, want_e = float(pair[0]), float(pair[1])
+            label = (f"段 {idx}：内置时间 "
+                     f"{clock_stamp(day0, want_b, False)} → {clock_stamp(day0, want_e, False)}")
+            p0, frames = p0_m, frames_m
+            if has_clock:
+                got, notes, own_day0, _own = clock_ranges_to_pts(
+                    [(want_b, want_e)], anchor, info.duration, fps)
+                for note in notes:
+                    level = "warn" if ("跳过" in note or "收拢" in note) else "info"
+                    self.log_signal.emit(level, f"{tag}：{note}")
+                if not got:
+                    stats.collapsed += 1
+                    stats.warnings.append(f"{label} 不在本镜头画面时间里，已跳过（本镜头少这一段）")
+                    continue
+                p0 = got[0][0]
+                frames = int(round((got[0][1] - p0) * fps))
+                if own_day0:
+                    day0 = own_day0
+            if p0 >= info.duration - 1e-3:
+                stats.collapsed += 1
+                stats.warnings.append(f"{label} 的起点超出本镜头时长，已跳过")
+                continue
+            if p0 + frames / fps > info.duration + 1e-3:
+                frames = int((info.duration - p0) * fps)
+                stats.warnings.append(f"{label} 的终点超出本镜头时长，已收拢"
+                                      f"（该段帧数会比主镜头少）")
+            if frames < 1:
+                stats.collapsed += 1
+                continue
+            segs.append(Segment(
+                idx=idx, start=p0, end=p0 + frames / fps,
+                target_start=p0, target_end=p0 + frames / fps, frames=frames))
+            pairs.append((want_b, want_e))
+            if frames != frames_m:
+                stats.warnings.append(
+                    f"{label}：本镜头 {frames} 帧，主镜头 {frames_m} 帧")
+
+        if stats.collapsed:
+            stats.warnings.append(
+                f"{stats.collapsed} 段在本镜头上找不到，已跳过（与主镜头段数不一致）")
+        if not segs:
+            raise RuntimeError("主镜头的内置时间全部落在本镜头画面时间之外，无法跟随切分")
+        if has_clock:
+            self.log_signal.emit(
+                "info", f"{tag} 已按自己的画面时间对齐主镜头的内置时间："
+                        + "｜".join(f"段 {x.idx:04d} {x.frames} 帧" for x in segs))
+        return segs, stats, day0, pairs, "encode"
+
+    def _resolve_clock(self, path: str, info, s: Settings):
+        """读画面内置时间并锚定；按画面时间切分必须精确重编码才能保证每段等长。"""
+        self.log_signal.emit("info", "正在读取画面内置时间（首次约需数秒）…")
+        anchor = read_clock(path, info.duration)
+        if not anchor.ok:
+            raise RuntimeError(
+                f"未能读取画面内置时间：{anchor.message}。"
+                "可在「分段」页把「时间基准」切到「视频内时间」后重试。")
+        self.log_signal.emit(
+            "info", f"画面时间 {anchor.osd_text_at(0)} → {anchor.osd_text_at(info.duration)}"
+                    f"（{anchor.message}）")
+        for sample in anchor.samples:
+            if not sample[3]:
+                self.log_signal.emit(
+                    "warn", f"画面时钟校验不一致：预测 {sample[1]}，实际 {sample[2]}")
+        if s.precision_mode != "encode":
+            self.log_signal.emit(
+                "info", "按画面时间切分：已自动改用精确重编码，保证每段时长严格等于输入")
+        return anchor, "encode"
+
+    def _write_range_report(self, job_dir: str, rows, path: str, info, s) -> None:
+        """每个源视频在任务目录写一份「时间区间记录」（xlsx + csv）。"""
+        try:
+            from .report import write_job_report
+
+            mode_label = {"ranges": "时间段列表", "fixed": "固定时长等分",
+                          "custom": "自定义切点"}.get(s.segment_mode, s.segment_mode)
+            precision = "无损流复制" if s.precision_mode == "copy" else "精确重编码"
+            files = write_job_report(
+                job_dir, rows, os.path.basename(path),
+                info.duration if info is not None else 0.0,
+                f"{mode_label} / {precision}")
+            if files:
+                self.log_signal.emit("info", f"时间区间记录：{os.path.basename(files[0])}")
+        except Exception as exc:  # noqa: BLE001
+            self.log_signal.emit("warn", f"时间区间记录生成失败：{exc}")
+
+    def _process_frames_only(self, row: int, path: str, info, job_dir: str) -> None:
+        """仅抽帧：复用已有的分段结果，不重新切。"""
+        payload = load_payload(job_dir)
+        if not payload or not payload.get("segments"):
+            raise RuntimeError("未找到该视频的分段结果，请先执行「开始分段」")
+        segs = segments_from_payload(payload)
+        rows = rows_from_payload(payload)
+        if not segs:
+            raise RuntimeError("清单里没有段记录，请重新分段")
+        self.plan_ready.emit(row, segs, {
+            "mode": payload.get("params", {}).get("precision_mode", "copy"),
+            "job_dir": job_dir, "ext": os.path.splitext(segs[0].ext or "mp4")[1].lstrip(".") or "mp4",
+        })
+        self.log_signal.emit("info", f"复用已有分段：{len(segs)} 段，开始抽帧")
+
+        frames_root = os.path.join(job_dir, DIR_FRAMES)
+        os.makedirs(frames_root, exist_ok=True)
+        by_idx = {s.idx: s for s in segs}
+        for r in rows:
+            if self.cancelled:
+                break
+            seg = by_idx.get(r.seg_index)
+            if seg is not None:
+                self._extract_one(row, info, seg, r, frames_root, job_dir)
+        update_frames(job_dir, rows)
+        self._write_range_report(job_dir, rows, path, info, self.settings)
+        self.file_done.emit(row, True, job_dir)
+        self.log_signal.emit("ok", f"抽帧完成：{job_dir}")
+
+    def _run_segments(self, row: int, info, pending: list, seg_dir: str,
+                      log_dir: str, precision: str = "copy") -> None:
+        s = self.settings
+        workers = max(1, min(s.concurrency, 4)) if precision == "copy" else 1
+
+        def _one(item):
+            seg, out_path, name, r = item
+            if not self._wait_if_paused():
+                r.status = "cancelled"
+                return r
+            self.seg_started.emit(row, seg.idx, name)
+            log_path = os.path.join(log_dir, f"seg_{seg.idx:04d}_ffmpeg.log")
+            rc, err = run_segment(
+                info, seg, out_path, os.path.splitext(out_path)[1].lstrip("."), s,
+                absolute_ts=True, cancel=self._cancel, log_path=log_path,
+                precision=precision,
+            )
+            if rc == -2 or self.cancelled:
+                r.status = "cancelled"
+                return r
+            if rc != 0:
+                r.status = "failed"
+                r.error = tail_error(err)
+                return r
+            update_row_from_file(r, out_path)
+            r.status = "done"
+            # 按画面时间切分时段文件时间戳是「画面时间」而非源内 PTS，校验要对齐时间戳基准
+            expect_pts = seg.ts_base if seg.ts_offset >= 0 else seg.start
+            check = verify_segment(out_path, expect_pts, seg.dur, info.fps_float,
+                                   absolute_ts=True) if s.verify_after else {
+                "ok": True, "packets": -1, "notes": ""}
+            r.packets = check.get("packets", -1)
+            r.verify_ok = int(bool(check.get("ok")))
+            if check.get("notes"):
+                r.error = check["notes"]
+            with self._lock:
+                state = RunState(os.path.dirname(os.path.dirname(out_path)))
+                state.mark_seg(seg.idx, status="done", size=r.size_bytes,
+                               duration=r.duration, packets=r.packets,
+                               verify_ok=r.verify_ok, error=r.error)
+            return r
+
+        if workers == 1:
+            for item in pending:
+                r = _one(item)
+                self._after_segment(row, r)
+                if self.cancelled:
+                    break
+            return
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_one, item) for item in pending]
+            for fut in as_completed(futures):
+                try:
+                    r = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    self.log_signal.emit("error", f"段任务异常：{exc}")
+                    continue
+                self._after_segment(row, r)
+
+    def _after_segment(self, row: int, r: SegmentRow) -> None:
+        if r.status == "done":
+            self.log_signal.emit(
+                "ok", f"段 {r.seg_index:04d} 完成：{r.duration:.2f}s，{r.size_bytes/1e6:.1f}MB"
+                      + (f"，校验提示：{r.error}" if r.error else ""))
+        elif r.status == "failed":
+            self.log_signal.emit("error", f"段 {r.seg_index:04d} 失败：{r.error}")
+        self.seg_done.emit(row, r.seg_index, asdict(r))
+
+    def _purge_stale_frames(self, frames_dir: str, ext: str) -> None:
+        """换格式或改参数重抽后，把旧格式的图与临时文件清掉，避免新旧混在一起。"""
+        stale_ext = tuple(e for e in (".jpg", ".jpeg", ".png") if e != ext.lower())
+        for name in os.listdir(frames_dir):
+            if name.startswith("_") and not name.startswith("_dense_"):
+                continue
+            low = name.lower()
+            if low.startswith("_dense_") or low.endswith(stale_ext):
+                try:
+                    os.remove(os.path.join(frames_dir, name))
+                except OSError:
+                    pass
+
+    def _extract_one(self, row: int, info, seg, r: SegmentRow,
+                     frames_root: str, job_dir: str) -> None:
+        s = self.settings
+        if r.status not in ("done", "skipped"):
+            return
+        seg_path = os.path.join(job_dir, r.rel_path)
+        if not os.path.exists(seg_path):
+            return
+        frames_dir = os.path.join(frames_root, f"seg_{seg.idx:04d}")
+        arg = sampling_arg(s)
+        ext = "." + (s.image_format or "jpg")
+        # 换个模式 / 参数 / 格式就得重抽，但只认「上次也是同一套口径」的完成记录
+        mode_key = f"{s.sampling_mode}:{arg:g}:{ext}"
+        try:
+            prev = RunState(job_dir).data.get("frames", {}).get(str(seg.idx), {})
+            if (prev.get("status") == "done" and prev.get("mode") == mode_key
+                    and os.path.isdir(frames_dir)):
+                existing = sorted(n for n in os.listdir(frames_dir)
+                                  if n.lower().endswith(ext)
+                                  and not n.startswith("_"))
+                if len(existing) == prev.get("count"):
+                    self._purge_stale_frames(frames_dir, ext)
+                    self.frames_done.emit(row, seg.idx,
+                                          [os.path.join(frames_dir, n) for n in existing])
+                    r.frames_extracted = len(existing)
+                    r.frames_dir = os.path.relpath(frames_dir, job_dir)
+                    self.log_signal.emit("info", f"段 {seg.idx:04d} 抽帧已存在，跳过")
+                    return
+
+            # 从源视频按绝对时间抽帧：段文件带非零 start_time 与 edit list，
+            # 滤镜链内部时间轴会被重定位，直接用源视频 seek 才能保证时间准确。
+            res = extract_segment(
+                info.path, seg, frames_dir, s.frame_interval,
+                pct_to_qv(s.quality_pct),
+                info.width, info.height, s.scale_long, s.skip_first_frame,
+                s.base_wallclock, prefix=f"seg_{seg.idx:04d}",
+                cancel=self._cancel,
+                log_path=os.path.join(job_dir, DIR_LOGS, f"seg_{seg.idx:04d}_frames.log"),
+                fps=info.fps_float, mode=s.sampling_mode, quantity=arg,
+                ext=ext, retries=s.frame_retries,
+                dense_threshold=s.dense_threshold,
+                on_note=lambda msg: self.log_signal.emit("info", msg),
+            )
+            status = "partial" if res.failures else "done"
+            if res:
+                r.frames_extracted = len(res)
+                r.frames_dir = os.path.relpath(frames_dir, job_dir)
+                self._purge_stale_frames(frames_dir, ext)
+                self.frames_done.emit(row, seg.idx, [p for p, _ in res.items])
+                self.log_signal.emit("info", f"段 {seg.idx:04d} 抽帧 {len(res)} 张"
+                                              f"{'（密集）' if res.strategy == 'dense' else ''}")
+            if res.failures:
+                self.log_signal.emit(
+                    "warn", f"段 {seg.idx:04d} 有 {len(res.failures)} 张没抽出来，"
+                            f"清单见 {DIR_FRAMES}\\seg_{seg.idx:04d}\\_failures.csv")
+            if res or res.failures:
+                with self._lock:
+                    state = RunState(job_dir)
+                    state.mark_frames(seg.idx, status=status, count=len(res),
+                                      dir=r.frames_dir, interval=arg, mode=mode_key,
+                                      failures=len(res.failures))
+        except Exception as exc:  # noqa: BLE001
+            self.log_signal.emit("error", f"段 {seg.idx:04d} 抽帧失败：{exc}")

@@ -1,0 +1,28 @@
+{
+  "source_key": "5bf48e746b53|16692638|1794132240",
+  "plan_id": "20261109_5bf45562c2",
+  "params_hash": "5bf48e746b53",
+  "source": {
+    "path": "E:\\哨兵\\HIG_20261108_180312_B.mp4",
+    "size": 16692638,
+    "mtime": 1794132240.19
+  },
+  "segments": {
+    "1": {
+      "status": "done",
+      "size": 5727534,
+      "duration": 10.0,
+      "packets": 300,
+      "verify_ok": 1,
+      "error": ""
+    }
+  },
+  "frames": {
+    "1": {
+      "status": "done",
+      "count": 2,
+      "dir": "抽帧\\seg_0001",
+      "interval": 5.0
+    }
+  }
+}

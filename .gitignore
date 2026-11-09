@@ -1,0 +1,25 @@
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 构建产物（重打包会再生成；分发包不纳入版本管理）
+build/
+dist/
+dist_next/
+
+# 验证产物（已清理；若重新生成也不入库）
+_probe/
+
+# 运行时状态与输出
+output/
+logs/
+config/settings.json
+config/_ui/
+
+# 二进制依赖（ffmpeg/ffprobe 及运行库，随目录拷贝，不入库）
+third_party/
+
+# 会话与同步工具状态
+.workbuddy/
+.stfolder/
+config/clock_cache.json

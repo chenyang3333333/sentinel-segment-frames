@@ -1,0 +1,332 @@
+"""清单（manifest）与断点续跑状态。
+
+manifest.csv  中文表头，给 Excel 看；
+manifest.json 英文键 + 完整参数快照，给程序看；
+state.json    执行状态机，决定哪些段可以跳过。
+所有写入先落 .tmp 再 os.replace，崩溃不会留下半截文件。
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import re
+import time
+from dataclasses import asdict, dataclass, field, fields
+
+from .planner import PlanStats, Segment
+from .timecode import format_tc, format_tc_file, safe_name
+
+CSV_HEADER = [
+    "计划ID", "源文件", "源时长(s)", "源帧率", "段序号",
+    "目标起点(s)", "目标终点(s)", "实际起点(s)", "实际终点(s)",
+    "起始时码", "结束时码", "画面起始", "画面结束", "时长(s)",
+    "帧数", "实测包数", "吸附偏差(s)",
+    "文件路径", "大小(字节)", "抽帧张数", "抽帧目录",
+    "模式", "吸附策略", "校验", "状态", "错误",
+]
+
+
+@dataclass
+class SegmentRow:
+    plan_id: str = ""
+    source_file: str = ""
+    source_duration: float = 0.0
+    source_fps: str = ""
+    seg_index: int = 0
+    target_start: float = 0.0
+    target_end: float = 0.0
+    actual_start: float = 0.0
+    actual_end: float = 0.0
+    duration: float = 0.0
+    frames: int = 0
+    packets: int = -1
+    snap_dev: float = 0.0
+    rel_path: str = ""
+    size_bytes: int = 0
+    frames_extracted: int = 0
+    frames_dir: str = ""
+    mode: str = "copy"
+    policy: str = "floor"
+    verify_ok: int = 0
+    status: str = "pending"
+    error: str = ""
+    clock_start: str = ""        # 画面内置时间，起点
+    clock_end: str = ""          # 画面内置时间，终点
+    ts_offset: float = -1.0      # 段文件时间戳基准（画面时间当天秒）；<0 表示用实际起点
+
+    def to_csv_row(self) -> list:
+        return [
+            self.plan_id, self.source_file, f"{self.source_duration:.3f}", self.source_fps,
+            self.seg_index, f"{self.target_start:.3f}", f"{self.target_end:.3f}",
+            f"{self.actual_start:.3f}", f"{self.actual_end:.3f}",
+            format_tc(self.actual_start), format_tc(self.actual_end),
+            self.clock_start, self.clock_end,
+            f"{self.duration:.3f}", self.frames, self.packets, f"{self.snap_dev:+.3f}",
+            self.rel_path, self.size_bytes, self.frames_extracted, self.frames_dir,
+            self.mode, self.policy, "通过" if self.verify_ok else "未通过",
+            self.status, self.error,
+        ]
+
+
+def _atomic_write(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def build_plan_id(fingerprint: str, source_path: str = "") -> str:
+    stem = hashlib.md5(os.path.abspath(source_path).encode("utf-8")).hexdigest()[:6] if source_path else "000000"
+    return f"{time.strftime('%Y%m%d')}_{fingerprint[:4]}{stem}"
+
+
+def build_job_dir(output_root: str, source_path: str) -> str:
+    stem = safe_name(os.path.splitext(os.path.basename(source_path))[0])
+    return os.path.join(output_root, f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}")
+
+
+# ---------------------------------------------------------------- 批次 / 镜头目录
+# 输出结构：<输出根>\批次_20261109_145530\<镜头>\原视频|分段|抽帧
+BATCH_PREFIX = "批次_"
+DIR_ORIGIN = "原视频"
+DIR_SEGMENTS = "分段"
+DIR_FRAMES = "抽帧"
+DIR_LOGS = "logs"
+
+_CAMERA_WORDS = {"F", "L", "R", "B", "T", "D", "U", "FL", "FR", "BL", "BR",
+                 "FRONT", "BACK", "LEFT", "RIGHT", "TOP", "BOTTOM", "UP", "DOWN"}
+_CAMERA_NUM_RE = re.compile(r"(?i)[_\- ]((?:cam|ch|video)\d{1,2})$")
+_CAMERA_RE = re.compile(r"[_\- ]([A-Za-z]{1,6}|\d{1,2})$")
+
+
+def make_batch_dir(output_root: str) -> str:
+    """每次运行单独建一个批次目录；历史批次原样保留。"""
+    os.makedirs(output_root, exist_ok=True)
+    base = BATCH_PREFIX + time.strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(output_root, base)
+    n = 2
+    while os.path.exists(path):
+        path = os.path.join(output_root, f"{base}_{n}")
+        n += 1
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def camera_tag(source_path: str) -> str:
+    """从文件名尾部取镜头标识：HIG_..._F.mp4 → F；取不到就用文件名。"""
+    stem = os.path.splitext(os.path.basename(source_path))[0]
+    m = _CAMERA_NUM_RE.search(stem)
+    if m:
+        return m.group(1).upper()
+    m = _CAMERA_RE.search(stem)
+    if m:
+        tok = m.group(1).upper()
+        if tok in _CAMERA_WORDS or len(tok) <= 2:
+            return tok
+    return safe_name(stem, 24)
+
+
+def resolve_job_dir(output_root: str, source_path: str, params_hash: str,
+                    require_params: bool = True) -> tuple[str, dict | None]:
+    """找同源的既有任务目录以支持断点续跑；没有则新建。返回 (目录, 旧状态)。"""
+    stem = safe_name(os.path.splitext(os.path.basename(source_path))[0])
+    target = os.path.normcase(os.path.abspath(source_path))
+    best: tuple[str, str, dict] | None = None
+    if os.path.isdir(output_root):
+        for name in os.listdir(output_root):
+            if not name.startswith(stem + "_"):
+                continue
+            folder = os.path.join(output_root, name)
+            state_path = os.path.join(folder, "state.json")
+            if not os.path.isfile(state_path):
+                continue
+            try:
+                with open(state_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                continue
+            src = (data.get("source") or {}).get("path", "")
+            if not src or os.path.normcase(os.path.abspath(src)) != target:
+                continue
+            if require_params and data.get("params_hash") != params_hash:
+                continue
+            if best is None or name > best[0]:
+                best = (name, folder, data)
+    if best:
+        return best[1], best[2]
+    return build_job_dir(output_root, source_path), None
+
+
+def load_payload(job_dir: str) -> dict | None:
+    path = os.path.join(job_dir, "manifest.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def rows_from_payload(payload: dict) -> list[SegmentRow]:
+    known = {f.name for f in fields(SegmentRow)}
+    rows = []
+    for item in payload.get("segments") or []:
+        rows.append(SegmentRow(**{k: v for k, v in item.items() if k in known}))
+    return rows
+
+
+def segments_from_payload(payload: dict):
+    """从清单还原 Segment 列表，供「仅抽帧」复用。"""
+    from .planner import Segment
+    segs = []
+    for item in payload.get("segments") or []:
+        start = float(item.get("actual_start", 0.0))
+        end = float(item.get("actual_end", start + float(item.get("duration", 0.0))))
+        segs.append(Segment(
+            idx=int(item.get("seg_index", len(segs) + 1)),
+            start=start, end=end,
+            target_start=float(item.get("target_start", start)),
+            target_end=float(item.get("target_end", end)),
+            frames=int(item.get("frames", 0)),
+            ts_offset=float(item.get("ts_offset", -1.0)),
+        ))
+    return segs
+
+
+def update_frames(job_dir: str, rows: list[SegmentRow]) -> None:
+    """抽帧完成后回写清单里的抽帧列，不动分段数据。"""
+    payload = load_payload(job_dir)
+    if payload is None:
+        return
+    by_idx = {r.seg_index: r for r in rows}
+    for item in payload.get("segments") or []:
+        r = by_idx.get(int(item.get("seg_index", -1)))
+        if r is None:
+            continue
+        item["frames_extracted"] = r.frames_extracted
+        item["frames_dir"] = r.frames_dir
+    _atomic_write(os.path.join(job_dir, "manifest.json"),
+                  json.dumps(payload, ensure_ascii=False, indent=2))
+    csv_path = os.path.join(job_dir, "manifest.csv")
+    tmp = csv_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(CSV_HEADER)
+        for item in payload.get("segments") or []:
+            try:
+                w.writerow(SegmentRow(**{k: v for k, v in item.items()
+                                         if k in {fl.name for fl in fields(SegmentRow)}}).to_csv_row())
+            except Exception:
+                continue
+    os.replace(tmp, csv_path)
+
+
+def build_seg_name(source_path: str, seg: Segment, ext: str, plan_id: str) -> str:
+    """段文件名带上起止时码；按画面时间切分时用画面时间，便于与监控画面直接对照。"""
+    stem = safe_name(os.path.splitext(os.path.basename(source_path))[0], 36)
+    base = seg.ts_base
+    return (f"{stem}_seg{seg.idx:04d}_"
+            f"{format_tc_file(base)}__{format_tc_file(base + seg.dur)}.{ext}")
+
+
+def build_frame_prefix(seg: Segment, plan_id: str) -> str:
+    return f"seg_{seg.idx:04d}"
+
+
+def write_manifest(job_dir: str, rows: list[SegmentRow], params: dict,
+                   media: dict, stats: PlanStats, key_stats: dict) -> None:
+    csv_path = os.path.join(job_dir, "manifest.csv")
+    os.makedirs(job_dir, exist_ok=True)
+    tmp = csv_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(CSV_HEADER)
+        for r in rows:
+            w.writerow(r.to_csv_row())
+    os.replace(tmp, csv_path)
+
+    payload = {
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "params": params,
+        "media": media,
+        "plan_stats": asdict(stats),
+        "keyframe_stats": key_stats,
+        "segments": [asdict(r) for r in rows],
+    }
+    _atomic_write(os.path.join(job_dir, "manifest.json"),
+                  json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+class RunState:
+    """单次任务的执行状态，支撑断点续跑。"""
+
+    def __init__(self, job_dir: str):
+        self.path = os.path.join(job_dir, "state.json")
+        self.data: dict = {"segments": {}, "frames": {}}
+        self.load()
+
+    def load(self) -> None:
+        if not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self.data = data
+                self.data.setdefault("segments", {})
+                self.data.setdefault("frames", {})
+        except Exception:
+            pass
+
+    def save(self) -> None:
+        _atomic_write(self.path, json.dumps(self.data, ensure_ascii=False, indent=2))
+
+    def reset_if_changed(self, plan_id: str, params_hash: str,
+                         source_path: str, size: int, mtime: float) -> bool:
+        """源文件或参数变了就清空状态，返回是否发生了重置。"""
+        key = f"{params_hash}|{size}|{int(mtime)}"
+        if self.data.get("source_key") == key:
+            return False
+        self.data = {
+            "source_key": key,
+            "plan_id": plan_id,
+            "params_hash": params_hash,
+            "source": {"path": source_path, "size": size, "mtime": mtime},
+            "segments": {},
+            "frames": {},
+        }
+        self.save()
+        return True
+
+    def seg_entry(self, idx: int) -> dict:
+        return self.data["segments"].get(str(idx), {})
+
+    def is_seg_done(self, idx: int, abs_path: str) -> bool:
+        e = self.seg_entry(idx)
+        if e.get("status") != "done" or not os.path.exists(abs_path):
+            return False
+        try:
+            return os.path.getsize(abs_path) == e.get("size", -1)
+        except OSError:
+            return False
+
+    def mark_seg(self, idx: int, **kv) -> None:
+        cur = self.data["segments"].setdefault(str(idx), {})
+        cur.update(kv)
+        self.save()
+
+    def mark_frames(self, idx: int, **kv) -> None:
+        cur = self.data["frames"].setdefault(str(idx), {})
+        cur.update(kv)
+        self.save()
+
+
+def update_row_from_file(row: SegmentRow, abs_path: str) -> None:
+    try:
+        row.size_bytes = os.path.getsize(abs_path)
+    except OSError:
+        row.size_bytes = 0
