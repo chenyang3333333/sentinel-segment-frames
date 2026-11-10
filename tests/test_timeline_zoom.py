@@ -108,25 +108,61 @@ class TimelineZoomTest(unittest.TestCase):
         self.w.reset_zoom()
         self.w.zoom_to(*SEG)
         self.w.reset_zoom()
-        self.w.zoom_step(1)                  # 按钮放大也算手动操作
+        self.w._zoom_at(500, 1.6)             # 手动缩放（等效原按钮放大）
         start, _span = self.w._view()
         self.w.set_playhead(450.0)
         self.assertEqual(self.w._view()[0], start)
         self.w.reset_zoom()
         self.assertFalse(self.w.zoomed())
 
-    def test_plain_wheel_zooms_without_ctrl(self):
-        """直接滚轮就能缩放，不必先想到按 Ctrl。"""
+    def test_ctrl_wheel_zooms_plain_wheel_does_not(self):
+        """剪映式：Ctrl+滚轮才缩放；整片视野下普通滚轮不缩放（不误触发）。"""
         x = 500
         before = self.w._t(x)
-        for _ in range(3):
+        for _ in range(3):                    # 普通滚轮：什么也不该发生
             ev = QWheelEvent(QPointF(x, 30), QPointF(x, 30), QPoint(0, 0), QPoint(0, 120),
                              Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
                              Qt.ScrollPhase.NoScrollPhase, False)
             QApplication.sendEvent(self.w, ev)
             self.app.processEvents()
+        self.assertFalse(self.w.zoomed())
+        for _ in range(2):                    # Ctrl+滚轮：以光标为锚点放大
+            ev = QWheelEvent(QPointF(x, 30), QPointF(x, 30), QPoint(0, 0), QPoint(0, 120),
+                             Qt.MouseButton.NoButton, Qt.KeyboardModifier.ControlModifier,
+                             Qt.ScrollPhase.NoScrollPhase, False)
+            QApplication.sendEvent(self.w, ev)
+            self.app.processEvents()
         self.assertTrue(self.w.zoomed())
         self.assertAlmostEqual(self.w._t(x), before, delta=0.4)
+
+    def test_plain_wheel_pans_when_zoomed(self):
+        """放大后普通滚轮＝前后平移：上滚往前（视野起点变小），跨度不变。"""
+        self.w.zoom_to(*SEG)
+        start, span = self.w._view()
+        ev = QWheelEvent(QPointF(500, 30), QPointF(500, 30), QPoint(0, 0), QPoint(0, 120),
+                         Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                         Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(self.w, ev)
+        self.app.processEvents()
+        new_start, new_span = self.w._view()
+        self.assertAlmostEqual(new_span, span, places=6)
+        self.assertLess(new_start, start)     # 上滚 = 往前看
+
+    def test_view_changed_signal_and_set_view_start(self):
+        """视窗变化广播 viewChanged（主窗口据此亮出滚动条）；set_view_start 只挪起点。"""
+        seen = []
+        self.w.viewChanged.connect(lambda: seen.append(self.w._view()))
+        self.w.zoom_to(*SEG)
+        self.assertTrue(seen)                 # zoom_to 触发了信号
+        _s, span = self.w._view()
+        self.w.set_view_start(100.0)
+        start2, span2 = self.w._view()
+        self.assertAlmostEqual(span2, span, places=6)
+        self.assertAlmostEqual(start2, 100.0, delta=1e-6)
+        self.assertEqual(seen[-1], (start2, span2))
+        self.w.reset_zoom()
+        self.assertFalse(self.w.zoomed())
+        self.assertEqual(seen[-1], (0.0, self.w.duration))
 
     def test_middle_drag_pans_view(self):
         self.w.zoom_to(*SEG)

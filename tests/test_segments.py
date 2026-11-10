@@ -136,6 +136,28 @@ class SegmentSelectionTest(unittest.TestCase):
         self.w.replan()
         self.assertEqual(len(self.w.cur_segments), 3)
 
+    def test_hscroll_follows_zoom_and_drags_view(self):
+        """剪映式底部滚动条：整片时藏着；放大后出现、位置同步；拖动挪视野。"""
+        w = self.w
+        w.timeline.set_media(60.0)
+        w._sync_hscroll()
+        self.assertTrue(w.hscroll.isHidden())
+        w.timeline.zoom_to(20.0, 30.0)
+        w._sync_hscroll()
+        self.assertFalse(w.hscroll.isHidden())
+        start, span = w.timeline._view()
+        self.assertAlmostEqual(w.hscroll.value() / 1000.0, start, delta=0.01)
+        self.assertAlmostEqual(w.hscroll.pageStep() / 1000.0, span, delta=0.01)
+        # 拖到最右 = 视野挪到片尾
+        w.hscroll.setValue(w.hscroll.maximum())
+        start2, span2 = w.timeline._view()
+        self.assertAlmostEqual(start2 + span2, 60.0, delta=0.01)
+        self.assertAlmostEqual(span2, span, delta=0.01)
+        # 复原整片后滚动条重新藏起来
+        w.timeline.reset_zoom()
+        w._sync_hscroll()
+        self.assertTrue(w.hscroll.isHidden())
+
 
 if __name__ == "__main__":
     unittest.main()

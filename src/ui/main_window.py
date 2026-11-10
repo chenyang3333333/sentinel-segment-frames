@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
                              QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                              QMainWindow, QMenu, QMessageBox, QProgressBar,
-                             QPushButton, QSpinBox, QSplitter,
+                             QPushButton, QScrollBar, QSpinBox, QSplitter,
                              QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
                              QVBoxLayout, QWidget)
 
@@ -243,8 +243,8 @@ class MainWindow(QMainWindow):
         self._apply_settings()
         self._install_shortcuts()
         self.log("info", "就绪。添加视频后可预览切点，点「开始处理」一次完成切分与抽帧。")
-        self.log("info", "轨道：滚轮直接缩放（光标处为锚点）、Shift+滚轮或中键拖动平移、"
-                         "双击段块放大到该段、双击空白复原。")
+        self.log("info", "轨道：Ctrl+滚轮以光标处缩放；放大后滚轮前后平移，"
+                         "下方出现滚动条可拖动；双击段块放大到该段、双击空白复原。")
 
     def _install_shortcuts(self) -> None:
         """撤销 / 删除的键盘入口：标错一段不用再拿鼠标去点按钮。"""
@@ -469,25 +469,21 @@ class MainWindow(QMainWindow):
         self.timeline.segmentDeleteRequested.connect(self._on_segment_delete)
         self.timeline.segmentMenuRequested.connect(self._on_segment_menu)
         self.timeline.setMinimumHeight(96)
-        # 轨道视野控制：按钮给不熟悉快捷键的人，滚轮/拖动照样能用
+        # 轨道用法一行提示（缩放按钮上一版文字挤不下，这版撤掉，只认 Ctrl+滚轮）
         zbar = QHBoxLayout()
         zbar.setSpacing(6)
-        zhint = QLabel("滚轮缩放（光标处为锚点）｜Shift+滚轮 / 中键拖动平移｜双击段块放大到该段")
+        zhint = QLabel("Ctrl+滚轮缩放（光标处为锚点）｜放大后滚轮前后平移｜双击段块放大到该段、双击空白复原")
         zhint.setObjectName("hint")
         zbar.addWidget(zhint, 1)
-        self.btn_zoom_out = QPushButton("缩小")
-        self.btn_zoom_in = QPushButton("放大")
-        self.btn_zoom_fit = QPushButton("整片")
-        for b, tip in ((self.btn_zoom_out, "缩小一档（视野中心为锚点）"),
-                       (self.btn_zoom_in, "放大一档（视野中心为锚点）"),
-                       (self.btn_zoom_fit, "回到整片视野，并恢复播放头跟随")):
-            b.setFixedSize(52, 24)
-            b.setToolTip(tip)
-            zbar.addWidget(b)
-        self.btn_zoom_out.clicked.connect(lambda: self.timeline.zoom_step(-1))
-        self.btn_zoom_in.clicked.connect(lambda: self.timeline.zoom_step(1))
-        self.btn_zoom_fit.clicked.connect(self.timeline.reset_zoom)
         lp.addLayout(zbar)
+        # 剪映式底部滚动条：放大后出现，滑块长度=可见占比，拖动=平移视野
+        self.hscroll = QScrollBar(Qt.Orientation.Horizontal)
+        self.hscroll.setObjectName("timelineScroll")
+        self.hscroll.setFixedHeight(12)
+        self.hscroll.hide()
+        self.hscroll.valueChanged.connect(self._on_hscroll)
+        self.timeline.viewChanged.connect(self._sync_hscroll)
+        lp.addWidget(self.hscroll)
         lp.addWidget(self.timeline)
 
         self.btn_set_in.clicked.connect(lambda: self.set_mark("in"))
@@ -1751,6 +1747,31 @@ class MainWindow(QMainWindow):
     def timeline_follow(self, seconds: float) -> None:
         """播放时让时间轴播放头跟着走。"""
         self.timeline.set_playhead(seconds)
+
+    # ------------------------------------------------------------ 轨道滚动条
+    def _sync_hscroll(self) -> None:
+        """轨道视窗变了（缩放/平移/换片）：同步下方滚动条的位置与滑块长度。"""
+        tl = self.timeline
+        start, span = tl._view()
+        dur = tl.duration
+        if dur <= 0 or not tl.zoomed():
+            if not self.hscroll.isHidden():
+                self.hscroll.hide()
+            return
+        self.hscroll.blockSignals(True)
+        total_ms = int(dur * 1000)
+        span_ms = max(1, int(span * 1000))
+        self.hscroll.setRange(0, max(0, total_ms - span_ms))
+        self.hscroll.setPageStep(span_ms)
+        self.hscroll.setSingleStep(max(1, span_ms // 10))
+        self.hscroll.setValue(int(start * 1000))
+        if self.hscroll.isHidden():
+            self.hscroll.show()
+        self.hscroll.blockSignals(False)
+
+    def _on_hscroll(self, value: int) -> None:
+        """拖底部滚动条：轨道视野跟着挪（毫秒 → 秒）。"""
+        self.timeline.set_view_start(value / 1000.0)
 
     def _on_backend_failed(self, message: str) -> None:
         self.log("warn", f"{message}（切分与抽帧在后台进行，不受影响）")

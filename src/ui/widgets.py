@@ -165,6 +165,7 @@ class TimelineWidget(QWidget):
     segmentClicked = pyqtSignal(int)        # 点了某一段（段序号，0 基）
     segmentDeleteRequested = pyqtSignal(int)  # 选中段落后按 Delete
     segmentMenuRequested = pyqtSignal(int)  # 右键某一段（主窗口弹菜单）
+    viewChanged = pyqtSignal()  # 缩放视窗变了（主窗口据此同步下方滚动条）
 
     PAD = 10
     LEFT = 62                               # 多轨时左侧镜头名栏的宽度
@@ -263,11 +264,10 @@ class TimelineWidget(QWidget):
         for t in self.tracks:
             self._rebuild_track_marks(t)
         start, span = self._view()
-        if span >= self.duration - 1e-6:
-            self.view_start, self.view_span = 0.0, 0.0
+        if span >= self.duration - 1e-6 or self.duration <= 0:
+            self._set_view(0.0, 0.0)
         else:                                  # 换了片子，旧的视窗可能整块落在新片外面
-            self.view_span = min(span, self.duration)
-            self.view_start = min(start, max(0.0, self.duration - self.view_span))
+            self._set_view(start, min(span, self.duration))
         self.setMinimumHeight(self._want_height())
         self.update()
 
@@ -288,7 +288,7 @@ class TimelineWidget(QWidget):
         t.defects = []
         t.marks = []
         self.playhead = 0.0
-        self.view_start, self.view_span = 0.0, 0.0     # 换片子回到整片视野
+        self._set_view(0.0, 0.0)               # 换片子回到整片视野（滚动条也跟着藏起来）
         self.update()
 
     def set_segments(self, segments: list) -> None:
@@ -358,17 +358,8 @@ class TimelineWidget(QWidget):
             start, span = self._view()
             if not (start <= self.playhead <= start + span):
                 # 放大后播放头跑出视野就跟过去：贴边放到 85% 处，前面留点画面
-                self.view_span = span
-                self.view_start = min(max(0.0, self.playhead - span * 0.85),
-                                      max(0.0, self.duration - span))
+                self._set_view(self.playhead - span * 0.85, span)
         self.update()
-
-    def zoom_step(self, direction: int) -> None:
-        """工具栏的放大/缩小按钮：以视野中心为锚点，一档 1.6 倍。"""
-        factor = 1.6 if direction > 0 else 1 / 1.6
-        left = self._left()
-        mid = left + self.PAD + max(1, self.width() - left - 2 * self.PAD) // 2
-        self._zoom_at(mid, factor)
 
     ROW_GAP = 7                              # 多轨时轨道之间的空隙：留够才不会看成一整条
     ZOOM_MIN_SPAN = 1.0                      # 最多放大到 1 秒一屏（30fps 也有 30 帧可看）
@@ -388,6 +379,24 @@ class TimelineWidget(QWidget):
         start = min(max(0.0, self.view_start), max(0.0, dur - span))
         return start, span
 
+    def _set_view(self, start: float, span: float) -> None:
+        """视窗唯一写入口：统一钳制、重画并广播 viewChanged（下方滚动条跟着同步）。"""
+        dur = self.duration
+        if dur <= 0 or span >= dur - 1e-6 or span <= 0:
+            start, span = 0.0, 0.0
+        else:
+            span = min(max(self.ZOOM_MIN_SPAN, span), dur)
+            start = min(max(0.0, start), max(0.0, dur - span))
+        self.view_start, self.view_span = start, span
+        self.update()
+        self.viewChanged.emit()
+
+    def set_view_start(self, start: float) -> None:
+        """拖下方滚动条：跨度不变，只挪视野起点。"""
+        _start, span = self._view()
+        if span > 0:
+            self._set_view(start, span)
+
     def zoomed(self) -> bool:
         start, span = self._view()
         return span < self.duration - 1e-6 or start > 1e-6
@@ -399,11 +408,8 @@ class TimelineWidget(QWidget):
     def reset_zoom(self) -> None:
         """回到整片视野，并恢复播放头跟随。"""
         self._follow = True
-        if not self.zoomed():
-            self.view_start, self.view_span = 0.0, 0.0
-            return
-        self.view_start, self.view_span = 0.0, 0.0
-        self.update()
+        if self.view_start or self.view_span:
+            self._set_view(0.0, 0.0)
 
     def zoom_to(self, start: float, end: float, pad_ratio: float = 0.06) -> None:
         """把视窗挪到 [start, end] 并放大到刚好装下（留一点边）。"""
@@ -412,12 +418,8 @@ class TimelineWidget(QWidget):
         self._follow = False                  # 用户要看这一段，别让播放头把视野拽走
         a, b = float(min(start, end)), float(max(start, end))
         span = max(self.ZOOM_MIN_SPAN, (b - a) * (1.0 + 2 * pad_ratio))
-        span = min(span, self.duration)
         pad = (span - (b - a)) / 2.0
-        self.view_span = span
-        self.view_start = min(max(0.0, a - pad),
-                              max(0.0, self.duration - span))
-        self.update()
+        self._set_view(a - pad, span)
 
     def _zoom_at(self, x: int, factor: float) -> None:
         """以鼠标下的那个时间为锚点放大/缩小，锚点始终停在原来的像素位置。"""
@@ -431,24 +433,16 @@ class TimelineWidget(QWidget):
         else:
             frac = min(max(0.0, (x - left - pad) / span_px), 1.0)
             anchor = start + frac * span
-        new_span = min(max(self.ZOOM_MIN_SPAN, span / factor), self.duration)
-        if new_span >= self.duration - 1e-6:
-            self.reset_zoom()                 # 缩回整片 = 恢复跟随
-            return
+        new_span = span / factor
         self._follow = False
-        new_start = anchor - frac * new_span
-        self.view_span = new_span
-        self.view_start = min(max(0.0, new_start), max(0.0, self.duration - new_span))
-        self.update()
+        self._set_view(anchor - frac * new_span, new_span)
 
     def _pan(self, seconds: float) -> None:
         start, span = self._view()
         if span >= self.duration - 1e-6:
             return
         self._follow = False
-        self.view_span = span
-        self.view_start = min(max(0.0, start + seconds), max(0.0, self.duration - span))
-        self.update()
+        self._set_view(start + seconds, span)
 
     # -------------------------------------------------- 坐标换算
     def _left(self) -> int:
@@ -957,9 +951,9 @@ class TimelineWidget(QWidget):
 
     # -------------------------------------------------- 鼠标
     def wheelEvent(self, event) -> None:  # noqa: N802
-        """滚轮＝以光标为锚点缩放（按住 Ctrl 也一样）；Shift+滚轮 / 横向滚轮＝平移。
+        """剪映式滚轮：Ctrl+滚轮＝缩放（光标处为锚点）；普通滚轮＝放大后前后平移。
 
-        不再要求必须按住 Ctrl：多数人拿到时间轴的第一反应就是直接滚轮。
+        没放大时普通滚轮不缩放（交给外层），免得一上手就误把轨道缩没。
         """
         if self.duration <= 0:
             return
@@ -974,13 +968,17 @@ class TimelineWidget(QWidget):
         if not dy:
             event.ignore()
             return
-        if mods & Qt.KeyboardModifier.ShiftModifier:
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            self._zoom_at(int(event.position().x()), 1.35 ** (dy / 120.0))
+            event.accept()
+            return
+        # 普通滚轮：只在放大后用来前后挪视野（上滚＝往前看，下滚＝往后看）
+        if self.zoomed():
             _start, span = self._view()
             self._pan(-dy / 120.0 * span * 0.2)
             event.accept()
             return
-        self._zoom_at(int(event.position().x()), 1.35 ** (dy / 120.0))
-        event.accept()
+        event.ignore()                       # 整片视野下普通滚轮不动，别误触发缩放
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         """双击段块＝放大到这一段；双击空白＝回到整片视野。"""
@@ -1073,10 +1071,7 @@ class TimelineWidget(QWidget):
             _s, span = self._view()
             px = max(1, self.width() - self._left() - 2 * self.PAD)
             self._follow = False
-            self.view_span = span
-            self.view_start = min(max(0.0, start0 + (x0 - x) / px * span),
-                                  max(0.0, self.duration - span))
-            self.update()
+            self._set_view(start0 + (x0 - x) / px * span, span)
             return
         if self._drag is not None:
             t = self._t(x)
