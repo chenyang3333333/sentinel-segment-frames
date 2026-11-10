@@ -209,7 +209,9 @@ class MainWindow(QMainWindow):
         self.cur_keys: list[float] = []
         self.cur_segments: list = []
         self.cur_clock = None
-        self._cur_clock_pairs = []
+        self._open_start = 0.0        # 切轨道时要落到的位置（探完再打开文件时用）
+        self._keep_position = False   # 换镜头保持进度；换另一组素材才从片头
+        self._cur_clock_pairs: list = []
         self.mark_in: float | None = None
         self.mark_out: float | None = None
         self._summary: dict[str, list] = {}
@@ -1008,8 +1010,12 @@ class MainWindow(QMainWindow):
         if path == self.cur_path:
             self.cur_info = info
             self.cur_keys = keys
-            self.vplayer.open(path, info.fps_float, info.rotation)
-            self.timeline.set_media(info.duration, keys)
+            start = getattr(self, "_open_start", 0.0)
+            keep = bool(getattr(self, "_keep_position", False))
+            self.vplayer.open(path, info.fps_float, info.rotation, start=start)
+            self.timeline.set_media(info.duration, keys, keep_position=keep)
+            if keep:
+                self.timeline.set_playhead(start, follow=False)
             self._sync_tracks()
             self.replan()
             self._load_defects(path)
@@ -1072,6 +1078,16 @@ class MainWindow(QMainWindow):
         self.vplayer.fallback.image_label.setText("未载入视频")
         self._refresh_master_combo()
 
+    def _same_group(self, a: str, b: str) -> bool:
+        """两个文件是不是同一组镜头（同目录、同基底名）——切轨道保持进度只认这种。"""
+        if not a or not b:
+            return False
+        if os.path.dirname(os.path.abspath(a)) != os.path.dirname(os.path.abspath(b)):
+            return False
+        ba, ca = split_camera(a)
+        bb, cb = split_camera(b)
+        return bool(ca and cb and ba == bb)
+
     def on_select(self) -> None:
         row = self.table.currentRow()
         if row < 0:
@@ -1082,6 +1098,12 @@ class MainWindow(QMainWindow):
         path = item.data(Qt.ItemDataRole.UserRole)
         if path == self.cur_path:
             return
+        # 同组换镜头（点轨道/点队列）：接着看当前这一刻，别退回片头；
+        # 换到另一组素材才从片头开始。
+        keep = self._same_group(self.cur_path, path)
+        start = self.timeline.playhead if keep else 0.0
+        self._open_start = start
+        self._keep_position = keep
         self.cur_path = path
         self.cur_clock = None
         self.timeline.set_clock(None)          # 换片子先把徽标里的内置时间撤掉
@@ -1097,8 +1119,11 @@ class MainWindow(QMainWindow):
             info = cached["info"]
             self.cur_info = info
             self.cur_keys = cached.get("keys") or []
-            self.vplayer.open(path, info.fps_float, info.rotation)
-            self.timeline.set_media(info.duration, self.cur_keys)
+            self.vplayer.open(path, info.fps_float, info.rotation, start=start)
+            self.timeline.set_media(info.duration, self.cur_keys,
+                                    keep_position=keep)
+            if keep:
+                self.timeline.set_playhead(start, follow=False)
             self._sync_tracks()          # 先把四条轨道换到这一组，再补检测结果
             self.replan()
             self._load_defects(path)
@@ -1108,7 +1133,7 @@ class MainWindow(QMainWindow):
         else:
             self.cur_info = None
             self.cur_keys = []
-            self.timeline.set_media(0, [])
+            self.timeline.set_media(0, [], keep_position=keep)
             self._sync_tracks()
             self._prefetch_siblings()
             self._sibling_hint(path)

@@ -136,6 +136,43 @@ class SegmentSelectionTest(unittest.TestCase):
         self.w.replan()
         self.assertEqual(len(self.w.cur_segments), 3)
 
+    def test_switch_track_keeps_playhead(self):
+        """点另一条轨道换机位：播放头停在我滑到的地方，不退回片头；换另一组才回片头。"""
+        from PyQt6.QtWidgets import QTableWidgetItem
+        from PyQt6.QtCore import Qt
+
+        w = self.w
+        A = os.path.join(tempfile.gettempdir(), "008左.mp4")
+        B = os.path.join(tempfile.gettempdir(), "008右.mp4")
+        C = os.path.join(tempfile.gettempdir(), "009左.mp4")
+        w.files = [A, B, C]
+        w.table.clearContents()
+        w.table.setRowCount(0)
+        for i, p in enumerate((A, B, C)):
+            w.table.insertRow(i)
+            it = QTableWidgetItem(os.path.basename(p))
+            it.setData(Qt.ItemDataRole.UserRole, p)
+            w.table.setItem(i, 0, it)
+            for c in (1, 2, 3):
+                w.table.setItem(i, c, QTableWidgetItem(""))
+        w.rows = {A: 0, B: 1, C: 2}
+        for p in (A, B, C):
+            w.cache[p] = {"info": _FakeInfo(), "keys": []}
+        w.cur_path = A
+        w.timeline.set_media(_FakeInfo.duration)
+        w.timeline.set_playhead(37.5)
+
+        w.table.selectRow(1)                     # 同组换镜头
+        self.assertEqual(w.cur_path, B)
+        self.assertAlmostEqual(w.timeline.playhead, 37.5, delta=0.05)
+        self.assertAlmostEqual(w._open_start, 37.5, delta=0.05)
+
+        w.timeline.set_playhead(42.0)
+        w.table.selectRow(2)                     # 换到另一组素材
+        self.assertEqual(w.cur_path, C)
+        self.assertAlmostEqual(w.timeline.playhead, 0.0, delta=0.05)
+        self.assertAlmostEqual(w._open_start, 0.0, delta=0.05)
+
     def test_hscroll_follows_zoom_and_drags_view(self):
         """剪映式底部滚动条：整片时藏着；放大后出现、位置同步；拖动挪视野。"""
         w = self.w

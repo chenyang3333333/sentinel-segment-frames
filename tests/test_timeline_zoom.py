@@ -148,6 +148,19 @@ class TimelineZoomTest(unittest.TestCase):
         self.assertAlmostEqual(new_span, span, places=6)
         self.assertLess(new_start, start)     # 上滚 = 往前看
 
+    def test_set_media_keep_position_for_track_switch(self):
+        """切换镜头用 keep_position：播放头和缩放视野都不复位；换新片子才回整片+片头。"""
+        self.w.zoom_to(*SEG)
+        self.w.set_playhead(305.0, follow=False)
+        start, span = self.w._view()
+        self.w.set_media(DUR, keep_position=True)
+        self.assertAlmostEqual(self.w.playhead, 305.0, delta=1e-6)
+        self.assertAlmostEqual(self.w._view()[0], start, delta=1e-6)
+        self.assertAlmostEqual(self.w._view()[1], span, delta=1e-6)
+        self.w.set_media(DUR)                  # 换另一组素材：整片 + 片头
+        self.assertEqual(self.w.playhead, 0.0)
+        self.assertFalse(self.w.zoomed())
+
     def test_view_changed_signal_and_set_view_start(self):
         """视窗变化广播 viewChanged（主窗口据此亮出滚动条）；set_view_start 只挪起点。"""
         seen = []

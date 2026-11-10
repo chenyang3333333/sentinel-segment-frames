@@ -577,3 +577,18 @@
     blockSignals 防回环。
 - 单测 165 项（新增 3：Ctrl 缩放+普通滚轮不误触、放大后滚轮平移、滚动条联动
   test_segments 里验证出现/同步/拖动/隐藏）。
+
+## 切换轨道保持进度（2026-11-10）
+
+- 需求：点轨道换镜头时不要退回片头，从我滑到的位置接着看；四路一致。
+- 原来三处都会把位置打回 0：`VideoPlayer.open()` 里 `setPosition(0)`、`PreviewPane.open()`
+  里 `seek(0)`、`TimelineWidget.set_media()` 把 `playhead` 和缩放视野一起复位。
+- 改法：
+  - `open(..., start=0.0)` 贯通：VideoPlayer 记住 `_start_at`，媒体加载完成后
+    （`_on_status`）定位到该处，不再固定 0；降级静帧预览同样从 `start` 取帧。
+  - `TimelineWidget.set_media(..., keep_position=True)`：播放头与缩放视野都保留
+    （换的是同一组镜头的另一路时用）；不带该参数仍整片复位（换新片子）。
+  - `on_select()` 用 `_same_group()` 判定：同目录同基底名（同组四路）才保持进度，
+    换到另一组素材从片头开始；`_on_probe_done()` 复用 `_open_start / _keep_position`，
+    探测完成后再打开也不会跳回 0。
+- 单测 167 项（新增 2：切同组轨道保留播放头与缩放、换组复位；`set_media(keep_position)`）。

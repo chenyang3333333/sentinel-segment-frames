@@ -280,13 +280,24 @@ class TimelineWidget(QWidget):
     def track_count(self) -> int:
         return len(self.tracks)
 
-    def set_media(self, duration: float, keyframes: list[float] | None = None) -> None:
+    def set_media(self, duration: float, keyframes: list[float] | None = None,
+                  keep_position: bool = False) -> None:
+        """换当前轨道的片子。
+
+        keep_position=True：切换镜头（另一路轨道）时用——播放头停在原位置、
+        缩放视野也不复位，换个机位接着看同一时刻；换新片子才整片复位。
+        """
         t = self._cur()
         t.duration = max(0.0, float(duration or 0.0))
         t.keyframes = list(keyframes or [])
         t.jumps = []
         t.defects = []
         t.marks = []
+        if keep_position:
+            if self.duration > 0:
+                self.playhead = min(self.playhead, self.duration)
+            self.update()
+            return
         self.playhead = 0.0
         self._set_view(0.0, 0.0)               # 换片子回到整片视野（滚动条也跟着藏起来）
         self.update()
@@ -1254,7 +1265,8 @@ class PreviewPane(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.image_label)
 
-    def open(self, path: str, fps: float, rotation: int = 0) -> None:
+    def open(self, path: str, fps: float, rotation: int = 0,
+             start: float = 0.0) -> None:
         self.close_capture()
         self.path = path
         self.fps = fps or 25.0
@@ -1268,7 +1280,7 @@ class PreviewPane(QWidget):
             except Exception:
                 self.cap = None
         self.image_label.setText("载入中…")
-        self.seek(0.0)
+        self.seek(max(0.0, float(start or 0.0)))
 
     def close_capture(self) -> None:
         with self._lock:
@@ -1363,6 +1375,7 @@ class VideoPlayer(QWidget):
         self._dragging = False
         self._want_first = False
         self._degraded = False
+        self._start_at = 0.0                  # 打开后要落到的位置（切轨道时保持进度）
 
         self.fallback = PreviewPane(self)
         self.stack = QStackedWidget(self)
@@ -1455,17 +1468,21 @@ class VideoPlayer(QWidget):
         """传入 ClockAnchor：进度条悬停/拖动的时间标签才带上画面内置时间。"""
         self.clock = anchor
 
-    def open(self, path: str, fps: float = 25.0, rotation: int = 0) -> None:
+    def open(self, path: str, fps: float = 25.0, rotation: int = 0,
+             start: float = 0.0) -> None:
+        """打开视频。start：切到另一路轨道时保持当前进度，别退回片头。"""
         self.stop()
         self.path = path
         self.rotation = rotation
-        self.fallback.open(path, fps, rotation)
+        self._start_at = max(0.0, float(start or 0.0))
+        self.fallback.open(path, fps, rotation, start=self._start_at)
         if self.player is None:
+            self.lbl_time.setText(f"{format_tc(self._start_at)} / 00:00:00")
             return
         self._want_first = True
         self.stack.setCurrentWidget(self.video)
         self.player.setSource(QUrl.fromLocalFile(os.path.abspath(path)))
-        self.player.setPosition(0)
+        self.player.setPosition(int(self._start_at * 1000))
         self.lbl_time.setText("加载中…")
 
     def stop(self) -> None:
@@ -1532,8 +1549,8 @@ class VideoPlayer(QWidget):
                 QMediaPlayer.MediaStatus.LoadedMedia,
                 QMediaPlayer.MediaStatus.BufferedMedia):
             self._want_first = False
-            # 触发解出首帧用于显示，不自动播放
-            self.player.setPosition(0)
+            # 解出目标位置那一帧用于显示（切轨道时停在原进度，不退回片头），不自动播放
+            self.player.setPosition(int(self._start_at * 1000))
             self.player.pause()
 
     def _on_error(self, error, message: str) -> None:
@@ -1544,7 +1561,8 @@ class VideoPlayer(QWidget):
     def _degrade(self, message: str) -> None:
         self._degraded = True
         self.stack.setCurrentWidget(self.fallback)
-        self.fallback.seek(self.current_seconds())
+        # 刚打开就降级时播放器还没给过位置，退回 _start_at（切轨道保持进度）
+        self.fallback.seek(self.current_seconds() or self._start_at)
         self.backendFailed.emit(message)
         self._disable_transport()
 
