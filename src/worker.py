@@ -526,10 +526,10 @@ class JobWorker(QThread):
                     "warn", f"{tag} 读不到画面时间（{anchor.message}），"
                             f"改按主镜头的 PTS 直接切分，本镜头画面秒数可能与主镜头差半秒")
         return self._segs_following(mst, info, anchor, camera_tag(path),
-                                    bool(s.time_base == "clock"))
+                                    bool(s.time_base == "clock"), path=path)
 
     def _segs_following(self, mst: dict, info, anchor, tag: str = "",
-                        use_clock: bool = True,
+                        use_clock: bool = True, path: str = "",
                         ) -> tuple[list[Segment], PlanStats, float,
                                    list[tuple[float, float]], str]:
         """按主镜头的内置时间区间，在 (本镜头 + 本镜头锚点) 上重算切点。
@@ -565,7 +565,7 @@ class JobWorker(QThread):
                 frames = int(round((want_e - want_b) * fps)) or frames_m
                 if own_day0:
                     day0 = own_day0
-                if getattr(getattr(self, "settings", None), "land_frames", False):
+                if path and getattr(getattr(self, "settings", None), "land_frames", False):
                     landed = find_pts_for_epoch(
                         path, day0 + want_b, p0, info.duration, fps)
                     if landed is not None:
