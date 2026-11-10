@@ -35,7 +35,7 @@
 
 | 项 | 结果 |
 |---|---|
-| 单元测试 | 24 项全通过（`python -m unittest discover -s tests`） |
+| 单元测试 | 167 项全通过（`python -m unittest discover -s tests`，含时间轴缩放 12 项、任务同步 9 项、轨道标记不串轨 3 项） |
 | 合成样片 | 300s / 1280×720 / 25fps / GOP 2s，画面 drawtext 烧录 `%{pts\:hms}` |
 | 无损切 60s×5 | 每段 1500 包，首帧 PTS = 0/60/120/180/240，各段合计 7500 = 全片帧数 |
 | 重编码 60s×5 | 每段 `nb_read_packets=1500`，Σ=7500，首帧 PTS = 目标 |
@@ -144,8 +144,9 @@
 
 > 2026-11-09 已全量清理（10.9GB → 963MB）：`_probe\`、`build\`、`dist_next\`、`dist\_stage1\` 与 7 个 `dist\哨兵分段抽帧_旧_*` 备份均已删除；基线 csv 迁至 `tests\baseline_p0\`（16 个，48KB，供回归对照）。
 
-- `dist\哨兵分段抽帧\` 553MB（2026-11-10 v1.0.5 重打：界面美化 + 时间轴修复 + 逐帧落点 + 磁盘预检 + 跟随修复 + 全片跳变扫描）：分发版 `哨兵分段抽帧.exe`。**onedir 模式，必须整个文件夹一起拷贝**，单独拿 exe 会在目标机报缺 `_internal`；ffmpeg、OCR 模型都在 `_internal\` 里。
-- `dist\哨兵分段抽帧_v1.0.5_win64_20261110.zip`（v1.0.0~v1.0.4 已删）：上述目录的分发压缩包（376 文件，zipfile.testzip 通过），直接发给别的电脑解压即用。
+- `dist\哨兵分段抽帧\` 553MB（2026-11-10 v1.0.6 重打：轨道标记串轨修复 + 时间轴缩放/滚动条 + 段块与任务列表同步 + 拖动时间徽标 + 切轨保持进度 + 四轨并排 + 关键帧读 stss）：分发版 `哨兵分段抽帧.exe`。**onedir 模式，必须整个文件夹一起拷贝**，单独拿 exe 会在目标机报缺 `_internal`；ffmpeg、OCR 模型都在 `_internal\` 里。`src\paths.py` 的 `TOOL_VERSION` 已同步改为 `1.0.6`（`--selftest` 首行显示）。
+- `dist\哨兵分段抽帧_v1.0.6_win64_20261110.zip`（302 文件，229.2MB，`zipfile.testzip` 通过）：上述目录的分发压缩包，直接发给别的电脑解压即用。旧版 zip（v1.0.0~v1.0.5）与 `dist\_old_105\` 已删。
+- v1.0.6 打包后已实测：`哨兵分段抽帧.exe --selftest` 全 OK（rapidocr_onnxruntime / onnxruntime / rapidocr_engine 均 OK，ffmpeg 指向 `_internal\third_party\ffmpeg`）；`哨兵分段抽帧命令行.exe` 对 `008左.mp4` 实切 18:03:30→18:03:40 得 300 帧 / 10.000s / 5 张，`_index.csv` 画面时码 18:03:30.000→18:03:38.000 与输入一致，全片扫描报出 1 处跳变（18:18:15→18:19:29，+74s）。
 - `third_party\ffmpeg\` 181MB：必需的 ffmpeg/ffprobe 与运行库。
 - `output\`：默认输出根目录。
 - `config\settings.json`：参数持久化。
@@ -156,7 +157,7 @@
 - 纳入版本库：`main.py`、`src\`、`tests\`（含 `tests\baseline_p0\` 16 个回归基线）、`sentinel.spec`、`requirements.txt`、`README.md`、`HANDOFF.md`、`.gitignore`、`打包.bat`、三个启动脚本。
 - 不入库（见 `.gitignore`）：`dist\`、`build\`、`_probe\`、`output\`、`logs\`、`third_party\`（181MB 二进制）、`config\settings.json`、`config\_ui\`、`config\clock_cache.json`、`.workbuddy\`、`.stfolder\`。
 - 拿到仓库后要跑起来还需：`pip install -r requirements.txt`，并把 `third_party\ffmpeg\`（ffmpeg.exe/ffprobe.exe + 运行库）放回原位，否则切段与读画面时间不可用。
-- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（132 项）。
+- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（167 项）。
 
 ## 已修复：段文件「电影和电视」打不开（2026-11-09）
 
@@ -373,7 +374,7 @@
   间隔均匀），索引看不出「丢」，只能靠 `frames / expect` 对照；判断「画面内容重复/卡帧」
   需要解码逐帧比对，代价太大，不做。
 
-## 新增：四路镜头并排成四条轨道（2026-11-10，v1.0.7 候选）
+## 新增：四路镜头并排成四条轨道（2026-11-10，v1.0.6）
 
 - 动机：现场四路（前/左/右/后）分开切，出问题只能一路一路点开看。并排后能直接
   看到「同一时刻哪一路断了、哪一路时钟跳过」，标时间段时也知道另三路在同一区间是否可用。
@@ -592,3 +593,10 @@
     换到另一组素材从片头开始；`_on_probe_done()` 复用 `_open_start / _keep_position`，
     探测完成后再打开也不会跳回 0。
 - 单测 167 项（新增 2：切同组轨道保留播放头与缩放、换组复位；`set_media(keep_position)`）。
+
+## 打包 v1.0.6（2026-11-10）
+
+- `TOOL_VERSION` 1.0.0 → **1.0.6**（`src/paths.py`）：此前 zip 名在涨、程序内版本没跟，`--selftest` 首行一直显示 1.0.0。
+- 流程：`python -m unittest discover -s tests`（167 项 OK）→ 旧 `dist\哨兵分段抽帧` 改名 `dist\_old_105`（避免 PyInstaller 收尾删目录被拦）→ `python -m PyInstaller sentinel.spec --noconfirm --clean`（45s，`[spec] 去掉 7 个重复的 ffmpeg 运行库文件`）→ 打 zip → 验证 → 删旧目录与旧 zip。
+- 打包后实测：`--selftest` 全 OK、版本 1.0.6、ffmpeg 走 `_internal\third_party\ffmpeg`；命令行版实切 `008左.mp4` 18:03:30→18:03:40 = 300 帧 / 10.000s / 5 张 / 7.4MB，`_index.csv` 画面时码 18:03:30.000~18:03:38.000，全片扫描 1 处跳变（+74s），与源码运行结果一致。
+- 产物：`dist\哨兵分段抽帧\` 553MB（300 文件）、`dist\哨兵分段抽帧_v1.0.6_win64_20261110.zip` 229.2MB（302 条，testzip 通过）。`dist\` 下只剩这两项。
