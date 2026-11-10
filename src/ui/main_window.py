@@ -71,6 +71,7 @@ STATUS_TEXT = {
 class _TaskSignals(QObject):
     done = pyqtSignal(str, object)
     error = pyqtSignal(str, str)
+    progress = pyqtSignal(str, str)      # (路径, 进度文字)：长任务要能看到还在动
 
 
 class _ProbeTask(QRunnable):
@@ -85,7 +86,8 @@ class _ProbeTask(QRunnable):
     def run(self) -> None:
         try:
             info = probe_media(self.path)
-            keys = list_keyframes(self.path) if self.want_keys else []
+            keys = (list_keyframes(self.path, info.fps_float if info else 0.0)
+                    if self.want_keys else [])
             self.signals.done.emit(self.path, {"info": info, "keys": keys})
         except Exception as exc:  # noqa: BLE001
             self.signals.error.emit(self.path, str(exc))
@@ -120,7 +122,9 @@ class _ClockTask(QRunnable):
     def run(self) -> None:
         try:
             self.signals.done.emit(
-                self.path, read_clock(self.path, self.duration, force=self.force))
+                self.path,
+                read_clock(self.path, self.duration, force=self.force,
+                           on_progress=lambda text: self.signals.progress.emit(self.path, text)))
         except Exception as exc:  # noqa: BLE001
             self.signals.error.emit(self.path, str(exc))
 
@@ -952,7 +956,10 @@ class MainWindow(QMainWindow):
         row = self.rows.get(path)
         if row is not None:
             self.table.item(row, 3).setText("不可用")
-        self.log("error", f"{os.path.basename(path)} 探测失败：{message}")
+        text = str(message or "").strip()
+        # 底层已经写过「关键帧探测失败：…」，别叠成「探测失败：关键帧探测失败：…」
+        prefix = "" if "失败" in text else "探测失败："
+        self.log("error", f"{os.path.basename(path)} {prefix}{text}")
 
     def remove_selected(self) -> None:
         if not allow_run("remove_selected"):
@@ -1215,6 +1222,7 @@ class MainWindow(QMainWindow):
                           force=force)
         task.signals.done.connect(self._on_clock_done)
         task.signals.error.connect(self._on_clock_error)
+        task.signals.progress.connect(self._on_clock_progress)
         QThreadPool.globalInstance().start(task)
 
     def scan_clock_jumps(self) -> None:
@@ -1228,6 +1236,14 @@ class MainWindow(QMainWindow):
         self.lbl_jumps.setText("正在全片扫描画面时钟（每约 200 秒采一点，约 10~30 秒）…")
         self.log("info", f"重新检测画面时钟跳变：{os.path.basename(self.cur_path)}")
         self._load_clock(self.cur_path, force=True)
+
+    def _on_clock_progress(self, path: str, text: str) -> None:
+        """读时钟的分步进度：长片要扫 20~30 秒，不显示进度会被当成卡死。"""
+        if path != self.cur_path or not self.clock_mode():
+            return
+        self.lbl_clock.setText(
+            f"画面时间：{html.escape(text)}"
+            f"　<span style='color:#6b737b'>（长片约 20~30 秒，可先干别的）</span>")
 
     def _on_clock_done(self, path: str, anchor) -> None:
         self.btn_jumps.setEnabled(True)

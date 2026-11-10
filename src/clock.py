@@ -531,7 +531,7 @@ def _bisect_jump(path: str, reader, lo: float, hi: float, off: float,
 
 def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
                      reader=None, steps: int = 0, tol: float = 2.5,
-                     jump_min: float = 5.0,
+                     jump_min: float = 5.0, on_sample=None,
                      ) -> "tuple[list, list]":
     """全片采样，找出所有 OSD 跳变点（录像机中途对时）。
 
@@ -581,6 +581,11 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
         t = min(max(1.0, duration - 0.3), duration * i / n)
         if t <= last_pts + 0.5:
             continue
+        if on_sample is not None:
+            try:
+                on_sample(i, n)
+            except Exception:  # noqa: BLE001
+                on_sample = None
         got = read_at(t)
         if got is None:
             continue
@@ -606,7 +611,7 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
 
 
 def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
-               scan: bool = True, force: bool = False) -> ClockAnchor:
+               scan: bool = True, force: bool = False, on_progress=None) -> ClockAnchor:
     """读画面内置时间并锚定到 PTS。失败返回 ok=False 的锚点，不抛异常。
 
     scan=True 时会全片采样，把录像机对时造成的 OSD 跳变全部找出来，存进
@@ -626,6 +631,14 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
             if anchor.ok and (anchor.scanned or not scan):
                 return anchor
 
+    def _say(text: str) -> None:
+        if on_progress is not None:
+            try:
+                on_progress(text)
+            except Exception:  # noqa: BLE001
+                pass
+
+    _say("正在解码首帧…")
     try:
         pts, frames = grab_head_frames(path, 48)
     except Exception as exc:  # noqa: BLE001
@@ -638,6 +651,7 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
     except RuntimeError as exc:
         return ClockAnchor(ok=False, message=str(exc))
 
+    _say("正在识别画面时间…")
     base = None
     base_idx = -1
     for i in range(min(len(frames), 12)):
@@ -669,7 +683,10 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
         anchor.message = f"锚定于 {anchor.osd_text_at(p_new)}，误差 ±{anchor.jump_error * 1000:.0f}ms"
 
     if duration > 4.0 and scan:
-        jumps, samples = scan_clock_jumps(path, duration, anchor, reader=reader)
+        _say("正在扫描全片时钟…")
+        jumps, samples = scan_clock_jumps(
+            path, duration, anchor, reader=reader,
+            on_sample=lambda i, n: _say(f"正在扫描全片时钟 {i}/{n}…"))
         anchor.jumps = jumps
         anchor.scanned = True
         if samples:
@@ -699,6 +716,7 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
 
     if use_cache and anchor.ok and not any(x[3] == 0 for x in anchor.samples):
         _save_cache(key, anchor)
+    _say("读取完成")
     return anchor
 
 

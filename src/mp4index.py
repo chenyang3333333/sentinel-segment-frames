@@ -22,10 +22,51 @@ class TrackIndex:
 
     timescale: int
     entries: list[tuple[int, int]]
+    sync_samples: list[int] | None = None    # stss：同步样本（关键帧）的 1 基序号
 
     @property
     def samples(self) -> int:
         return sum(n for n, _d in self.entries)
+
+    def keyframe_times(self, offset: float = 0.0,
+                       fps_hint: float = 0.0) -> list[float]:
+        """关键帧的显示时间（秒），与 ffprobe 的 packet=pts_time 里 flags=K 等价。
+
+        stss 里存的是「哪几个样本是同步样本」，配合 stts 的累计时长即可反算出时间，
+        不必把 6.9GB 的 mdat 走一遍。没有 stss 说明整条轨都是同步样本（MP4 规范如此），
+        这时按每帧返回——实际不会发生，但能让调用方拿到可用结果。
+        """
+        ts = self.timescale
+        if ts <= 0 or not self.entries:
+            return []
+        total = self.samples
+        marks = self.sync_samples
+        if marks is None:                    # 规范：无 stss 表示所有样本都是同步样本
+            step = 1.0 / (fps_hint or 30.0)
+            return [offset + i * step for i in range(total)]
+
+        wanted = set(m for m in marks if 1 <= m <= total)
+        if not wanted:
+            return []
+        out: list[float] = []
+        ticks = 0
+        index = 0                            # 已经走过的样本数（0 基）
+        for count, delta in self.entries:
+            first, last = index + 1, index + count     # 本段覆盖的 1 基序号
+            if delta <= 0:
+                index = last
+                continue
+            hits = [m for m in wanted if first <= m <= last]
+            if not hits:
+                ticks += count * delta
+                index = last
+                continue
+            for m in sorted(hits):
+                out.append(offset + (ticks + (m - first) * delta) / ts)
+            ticks += count * delta
+            index = last
+        out.sort()
+        return out
 
     @property
     def duration(self) -> float:
@@ -103,7 +144,7 @@ def _read_handler(f, body: int) -> bytes:
 
 
 def read_track_index(path: str) -> TrackIndex | None:
-    """读第一条视频轨的 stts。不是 MP4、没有 moov、没有视频轨都返回 None。"""
+    """读第一条视频轨的 stts（必要时连 stss 一起读）。不是 MP4 或没有视频轨返回 None。"""
     try:
         size = os.path.getsize(path)
         with open(long_path(path), "rb") as f:
@@ -144,7 +185,39 @@ def read_track_index(path: str) -> TrackIndex | None:
                            for i in range(0, count * 8, 8)]
                 if not entries:
                     continue
-                return TrackIndex(timescale=timescale, entries=entries)
+                stss = _find(f, body, stop, (b"mdia", b"minf", b"stbl", b"stss"))
+                return TrackIndex(timescale=timescale, entries=entries,
+                                  sync_samples=_read_stss(f, stss))
     except OSError:
         return None
     return None
+
+
+def _read_stss(f, stss: "tuple[int, int] | None") -> list[int] | None:
+    """stss 同步样本表（1 基序号）。没有或读不出来就返回 None（= 全是同步样本）。"""
+    if stss is None:
+        return None
+    try:
+        f.seek(stss[0])
+        head = f.read(8)
+        if len(head) < 8:
+            return None
+        count = struct.unpack(">I", head[4:8])[0]
+        if count <= 0 or count > _MAX_ENTRIES:
+            return None
+        raw = f.read(count * 4)
+        if len(raw) < count * 4:
+            return None
+        return list(struct.unpack(f">{count}I", raw))
+    except OSError:
+        return None
+
+
+def list_keyframe_times(path: str, offset: float = 0.0,
+                        fps_hint: float = 0.0) -> list[float] | None:
+    """从 MP4 索引直接算关键帧时间；不是 MP4 或读不到索引时返回 None。"""
+    index = read_track_index(path)
+    if index is None:
+        return None
+    times = index.keyframe_times(offset=offset, fps_hint=fps_hint)
+    return times or None

@@ -156,7 +156,7 @@
 - 纳入版本库：`main.py`、`src\`、`tests\`（含 `tests\baseline_p0\` 16 个回归基线）、`sentinel.spec`、`requirements.txt`、`README.md`、`HANDOFF.md`、`.gitignore`、`打包.bat`、三个启动脚本。
 - 不入库（见 `.gitignore`）：`dist\`、`build\`、`_probe\`、`output\`、`logs\`、`third_party\`（181MB 二进制）、`config\settings.json`、`config\_ui\`、`config\clock_cache.json`、`.workbuddy\`、`.stfolder\`。
 - 拿到仓库后要跑起来还需：`pip install -r requirements.txt`，并把 `third_party\ffmpeg\`（ffmpeg.exe/ffprobe.exe + 运行库）放回原位，否则切段与读画面时间不可用。
-- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（119 项）。
+- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（126 项）。
 
 ## 已修复：段文件「电影和电视」打不开（2026-11-09）
 
@@ -410,3 +410,30 @@
   - 横向刻度按**当前镜头时长**换算，四路时长差几秒时短的那路末端留空，不做逐路归一化——
     录制端本来就同步，差异只在片尾。
   - 其他轨道的段块直接沿用当前镜头的切段（四路切的是同一段时间），不单独算各路的帧边界。
+
+## 修复：关键帧探测不再通读全片（探测「卡住/超时」的根因，2026-11-10）
+
+- 现场现象：两路 41 分钟素材加入队列后，日志报
+  `008左.mp4 探测失败：关键帧探测失败：ffprobe 超时`，用户观感是「检测很慢、是不是卡住了」。
+- 根因：`probe.list_keyframes()` 用 `ffprobe -show_packets` 把 6.9GB 的 mdat 从头走到尾，
+  实测单文件 **145 秒**；两路并行 + 后台读时钟同时压 E 盘，直接顶穿 300 秒超时。
+- 修法（`src/mp4index.py`）：MP4 的同步样本表就记在 `moov→stbl→stss` 里，
+  配合已有的 `stts` 累计时长即可算出每个关键帧的显示时间，不必碰 mdat。
+  - `TrackIndex.sync_samples`（stss，1 基序号）+ `keyframe_times(offset, fps_hint)`；
+    `stts` 每段按 `ticks + (序号-段首)*delta` 直接算，没有 stss 时按「全部是同步样本」兜底。
+  - `list_keyframe_times(path)`：读索引失败返回 None，`probe.list_keyframes()` 再回退 ffprobe
+    （超时从 300s 提到 600s，非 MP4 才走这条）。
+- 实测对照 008右（2487s / 74621 帧 / 498 个关键帧）：
+  | | 耗时 |
+  |---|---|
+  | ffprobe 通读 | 145.3 s |
+  | 读 stss 索引 | **0.7 ms** |
+  两边算出的 498 个关键帧时间**逐个完全一致**（误差 < 1ms），合成样本同样一致。
+- 顺带：`_ProbeTask` / `worker._process_file` 把帧率传给 `list_keyframes`，切段任务也跟着提速；
+  `_on_probe_error` 不再把提示叠成「探测失败：关键帧探测失败：…」。
+- 读画面时间仍是 20~75 秒（13 个采样点，每点 seek+解码约 0.9 秒，跳变处还要二分 12 次），
+  这块没有捷径，改成**有进度**：`read_clock(..., on_progress=)` 逐采样点回报，
+  界面那一行显示「画面时间：正在扫描全片时钟 5/13…」，不再像卡死。
+- 验证：单测 126 项（新增 `tests/test_keyframes.py` 7 项：stss 解析、GOP 时间、与 ffprobe 逐项一致、
+  走索引而非 ffprobe、offset、非 MP4、文件不存在）；端到端加入两路真实素材，探测+关键帧 0.1 秒完成，
+  3.4 秒内两条轨道全部就位（画面时间走缓存），日志不再出现超时。

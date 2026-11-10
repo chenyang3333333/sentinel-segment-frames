@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from .ffmpeg_bin import run_ffprobe
+from .mp4index import list_keyframe_times
 from .paths import long_path
 
 
@@ -136,13 +137,22 @@ def probe_media(path: str) -> MediaInfo:
     )
 
 
-def list_keyframes(path: str) -> list[float]:
-    """取视频流全部同步样本时间（容器级 flags=K），与 -c copy seek 的落点定义一致。"""
+def list_keyframes(path: str, fps_hint: float = 0.0) -> list[float]:
+    """取视频流全部同步样本时间（容器级 flags=K），与 -c copy seek 的落点定义一致。
+
+    优先直接读 MP4 的 stss 索引（毫秒级）；不是 MP4 或读不到索引才回退 ffprobe
+    通读全片——6.9GB / 41 分钟的素材通读要 80 秒，四路并读还会把磁盘顶满，
+    现场表现为「探测失败：ffprobe 超时」，所以索引这条路必须走通。
+    """
+    fast = list_keyframe_times(path, fps_hint=fps_hint)
+    if fast:
+        return fast
+
     rc, out, err = run_ffprobe([
         "-v", "error", "-select_streams", "v:0", "-show_packets",
         "-show_entries", "packet=pts_time,flags",
         "-of", "compact=p=0:nk=0", long_path(path),
-    ], timeout=300.0)
+    ], timeout=600.0)
     if rc != 0:
         raise RuntimeError(f"关键帧探测失败：{err.strip()}")
     keys: list[float] = []

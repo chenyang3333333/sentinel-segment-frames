@@ -265,7 +265,8 @@ class JobWorker(QThread):
         self.log_signal.emit("info", f"开始处理：{path}")
 
         info = probe_media(path)
-        keys = list_keyframes(path) if self.task != "frames" else []
+        keys = (list_keyframes(path, info.fps_float)
+                if self.task != "frames" else [])
         kstats = keyframe_stats(keys) if keys else keyframe_stats([])
         info_dict = info.to_dict()
         info_dict["keyframe"] = kstats
