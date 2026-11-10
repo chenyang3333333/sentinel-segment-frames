@@ -112,6 +112,30 @@ class SegmentSelectionTest(unittest.TestCase):
         self.w.timeline.set_segments([])      # 段块清空后选中态要跟着失效
         self.assertIsNone(self.w.timeline.sel_segment)
 
+    def test_reset_clears_track_and_table(self):
+        """重置要把轨道上的段块、选中态、任务行全部清掉，不能只清表。"""
+        w = self.w
+        w.timeline.set_selected_segment(1)
+        w.tbl_jobs.selectRow(0)
+        w.timeline.zoom_to(20.0, 30.0)
+        w.reset_jobs()
+        self.assertEqual(w._jobs, [])
+        self.assertEqual(w.cur_segments, [])
+        self.assertEqual(w.timeline.segments, [])
+        self.assertIsNone(w.timeline.sel_segment)
+        self.assertEqual(w.tbl_jobs.selectedIndexes(), [])
+        self.assertFalse(w.timeline.zoomed())
+        self.assertIsNone(w.mark_in)
+        self.assertIn("轨道段块", w.lbl_mark.text())
+
+    def test_reset_is_undoable(self):
+        self.w.reset_jobs()
+        self.assertEqual(self.w._jobs, [])
+        self.w.undo_job()
+        self.assertEqual(len(self.w._jobs), 3)
+        self.w.replan()
+        self.assertEqual(len(self.w.cur_segments), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

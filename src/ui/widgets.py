@@ -148,6 +148,8 @@ class TimelineWidget(QWidget):
         self.tracks: list[TimelineTrack] = []
         self.active = 0
         self.playhead = 0.0
+        self.view_start = 0.0                 # 缩放视窗：0 + view_span=0 表示看整片
+        self.view_span = 0.0
         self.mark_in: float | None = None
         self.mark_out: float | None = None
         self._drag: str | None = None
@@ -224,6 +226,12 @@ class TimelineWidget(QWidget):
                             if t.key == keep), 0)
         for t in self.tracks:
             self._rebuild_track_marks(t)
+        start, span = self._view()
+        if span >= self.duration - 1e-6:
+            self.view_start, self.view_span = 0.0, 0.0
+        else:                                  # 换了片子，旧的视窗可能整块落在新片外面
+            self.view_span = min(span, self.duration)
+            self.view_start = min(start, max(0.0, self.duration - self.view_span))
         self.setMinimumHeight(self._want_height())
         self.update()
 
@@ -244,6 +252,7 @@ class TimelineWidget(QWidget):
         t.defects = []
         t.marks = []
         self.playhead = 0.0
+        self.view_start, self.view_span = 0.0, 0.0     # 换片子回到整片视野
         self.update()
 
     def set_segments(self, segments: list) -> None:
@@ -296,13 +305,91 @@ class TimelineWidget(QWidget):
 
     def set_playhead(self, seconds: float) -> None:
         self.playhead = max(0.0, min(seconds, self.duration or seconds))
+        if self.zoomed():
+            start, span = self._view()
+            if not (start <= self.playhead <= start + span):
+                # 放大后播放头跑出视野就跟过去：贴边放到 85% 处，前面留点画面
+                self.view_span = span
+                self.view_start = min(max(0.0, self.playhead - span * 0.85),
+                                      max(0.0, self.duration - span))
         self.update()
 
     ROW_GAP = 7                              # 多轨时轨道之间的空隙：留够才不会看成一整条
+    ZOOM_MIN_SPAN = 1.0                      # 最多放大到 1 秒一屏（30fps 也有 30 帧可看）
 
     def _want_height(self) -> int:
         n = len(self.tracks)
         return 96 if n <= 1 else 26 + 46 * n
+
+    # -------------------------------------------------- 缩放视窗
+    def _view(self) -> tuple[float, float]:
+        """当前可见的时间窗 (起点, 跨度)。没缩放过就是整片。"""
+        dur = self.duration
+        if dur <= 0:
+            return 0.0, 1.0
+        span = self.view_span if self.view_span > 0 else dur
+        span = min(max(self.ZOOM_MIN_SPAN, span), dur)
+        start = min(max(0.0, self.view_start), max(0.0, dur - span))
+        return start, span
+
+    def zoomed(self) -> bool:
+        start, span = self._view()
+        return span < self.duration - 1e-6 or start > 1e-6
+
+    def zoom_scale(self) -> float:
+        _start, span = self._view()
+        return (self.duration / span) if span > 0 else 1.0
+
+    def reset_zoom(self) -> None:
+        """回到整片视野。"""
+        if not self.zoomed():
+            self.view_start, self.view_span = 0.0, 0.0
+            return
+        self.view_start, self.view_span = 0.0, 0.0
+        self.update()
+
+    def zoom_to(self, start: float, end: float, pad_ratio: float = 0.06) -> None:
+        """把视窗挪到 [start, end] 并放大到刚好装下（留一点边）。"""
+        if self.duration <= 0:
+            return
+        a, b = float(min(start, end)), float(max(start, end))
+        span = max(self.ZOOM_MIN_SPAN, (b - a) * (1.0 + 2 * pad_ratio))
+        span = min(span, self.duration)
+        pad = (span - (b - a)) / 2.0
+        self.view_span = span
+        self.view_start = min(max(0.0, a - pad),
+                              max(0.0, self.duration - span))
+        self.update()
+
+    def _zoom_at(self, x: int, factor: float) -> None:
+        """以鼠标下的那个时间为锚点放大/缩小，锚点始终停在原来的像素位置。"""
+        if self.duration <= 0 or factor <= 0:
+            return
+        start, span = self._view()
+        left, pad = self._left(), self.PAD
+        span_px = max(1, self.width() - left - 2 * pad)
+        if x < left:                          # 光标在左侧镜头名栏：居中缩放
+            frac, anchor = 0.5, start + span / 2.0
+        else:
+            frac = min(max(0.0, (x - left - pad) / span_px), 1.0)
+            anchor = start + frac * span
+        new_span = min(max(self.ZOOM_MIN_SPAN, span / factor), self.duration)
+        if new_span >= self.duration - 1e-6:
+            self.view_start, self.view_span = 0.0, 0.0
+            self.update()
+            return
+        new_start = anchor - frac * new_span
+        self.view_span = new_span
+        self.view_start = min(max(0.0, new_start), max(0.0, self.duration - new_span))
+        self.update()
+
+    def _pan(self, seconds: float) -> None:
+        start, span = self._view()
+        if span >= self.duration - 1e-6:
+            return
+        self.view_span = span
+        self.view_start = min(max(0.0, start + seconds), max(0.0, self.duration - span))
+        self.update()
 
     # -------------------------------------------------- 坐标换算
     def _left(self) -> int:
@@ -312,13 +399,16 @@ class TimelineWidget(QWidget):
         left = self._left()
         if self.duration <= 0:
             return left + self.PAD
-        span = max(1, self.width() - left - 2 * self.PAD)
-        return int(left + self.PAD + (t / self.duration) * span)
+        start, span = self._view()
+        span_px = max(1, self.width() - left - 2 * self.PAD)
+        return int(left + self.PAD + (t - start) / span * span_px)
 
     def _t(self, x: int) -> float:
         left = self._left()
-        span = max(1, self.width() - left - 2 * self.PAD)
-        return max(0.0, min(self.duration, (x - left - self.PAD) / span * self.duration))
+        start, span = self._view()
+        span_px = max(1, self.width() - left - 2 * self.PAD)
+        value = start + (x - left - self.PAD) / span_px * span
+        return max(start, min(start + span, value))
 
     def _rows(self) -> list[tuple[int, int]]:
         """每条轨道的上下边界。顶部留刻度，底部留秒数标签。
@@ -452,11 +542,13 @@ class TimelineWidget(QWidget):
         return None
 
     def _tick_step(self) -> float:
-        for step in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200):
-            if self.duration / step * 70 <= max(1, self.width() - self._left() - 2 * self.PAD) \
-                    or step >= self.duration:
+        _start, span = self._view()
+        px = max(1, self.width() - self._left() - 2 * self.PAD)
+        for step in (0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60,
+                     120, 300, 600, 900, 1800, 3600, 7200):
+            if span / step * 70 <= px or step >= span:
                 return float(step)
-        return 3600.0
+        return 7200.0
 
     # -------------------------------------------------- 绘制
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -536,6 +628,13 @@ class TimelineWidget(QWidget):
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                        track.sub)
 
+    def _in_view(self, t0: float, t1: float | None = None) -> bool:
+        """这一段（或这一点）在当前缩放视窗里露不露脸。"""
+        start, span = self._view()
+        end = start + span
+        t1 = t0 if t1 is None else t1
+        return t1 >= start - 1e-6 and t0 <= end + 1e-6
+
     def _paint_track_body(self, p: QPainter, track: TimelineTrack,
                           top: int, bottom: int, active: bool) -> None:
         # 轨道底条：还没切段时也有个"载体"，四条轨道看起来才像四条轨道
@@ -548,9 +647,13 @@ class TimelineWidget(QWidget):
         # 段块：选中的一段描白边、序号写中间，撤之前能确认删的是哪一段
         if track.segments:
             for i, seg in enumerate(track.segments):
+                if not self._in_view(seg.start, seg.end):
+                    continue                      # 放大后只画视野里这几段
                 s = min(seg.start, self.duration)
                 e = min(seg.end, self.duration)
                 x1, x2 = self._x(s), max(self._x(e), self._x(s) + 1)
+                x1c = max(x1, self._left() - 8)
+                x2c = min(x2, self.width() + 8)
                 chosen = active and i == self.sel_segment
                 if active:
                     color = QColor("#2c4a6e") if i % 2 == 0 else QColor("#273f5c")
@@ -562,13 +665,14 @@ class TimelineWidget(QWidget):
                     color = QColor("#22303f") if i % 2 == 0 else QColor("#1e2a37")
                 p.setPen(QPen(QColor("#eaf3ff"), 1) if chosen else Qt.PenStyle.NoPen)
                 p.setBrush(color)
-                p.drawRoundedRect(QRectF(x1, top + 1, max(1, x2 - x1 - 1),
+                p.drawRoundedRect(QRectF(x1c, top + 1, max(1, x2c - x1c - 1),
                                          bottom - top - 2), 3, 3)
-                if chosen and x2 - x1 >= 16:
+                if chosen and x2c - x1c >= 16:
                     p.setPen(QColor("#dce9f7"))
                     f3 = QFont("Consolas", 7)
                     p.setFont(f3)
-                    p.drawText(QRect(x1, top + 1, x2 - x1, bottom - top - 2),
+                    mid = (max(x1c, self._left()) + min(x2c, self.width())) // 2
+                    p.drawText(QRect(mid - 14, top + 1, 28, bottom - top - 2),
                                Qt.AlignmentFlag.AlignCenter, str(i + 1))
 
         # 码流丢帧：大缺口铺紫区，零散的一两帧只在轨道下缘点一道刻度。
@@ -577,6 +681,8 @@ class TimelineWidget(QWidget):
             ticks: list[int] = []
             for m in track.marks:
                 if m["kind"] != "defect":
+                    continue
+                if not self._in_view(m["pts"], m["pts"] + max(0.0, m["span"])):
                     continue
                 left = min(max(self._left() + self.PAD, self._x(m["pts"])),
                            self.width() - self.PAD)
@@ -622,6 +728,8 @@ class TimelineWidget(QWidget):
             old_font = p.font()
             p.setFont(QFont("Consolas", 7))
             for m in track.marks:
+                if not self._in_view(m["pts"], m["pts"] + max(0.0, m["span"])):
+                    continue
                 x = self._x(m["pts"])
                 left = x - m["width"] // 2 if m["anchor"] == "center" else x
                 right = left + m["width"]
@@ -674,13 +782,16 @@ class TimelineWidget(QWidget):
         if track.segments and active:
             p.setPen(QPen(QColor("#ff7a66"), 1))
             for seg in track.segments[1:]:
-                p.drawLine(self._x(seg.start), top + 1, self._x(seg.start), bottom)
+                if self._in_view(seg.start):
+                    p.drawLine(self._x(seg.start), top + 1, self._x(seg.start), bottom)
 
         # 关键帧刻度（按像素列抽稀）
         if track.keyframes and active:
             p.setPen(QPen(QColor("#4d7ea8"), 1))
             seen: set[int] = set()
             for k in track.keyframes:
+                if not self._in_view(k):
+                    continue
                 x = self._x(k)
                 if x in seen:
                     continue
@@ -704,12 +815,14 @@ class TimelineWidget(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(255, 176, 32, 58))
             p.drawRect(QRect(mi, top, mo - mi, bottom - top))
-        for x, color, text in ((mi, QColor("#ffb020"), "起"),
-                               (mo, QColor("#7bdc8a"), "止")):
-            if x is None:
+        for x, value, color, text in ((mi, self.mark_in, QColor("#ffb020"), "起"),
+                                      (mo, self.mark_out, QColor("#7bdc8a"), "止")):
+            if x is None or value is None:
                 continue
             p.setPen(QPen(color, 2))
             p.drawLine(x, top - 4, x, bottom + 2)
+            if not self._in_view(value):
+                continue                          # 放大后标记在视野外：只留线，不贴方块
             p.setBrush(color)
             p.setPen(Qt.PenStyle.NoPen)
             lx = min(max(1, x - 14), max(1, self.width() - 15))
@@ -721,22 +834,54 @@ class TimelineWidget(QWidget):
     def _paint_ruler(self, p: QPainter, w: int, h: int) -> None:
         left = self._left()
         top = 24 if len(self.tracks) <= 1 else 20
+        start, span = self._view()
         step = self._tick_step()
         p.setPen(QPen(QColor("#3d434a"), 1))
         p.drawLine(left + self.PAD, top - 6, w - self.PAD, top - 6)
         p.setFont(QFont("Consolas", 8))
         p.setPen(QColor("#9aa3ad"))
-        t = 0.0
-        while t <= self.duration + 1e-6:
-            x = self._x(t)
-            p.drawLine(x, top - 6, x, top - 1)
-            label = format_tc_short(t) if self.duration >= 60 else f"{t:.1f}s"
-            p.drawText(x + 3, top - 9, label)
+        t = start - (start % step) if start > 1e-6 else 0.0
+        while t <= start + span + 1e-6:
+            if t >= start - 1e-6:
+                x = self._x(t)
+                p.drawLine(x, top - 6, x, top - 1)
+                p.drawText(x + 3, top - 9, self._tick_label(t, span))
             t += step
+        self._paint_zoom_badge(p, w, top, span)
+
+    def _tick_label(self, t: float, span: float) -> str:
+        """放大到几十秒时 mm:ss 会重复，改用带小数的秒。"""
+        if span < 20:
+            return f"{t:.1f}s"
+        return format_tc_short(t) if span >= 60 else f"{t:.1f}s"
+
+    def _paint_zoom_badge(self, p: QPainter, w: int, top: int, span: float) -> None:
+        """右上角标出放大倍数，顺手把「怎么退出」写在旁边。"""
+        if span >= self.duration - 1e-6:
+            return
+        text = f"×{self.duration / span:.1f}"
+        p.setFont(QFont("Consolas", 8))
+        tw = p.fontMetrics().horizontalAdvance(text) + 10
+        x = w - self.PAD - tw
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(47, 111, 208, 210))
+        p.drawRoundedRect(QRectF(x, 2, tw, 14), 3, 3)
+        p.setPen(QColor("#ffffff"))
+        p.drawText(QRectF(x, 2, tw, 14), Qt.AlignmentFlag.AlignCenter, text)
+        hint = "双击空白复原"
+        hw = p.fontMetrics().horizontalAdvance(hint)
+        if x - hw - 12 > self._left() + self.PAD:
+            p.setPen(QColor("#6b737b"))
+            p.drawText(QRectF(x - hw - 8, 2, hw, 14),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                       hint)
 
     def _paint_playhead(self, p: QPainter, w: int, h: int) -> None:
         top = 24 if len(self.tracks) <= 1 else 20
         bottom = h - 18
+        start, span = self._view()
+        if not (start - 1e-6 <= self.playhead <= start + span + 1e-6):
+            return                              # 播放头在视野外就不画，免得贴边误导
         px = self._x(self.playhead)
         p.setPen(QPen(QColor("#3d8bfd"), 2))
         p.drawLine(px, top - 8, px, bottom + 2)
@@ -751,6 +896,47 @@ class TimelineWidget(QWidget):
         p.drawText(QRect(lx, bottom + 2, tw, 16), Qt.AlignmentFlag.AlignCenter, label)
 
     # -------------------------------------------------- 鼠标
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        """Ctrl+滚轮：以光标下的时间为锚点放大/缩小；Shift+滚轮：左右平移。"""
+        if self.duration <= 0:
+            return
+        dy = event.angleDelta().y()
+        if not dy:
+            event.ignore()
+            return
+        mods = event.modifiers()
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            steps = dy / 120.0
+            self._zoom_at(int(event.position().x()), 1.25 ** steps)
+            event.accept()
+            return
+        if mods & Qt.KeyboardModifier.ShiftModifier:
+            _start, span = self._view()
+            self._pan(-dy / 120.0 * span * 0.15)
+            event.accept()
+            return
+        event.ignore()                       # 没按修饰键：交给外层滚动，别把时间轴吃掉
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        """双击段块＝放大到这一段；双击空白＝回到整片视野。"""
+        if event.button() != Qt.MouseButton.LeftButton or self.duration <= 0:
+            return
+        x = int(event.position().x())
+        row = self._row_at(int(event.position().y()))
+        if len(self.tracks) > 1 and row is not None and row != self.active:
+            return
+        seg = self.segment_at(x, row)
+        if seg is not None:
+            item = self.segments[seg]
+            self.set_selected_segment(seg)
+            self.zoom_to(item.start, item.end)
+            self.segmentClicked.emit(seg)
+            event.accept()
+            return
+        if self.zoomed():
+            self.reset_zoom()
+            event.accept()
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         x = int(event.position().x())
         y = int(event.position().y())

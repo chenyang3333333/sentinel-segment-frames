@@ -243,6 +243,8 @@ class MainWindow(QMainWindow):
         self._apply_settings()
         self._install_shortcuts()
         self.log("info", "就绪。添加视频后可预览切点，点「开始处理」一次完成切分与抽帧。")
+        self.log("info", "轨道：Ctrl+滚轮以光标处放大/缩小、Shift+滚轮平移、"
+                         "双击段块放大到该段、双击空白复原。")
 
     def _install_shortcuts(self) -> None:
         """撤销 / 删除的键盘入口：标错一段不用再拿鼠标去点按钮。"""
@@ -426,7 +428,8 @@ class MainWindow(QMainWindow):
 
         self.btn_mark_reset = QPushButton("重置")
         self.btn_mark_reset.setFixedSize(56, 28)
-        self.btn_mark_reset.setToolTip("清掉任务列表里的全部任务，并清除首尾标记")
+        self.btn_mark_reset.setToolTip(
+            "一键清空：轨道上的段块、任务列表、首尾标记和选中态全部清掉（可 Ctrl+Z 撤销）")
         self.btn_mark_reset.clicked.connect(self.reset_jobs)
         mark.addWidget(self.btn_mark_reset)
 
@@ -1286,6 +1289,7 @@ class MainWindow(QMainWindow):
         act_del.setEnabled(owner >= 0)
         act_marks = menu.addAction("把这一段设成起止标记")
         act_seek = menu.addAction("跳到这一段开头")
+        act_zoom = menu.addAction("放大到这一段")
         if owner >= 0:
             menu.addSeparator()
             act_job = menu.addAction(f"选中任务列表第 {owner + 1} 条")
@@ -1299,6 +1303,13 @@ class MainWindow(QMainWindow):
         elif chosen is act_seek:
             seg = self.cur_segments[index]
             self.seek_preview(seg.start)
+        elif chosen is act_zoom:
+            seg = self.cur_segments[index]
+            self.timeline.zoom_to(seg.start, seg.end)
+            self.timeline.set_selected_segment(index)
+            self.log("info", f"轨道放大到第 {index + 1} 段"
+                             f"（{self._mark_text(seg.start)} ~ {self._mark_text(seg.end)}）；"
+                             "双击时间轴空白处回到整片")
         elif chosen is act_marks:
             seg = self.cur_segments[index]
             self._snapshot()
@@ -1952,22 +1963,36 @@ class MainWindow(QMainWindow):
 
     def clear_jobs(self) -> None:
         if not self._jobs:
+            self._clear_track_selection()
             return
         self._snapshot()
         self._jobs.clear()
         self._refresh_jobs()
+        self.replan()                       # 立刻把轨道上的段块也清掉，别留残影
+        self._clear_track_selection()
         self.log("info", "已清空任务列表")
 
+    def _clear_track_selection(self) -> None:
+        """轨道上的段块选中态、任务表选中行一起清掉。"""
+        self.tbl_jobs.clearSelection()
+        self.timeline.set_selected_segment(None)
+        self.timeline.reset_zoom()
+
     def reset_jobs(self) -> None:
-        """重置：清掉任务列表里的全部任务，并把首尾标记一起清掉。"""
+        """重置：任务列表、轨道上的段块、首尾标记、选中态一起清空。"""
         n = len(self._jobs)
         self._snapshot()
         self._jobs.clear()
         self._refresh_jobs()
         self.clear_marks()
-        self.lbl_mark.setText("已重置：清空任务列表与首尾标记")
+        self.cur_segments = []
+        self._seg_owner = []
+        self.timeline.set_segments([])       # 轨道上的段块立刻消失，不等重算
+        self._clear_track_selection()
+        self.lbl_mark.setText("已重置：轨道段块、任务列表与首尾标记都已清空")
+        self.lbl_plan.setText("在预览区标一段起止，点「设为终点」即加入任务")
         self.status_label.setText("空闲")
-        self.log("info", f"已重置（清掉 {n} 条任务与首尾标记）")
+        self.log("info", f"已重置（清掉 {n} 条任务、轨道段块与首尾标记）")
 
     def undo_job(self) -> None:
         """撤销上一步：首尾标记与任务列表一起回到操作前。"""
