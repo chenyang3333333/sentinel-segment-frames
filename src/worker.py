@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -14,7 +13,7 @@ from . import sampling
 from .config import Settings, params_fingerprint, sampling_arg
 from .clock import clock_ranges_to_pts, clock_stamp, find_pts_for_epoch, read_clock
 from .extractor import extract_segment
-from .manifest import (DIR_FRAMES, DIR_LOGS, DIR_ORIGIN, DIR_SEGMENTS, RunState,
+from .manifest import (DIR_FRAMES, DIR_LOGS, DIR_SEGMENTS, RunState,
                        SegmentRow, build_plan_id, build_seg_name, camera_tag,
                        load_payload, make_batch_dir, rows_from_payload,
                        segments_from_payload, update_frames, update_row_from_file,
@@ -111,7 +110,7 @@ class JobWorker(QThread):
                 return
             free = free_gb(self.batch_dir)
             if 0 <= free < 2.0:
-                msg = (f"输出盘空间不足：当前只剩 {free:.1f}GB。切段、镜像原视频与抽帧图都要写在"
+                msg = (f"输出盘空间不足：当前只剩 {free:.1f}GB。切段与抽帧图都要写在"
                        f"「{self.batch_dir}」，请把输出目录换到空间充足的磁盘（如 E:\\输出）后重试")
                 self.log_signal.emit("error", msg)
                 self.finished_all.emit(False, msg)
@@ -237,27 +236,6 @@ class JobWorker(QThread):
         os.makedirs(cam_dir, exist_ok=True)
         return cam_dir
 
-    def _mirror_source(self, path: str, job_dir: str) -> None:
-        """原视频放进镜头目录的「原视频」：同盘用硬链接，跨盘才真复制。"""
-        dst_dir = os.path.join(job_dir, DIR_ORIGIN)
-        os.makedirs(dst_dir, exist_ok=True)
-        dst = os.path.join(dst_dir, os.path.basename(path))
-        try:
-            if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(path):
-                return
-            if os.path.exists(dst):
-                os.remove(dst)
-            try:
-                os.link(path, dst)
-                way = "硬链接"
-            except OSError:
-                shutil.copy2(path, dst)
-                way = "复制"
-            self.log_signal.emit(
-                "info", f"原视频已放入（{way}）：{DIR_ORIGIN}\\{os.path.basename(dst)}")
-        except OSError as exc:
-            self.log_signal.emit("warn", f"原视频放入失败：{exc}")
-
     def _process_file(self, row: int, path: str, job_dir: str = "",
                       ranges_text: str = "", master: str = "") -> None:
         s = self.settings
@@ -280,7 +258,6 @@ class JobWorker(QThread):
         fp = params_fingerprint(s)
         job_dir = self._camera_dir(path, job_dir or self.batch_dir)
         prev_state = None
-        self._mirror_source(path, job_dir)
         if self.task == "frames":
             self._process_frames_only(row, path, info, job_dir)
             return
@@ -338,7 +315,7 @@ class JobWorker(QThread):
 
         if not segs:
             raise RuntimeError("没有可切分的段，请检查时间段/段长设置")
-        # 写盘前先算账：原视频镜像 + 段文件 + 抽帧图，空间不够就别开跑
+        # 写盘前先算账：段文件 + 抽帧图，空间不够就别开跑
         self._ensure_space(info, segs, job_dir, path)
         # 主镜头定下的切点：其余镜头照此切（帧数、时长、文件名时间完全一致）
         if is_master and clock_anchor is not None:
@@ -662,11 +639,12 @@ class JobWorker(QThread):
                 "ok", f"{tag}已按画面时间逐帧校正 {fixed} 个切点（抵消时钟跳变/丢帧）")
         return out, fixed
 
-    def _need_gb(self, info, segs, src_bytes: float) -> float:
-        """估算本次写入要占多少 GB：原视频镜像 + 段文件 + 抽帧图。"""
+    def _need_gb(self, info, segs) -> float:
+        """估算本次写入要占多少 GB：段文件 + 抽帧图（不再镜像原视频）。"""
         s = self.settings
         covered = min(1.0, sum(max(0.0, x.dur) for x in segs) / max(1.0, info.duration))
         # 重编码后码率与源接近，留 15% 余量
+        src_bytes = float(getattr(info, "size", 0) or 0)
         seg_bytes = src_bytes * covered * 1.15
         frames_mb = 0.0
         if s.extract_frames and self.task != "segment":
@@ -678,23 +656,19 @@ class JobWorker(QThread):
                     s.sampling_mode, arg, seg.dur, seg.frames, info.fps_float,
                     s.skip_first_frame)
                 frames_mb += max(0, n) * per_mb * scale
-        total = (src_bytes + seg_bytes) / 1e9 + frames_mb / 1000.0
+        total = seg_bytes / 1e9 + frames_mb / 1000.0
         return total * 1.1 + 0.5
 
     def _ensure_space(self, info, segs, dirpath: str, src_path: str) -> None:
-        try:
-            src_bytes = os.path.getsize(src_path) if src_path else 0.0
-        except OSError:
-            src_bytes = 0.0
         free = free_gb(dirpath)
         if free < 0:
             return
-        need = self._need_gb(info, segs, src_bytes)
+        need = self._need_gb(info, segs)
         if free < need:
             raise RuntimeError(
                 f"磁盘空间不足：{os.path.basename(src_path)} 预计需要约 {need:.1f}GB"
-                f"（原视频镜像 {src_bytes / 1e9:.1f}GB + 段文件 + 抽帧图），"
-                f"当前只剩 {free:.1f}GB。请把「输出目录」换到空间充足的磁盘后重跑")
+                f"（段文件 + 抽帧图），当前只剩 {free:.1f}GB。"
+                f"请把「输出目录」换到空间充足的磁盘后重跑")
 
     def _resolve_clock(self, path: str, info, s: Settings):
         """读画面内置时间并锚定；按画面时间切分必须精确重编码才能保证每段等长。"""
