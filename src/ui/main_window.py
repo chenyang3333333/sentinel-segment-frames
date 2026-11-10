@@ -1064,7 +1064,7 @@ class MainWindow(QMainWindow):
         fast = os.path.splitext(path)[1].lower() in {".mp4", ".mov", ".m4v"}
         self.btn_defects.setEnabled(False)
         self.lbl_defects.setText(
-            "正在检测素材（读 MP4 索引，约 1 秒）…" if fast else
+            "正在读 MP4 索引检测丢帧（通常不到 1 秒）…" if fast else
             "正在通读码流检测丢帧（非 MP4，几 GB 的片子要几十秒）…")
         # 帧率未知时传 0，免得拿 25 去比 30 得出「探测值 25.00fps」这种误导提示
         task = _DefectTask(path, info.duration if info else 0.0,
@@ -1087,6 +1087,25 @@ class MainWindow(QMainWindow):
         self.lbl_defects.setText(
             f"<span style='color:#ff8a80'>素材检测失败：{html.escape(message)}</span>")
         self.log("error", f"素材检测失败：{message}")
+
+    @staticmethod
+    def _defect_head(count: int, worst, report) -> str:
+        """一行摘要：只有一处时直说这一处，多处时报总数 + 最严重的那处。"""
+        where = format_tc_short(worst.pts)
+        if count == 1:
+            if worst.kind == "dup":
+                body = f"1 处时间戳重复：{where}（该帧时长为 0）"
+            elif worst.kind == "sparse":
+                body = f"1 段帧率骤降：{where} 起 {worst.span:.1f} 秒内共缺 {worst.missing} 帧"
+            else:
+                body = f"1 处丢帧：{where} 起缺 {worst.missing} 帧"
+                if worst.span > 0:
+                    body += f"（约 {worst.span:.1f} 秒没有画面）"
+            return f"<span style='color:#d9a3ff'>{body}</span>"
+        head = (f"{count} 处异常，共缺 {report.missing} 帧" if report.missing > 0
+                else f"{count} 处时间戳异常")
+        return (f"<span style='color:#d9a3ff'>{head}</span>："
+                f"最严重 {where} 缺 {worst.missing} 帧")
 
     def _apply_defects(self, path: str, report) -> None:
         """丢帧事件画到时间轴 + 一行摘要 + 明细写日志（同一处只记一次）。"""
@@ -1112,9 +1131,7 @@ class MainWindow(QMainWindow):
 
         worst = max(report.defects, key=lambda d: d.missing)
         self.lbl_defects.setText(
-            f"<span style='color:#d9a3ff'>{len(report.defects)} 处丢帧，共缺 "
-            f"{report.missing} 帧</span>：最严重 {format_tc_short(worst.pts)}"
-            f" 缺 {worst.missing} 帧")
+            self._defect_head(len(report.defects), worst, report))
         self.log("warn", f"素材检测：{report.message}"
                          f"（{_elapsed_text(report.elapsed)}）")
 

@@ -86,7 +86,7 @@ def _summarize(report: IntegrityReport) -> str:
     diff = report.frames - report.expect if report.expect > 0 else 0
     if diff:
         head += (f"（按时长应有 {report.expect} 帧，"
-                 f"{'少' if diff < 0 else '多'}{abs(diff)} 帧）")
+                 f"{'少' if diff < 0 else '多'} {abs(diff)} 帧）")
     if not report.defects:
         return f"{head}，码流完整，未发现丢帧"
     kinds = {}
