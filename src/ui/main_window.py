@@ -619,7 +619,16 @@ class MainWindow(QMainWindow):
             "的真实帧再切，四路镜头的段仍保持相同帧数。\n"
             "代价：每个镜头多花几秒 OCR 时间；关掉则按线性锚点估算，可能差 1~2 秒。")
         g.addWidget(self.ck_land, 7, 0, 1, 2)
-        g.setRowStretch(8, 1)
+
+        self.ck_scan = QCheckBox("全片扫描画面时钟跳变（录像机对时会让时间不连续）")
+        self.ck_scan.setChecked(True)
+        self.ck_scan.setToolTip(
+            "监控录像如果中途对时，画面上的时间会瞬间跳几十秒到几分钟，而视频本身\n"
+            "是连续的。打开后，读时钟时会沿全片每约 200 秒采一点，把所有跳变位置找出来，\n"
+            "之后时间换算按跳变分段进行，跳几次都不会偏；跨跳变的段也会按真实内容收短。\n"
+            "代价：每个镜头多花约 10~30 秒 OCR 时间；结果会缓存，同一文件不再重算。")
+        g.addWidget(self.ck_scan, 8, 0, 1, 2)
+        g.setRowStretch(9, 1)
         return w
 
     # ------------------------------------------------------------ 设置同步
@@ -645,6 +654,7 @@ class MainWindow(QMainWindow):
         self.ck_verify.setChecked(s.verify_after)
         self.ck_keep_pts.setChecked(s.keep_pts)
         self.ck_land.setChecked(s.land_frames)
+        self.ck_scan.setChecked(s.scan_jumps)
         self._schedule_replan()
 
     def collect_settings(self) -> Settings:
@@ -674,6 +684,7 @@ class MainWindow(QMainWindow):
         s.verify_after = self.ck_verify.isChecked()
         s.keep_pts = self.ck_keep_pts.isChecked()
         s.land_frames = self.ck_land.isChecked()
+        s.scan_jumps = self.ck_scan.isChecked()
         s.window_w, s.window_h = self.width(), self.height()
         return s
 

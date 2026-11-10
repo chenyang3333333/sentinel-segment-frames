@@ -24,6 +24,7 @@ class _Anchor:
     def __init__(self, offset: float):
         self.ok = True
         self.offset = offset
+        self.jumps = []          # 假锚点不模拟时钟跳变，等价于「全片连续」
 
     def osd_epoch_at(self, pts: float) -> float:
         return self.offset + pts

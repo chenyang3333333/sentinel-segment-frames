@@ -53,10 +53,30 @@ class ClockAnchor:
     jump_error: float = 0.0             # 锚定误差上限（秒）
     message: str = ""
     samples: list = field(default_factory=list)   # [(pts, 预测, 实测, 是否一致)]
+    jumps: list = field(default_factory=list)     # [[跳变帧pts, 跳变后offset], ...] 升序
+    scanned: bool = False               # jumps 是否来自全片扫描（否则只有首段锚点）
 
     # ---------- 换算 ----------
+    def offset_at(self, pts: float) -> float:
+        """该 PTS 处的「画面时间 - PTS」偏移量。
+
+        录像机中途对时会瞬间拨动 OSD，跳变后整段偏移量都会变，所以不能只有
+        一个全局 offset：按已发现的跳变点分段取用。
+        """
+        off = self.offset
+        for item in self.jumps:
+            try:
+                p, o = float(item[0]), float(item[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if pts >= p - 1e-6:
+                off = o
+            else:
+                break
+        return off
+
     def osd_epoch_at(self, pts: float) -> float:
-        return self.offset + pts
+        return self.offset_at(pts) + pts
 
     def osd_text_at(self, pts: float, with_date: bool = True) -> str:
         try:
@@ -66,7 +86,46 @@ class ClockAnchor:
         return value.strftime("%Y-%m-%d %H:%M:%S" if with_date else "%H:%M:%S")
 
     def pts_of_epoch(self, epoch: float) -> float:
-        return epoch - self.offset
+        """画面时间 → PTS。跨跳变时按分段偏移量换算。
+
+        注意「空洞」：时钟前跳过去的那段时间，画面上从来没出现过，反查时会在两段
+        偏移之间反复横跳（不收敛）。这时取跳变后的第一帧——语义上就是「该时间点
+        之后最近的一帧画面」，也正是用户想看的画面。
+        """
+        if epoch < self.offset:                 # 早于画面首帧
+            return epoch - self.offset
+        guess = epoch - self.offset
+        for _ in range(4):
+            if guess < 0:
+                break
+            new = epoch - self.offset_at(guess)
+            if abs(new - guess) < 1e-6:
+                return new
+            guess = new
+        for item in self.jumps:                 # 落在被跳过的空洞里
+            try:
+                p, off = float(item[0]), float(item[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if off + p > epoch + 1e-6:
+                return p
+        return max(0.0, epoch - self.offset_at(max(0.0, guess)))
+
+    def jump_crossing(self, p0: float, p1: float) -> bool:
+        """[p0, p1] 之间是否有**突变式**跳变（决定段长要不要按真实内容修正）。
+
+        缓慢漂移（每 200 秒零点几秒）不算：那种误差在落点校正里自然被吸收，如果
+        也拿来修正段长，只会让段长随噪声抖一两秒。
+        """
+        for item in self.jumps:
+            try:
+                p = float(item[0])
+                big = bool(item[2]) if len(item) > 2 else False
+            except (TypeError, ValueError, IndexError):
+                continue
+            if big and p0 + 1e-6 < p <= p1 + 1e-6:
+                return True
+        return False
 
     def frame_of_epoch(self, epoch: float, fps: float) -> int:
         """画面时间（epoch 秒）→ 该视频里的帧序号。
@@ -77,7 +136,7 @@ class ClockAnchor:
         """
         if fps <= 0:
             return -1
-        if self.jump_pts > 0:
+        if not self.jumps and self.jump_pts > 0:
             base_frame = int(round(self.jump_pts * fps))
             base_epoch = self.osd_epoch_at(self.jump_pts)   # 恰好是整秒
             return base_frame + int(round((epoch - base_epoch) * fps))
@@ -202,25 +261,31 @@ class _Ocr:
         return ""
 
     def _detect(self, img) -> "tuple[int, int, int, int] | None":
+        """定位时码框。先看画面上方（时码最常见的位置），找不到再退回全图。
+
+        有些录像是把小字时码烧在画面中部或下方，只扫顶部会整段读不到时间；
+        全图检测慢一倍多，但只在顶部失败时才走，正常素材不受影响。
+        """
         import cv2
         h, w = img.shape[:2]
-        top = img[: max(80, int(h * 0.22)), :]
-        scale = min(1.0, 1024.0 / max(1, w))
-        probe = (cv2.resize(top, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-                 if scale < 1.0 else top)
-        try:
-            result, _ = self.engine(probe)
-        except Exception:  # noqa: BLE001
-            return None
-        for item in result or []:
-            box, text = item[0], item[1]
-            if parse_osd_text(text) is None:
+        for band in (max(80, int(h * 0.22)), 0):
+            top = img[:band, :] if band else img
+            scale = min(1.0, 1024.0 / max(1, w))
+            probe = (cv2.resize(top, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                     if scale < 1.0 else top)
+            try:
+                result, _ = self.engine(probe)
+            except Exception:  # noqa: BLE001
                 continue
-            xs = [float(p[0]) / scale for p in box]
-            ys = [float(p[1]) / scale for p in box]
-            pad = 6
-            return (max(0, int(min(xs)) - pad), max(0, int(min(ys)) - pad),
-                    min(w, int(max(xs)) + pad), min(h, int(max(ys)) + pad))
+            for item in result or []:
+                box, text = item[0], item[1]
+                if parse_osd_text(text) is None:
+                    continue
+                xs = [float(p[0]) / scale for p in box]
+                ys = [float(p[1]) / scale for p in box]
+                pad = 6
+                return (max(0, int(min(xs)) - pad), max(0, int(min(ys)) - pad),
+                        min(w, int(max(xs)) + pad), min(h, int(max(ys)) + pad))
         return None
 
     def _rec_in_roi(self, img) -> str:
@@ -363,8 +428,146 @@ def _scan_for_jump(ocr: "_Ocr", pts: list[float], frames: list[bytes],
     return None
 
 
-def read_clock(path: str, duration: float = 0.0, use_cache: bool = True) -> ClockAnchor:
-    """读画面内置时间并锚定到 PTS。失败返回 ok=False 的锚点，不抛异常。"""
+# ---------------------------------------------------------------- 全片跳变扫描
+def _epoch_text(epoch: float) -> str:
+    try:
+        return _dt.datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return "--:--:--"
+
+
+def _bisect_jump(path: str, reader, lo: float, hi: float, off: float,
+                 delta: float, frame: float) -> "tuple[float, float] | None":
+    """在 (lo, hi) 内二分定位一次 OSD 跳变，返回 (跳变后第一帧 pts, 跳变后 offset)。
+
+    lo 一侧画面时间与 `off` 吻合，hi 一侧偏出 `delta`；用「偏差是否超过一半」
+    作为二分判据（跳变可正可负，符号跟着 delta 走）。
+    """
+    cache: dict[float, "tuple[float, float] | None"] = {}
+
+    def residual_at(t: float):
+        key = round(t, 3)
+        if key in cache:
+            return cache[key]
+        try:
+            p, png = grab_frame_at(path, t)
+        except Exception:  # noqa: BLE001
+            cache[key] = None
+            return None
+        value = reader.read(png) if png else None
+        val = None if value is None else (p, value.timestamp() - (off + p))
+        cache[key] = val
+        return val
+
+    half = delta / 2.0
+    left, right = float(lo), float(hi)
+    for _ in range(64):
+        if right - left <= frame * 1.5:
+            break
+        mid = (left + right) / 2.0
+        got = residual_at(mid)
+        if got is None:                      # 偶发识别失败：挪两帧再试
+            got = residual_at(min(hi, mid + frame * 2.0))
+            if got is None:
+                break
+        p_mid, r_mid = got
+        crossed = (r_mid > half) if delta > 0 else (r_mid < half)
+        if crossed:
+            right = min(right, p_mid)
+        else:
+            left = max(left, p_mid)
+
+    got = residual_at(right) or residual_at(min(hi, right + frame))
+    if got is None:
+        return None
+    p_new, r_new = got
+    if abs(r_new - delta) > abs(delta) * 0.5 + 2.0:
+        return None                          # 没收敛（区间里可能有多次跳变）
+    return p_new, off + r_new
+
+
+def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
+                     reader=None, steps: int = 0, tol: float = 2.5,
+                     jump_min: float = 5.0,
+                     ) -> "tuple[list, list]":
+    """全片采样，找出所有 OSD 跳变点（录像机中途对时）。
+
+    为什么不能只抽两三个点：跳变可能有好几处，落在没采样的区间就完全看不见，
+    后面按单一直线换算会整段偏掉几分钟。
+
+    返回 (jumps, samples)：
+      jumps   [[跳变帧 pts, 跳变后 offset], ...] 升序，可直接喂给 ClockAnchor
+      samples [[pts, 该点应有画面时间, 实测画面时间, 是否吻合], ...]
+
+    阈值分两档（实测 008右 41 分钟素材得出）：
+      tol=2.5        OSD 只到秒、码流又有 ±1 帧抖动，1~2 秒的差异是噪声不是跳变；
+      jump_min=5.0   只有超过 5 秒的差异才算突变，才去二分定位（二分每次要约 12
+                     次抽帧）。5 秒以内的差异是「录像机时钟比码流走得略快」的累积
+                     漂移（实测 0.7%，约 9 分钟偏 4 秒），记为该采样点的偏移修正，
+                     但不当作跳变，也不修正段长。
+
+    返回 (jumps, samples)：
+      jumps   [[锚点 pts, 该处 offset, 是否突变], ...] 升序，可直接喂给 ClockAnchor
+      samples [[pts, 该点应有画面时间, 实测画面时间, 是否吻合], ...]
+    """
+    if duration <= 4.0 or steps < 0:
+        return [], []
+    if reader is None:
+        try:
+            reader = _Ocr()
+        except RuntimeError:
+            return [], []
+
+    # 每 ~200 秒一个采样点，6~30 个：长片不漏远处的跳变，短片不浪费时间
+    n = steps or max(6, min(30, int(duration // 200) + 1))
+    frame = 1.0 / 30.0
+
+    def read_at(t: float):
+        try:
+            p, png = grab_frame_at(path, t)
+        except Exception:  # noqa: BLE001
+            return None
+        value = reader.read(png) if png else None
+        return None if value is None else (p, value.timestamp())
+
+    jumps: list = []
+    samples: list = []
+    off = anchor.offset
+    last_pts = 0.0
+    for i in range(1, n + 1):
+        t = min(max(1.0, duration - 0.3), duration * i / n)
+        if t <= last_pts + 0.5:
+            continue
+        got = read_at(t)
+        if got is None:
+            continue
+        p, ep = got
+        anchor_pts, big = p, 0
+        for _attempt in range(3):
+            residual = ep - (off + p)
+            if abs(residual) < jump_min:
+                break
+            found = _bisect_jump(path, reader, last_pts, p, off, residual, frame)
+            if not found:
+                break
+            anchor_pts, off = found           # 跳变后第一帧，offset 由该帧精确给出
+            big = 1
+        if not big:
+            off = ep - p                      # 缓慢漂移：按采样点跟进偏移
+        jumps.append([round(anchor_pts, 3), round(off, 3), big])
+        samples.append([round(p, 3), _epoch_text(off + p), _epoch_text(ep),
+                        int(abs(ep - (off + p)) <= tol)])
+        last_pts = p
+    return jumps, samples
+
+
+def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
+               scan: bool = True) -> ClockAnchor:
+    """读画面内置时间并锚定到 PTS。失败返回 ok=False 的锚点，不抛异常。
+
+    scan=True 时会全片采样，把录像机对时造成的 OSD 跳变全部找出来，存进
+    anchor.jumps；换算时按跳变分段取偏移量，跳几次都不会整体偏掉。
+    """
     if not ocr_available():
         return ClockAnchor(ok=False, message="未安装 OCR 组件，无法读取画面时间")
 
@@ -373,7 +576,7 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True) -> Cloc
         cached = _load_cache().get(key)
         if cached:
             anchor = ClockAnchor.from_dict(cached)
-            if anchor.ok:
+            if anchor.ok and (anchor.scanned or not scan):
                 return anchor
 
     try:
@@ -418,7 +621,19 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True) -> Cloc
         anchor.jump_error = max(0.0, p_new - p_old)
         anchor.message = f"锚定于 {anchor.osd_text_at(p_new)}，误差 ±{anchor.jump_error * 1000:.0f}ms"
 
-    if duration > 1.0:
+    if duration > 4.0 and scan:
+        jumps, samples = scan_clock_jumps(path, duration, anchor, reader=reader)
+        anchor.jumps = jumps
+        anchor.scanned = True
+        if samples:
+            anchor.samples = samples
+        if jumps:
+            n_big = sum(1 for x in jumps if len(x) > 2 and x[2])
+            if n_big:
+                anchor.message += f"｜全片扫描发现 {n_big} 处画面时钟跳变"
+            else:
+                anchor.message += f"｜全片扫描 {len(jumps)} 个采样点，画面时钟连续"
+    elif duration > 1.0:
         for ratio in (0.45, 0.85):
             t = max(1.0, min(duration - 0.5, duration * ratio))
             try:
@@ -499,6 +714,14 @@ def clock_ranges_to_pts(ranges: list[tuple[float, float]], anchor: ClockAnchor,
         if fps > 0:
             p0 = anchor.frame_of_epoch(ea, fps) / fps
             p1 = p0 + frames / fps
+            # 段内跨过 OSD 跳变：时钟被拨过去的那段时间在码流里不存在，秒数差
+            # 不等于真实内容长度。终点按分段换算取真实位置，帧数随之变化；四路
+            # 镜头的跳变是同一个时间源，修正后仍等长。
+            if anchor.jumps and anchor.jump_crossing(p0, p1):
+                real_end = anchor.pts_of_epoch(day0 + sf)
+                fixed = int(round((real_end - p0) * fps))
+                if fixed > 0:
+                    p1 = p0 + fixed / fps
         else:
             p0 = anchor.pts_of_epoch(ea)
             p1 = p0 + float(frames)

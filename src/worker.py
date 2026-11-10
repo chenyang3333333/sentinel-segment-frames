@@ -561,8 +561,9 @@ class JobWorker(QThread):
                     stats.warnings.append(f"{label} 不在本镜头画面时间里，已跳过（本镜头少这一段）")
                     continue
                 p0 = got[0][0]
-                # 帧数按整秒差算（与主镜头完全一致），落点再按本镜头画面时间逐帧校准
-                frames = int(round((want_e - want_b) * fps)) or frames_m
+                # 帧数一律照抄主镜头：四路同一段必须同样长；跨时钟跳变时主镜头
+                # 已经按真实内容算过，跟随镜头不再各自重算，免得四路长短不一
+                frames = frames_m
                 if own_day0:
                     day0 = own_day0
                 if path and getattr(getattr(self, "settings", None), "land_frames", False):
@@ -625,7 +626,7 @@ class JobWorker(QThread):
         out: list[tuple[float, float]] = []
         fixed = 0
         for (p0, p1), (sb, sf) in zip(ranges, pairs):
-            frames = int(round((sf - sb) * fps))
+            frames = max(1, int(round((p1 - p0) * fps)))
             target = day0 + sb
             if frames < 1 or target < head - 2.0:
                 out.append((p0, p1))
@@ -638,6 +639,17 @@ class JobWorker(QThread):
                 continue
             delta = landed - p0
             end = min(info.duration, landed + frames / fps)
+            # 段内跨过 OSD 跳变：时钟被拨过去的那段在码流里不存在，秒数差不等于
+            # 真实内容长度，终点也按画面时间落点，末帧才真的停在请求的结束秒
+            if getattr(anchor, "jumps", None) and anchor.jump_crossing(p0, p1):
+                landed_e = find_pts_for_epoch(path, day0 + sf, p1, info.duration, fps)
+                if landed_e is not None and landed_e > landed:
+                    end = min(info.duration, landed_e)
+                    self.log_signal.emit(
+                        "warn", f"{tag}段 {clock_stamp(day0, sb, False)}-"
+                                f"{clock_stamp(day0, sf, False)} 跨过时钟跳变："
+                                f"标称 {sf - sb:.1f}s，实际只有 {end - landed:.1f}s 画面"
+                                f"（其余时间被跳过，录像里没有）")
             out.append((landed, end))
             if abs(delta) >= 0.2:
                 fixed += 1
@@ -686,7 +698,8 @@ class JobWorker(QThread):
     def _resolve_clock(self, path: str, info, s: Settings):
         """读画面内置时间并锚定；按画面时间切分必须精确重编码才能保证每段等长。"""
         self.log_signal.emit("info", "正在读取画面内置时间（首次约需数秒）…")
-        anchor = read_clock(path, info.duration)
+        anchor = read_clock(path, info.duration,
+                            scan=bool(getattr(s, "scan_jumps", True)))
         if not anchor.ok:
             raise RuntimeError(
                 f"未能读取画面内置时间：{anchor.message}。"
@@ -694,6 +707,7 @@ class JobWorker(QThread):
         self.log_signal.emit(
             "info", f"画面时间 {anchor.osd_text_at(0)} → {anchor.osd_text_at(info.duration)}"
                     f"（{anchor.message}）")
+        self._log_jumps(anchor)
         for sample in anchor.samples:
             if not sample[3]:
                 self.log_signal.emit(
@@ -702,6 +716,60 @@ class JobWorker(QThread):
             self.log_signal.emit(
                 "info", "按画面时间切分：已自动改用精确重编码，保证每段时长严格等于输入")
         return anchor, "encode"
+
+    def _log_jumps(self, anchor) -> None:
+        """把全片扫描结果打到日志：突变逐条列出，缓慢漂移汇总一句。"""
+        jumps = list(getattr(anchor, "jumps", []) or [])
+        if not jumps:
+            if getattr(anchor, "scanned", False):
+                self.log_signal.emit("info", "全片扫描：画面时钟连续，未发现跳变")
+            return
+        prev_off = anchor.offset
+        big: list[tuple[float, float, float]] = []
+        drift_n = 0
+        drift_sum = 0.0
+        for item in jumps:
+            try:
+                p, off = float(item[0]), float(item[1])
+                is_big = bool(item[2]) if len(item) > 2 else False
+            except (TypeError, ValueError, IndexError):
+                continue
+            delta = off - prev_off
+            prev_off = off
+            if is_big:
+                big.append((p, off, delta))
+            elif abs(delta) >= 0.5:
+                drift_n += 1
+                drift_sum += delta
+        if big:
+            self.log_signal.emit(
+                "info", f"全片扫描到 {len(big)} 处画面时钟跳变（录像机对时），"
+                        f"下面按跳变分段换算，不再用一条直线套全片：")
+            for i, (p, off, delta) in enumerate(big, start=1):
+                word = "前跳" if delta >= 0 else "回拨"
+                self.log_signal.emit(
+                    "warn", f"第 {i} 处：码流 {self._hms(p)} 处，画面 "
+                            f"{self._stamp(off - delta + p)} → {self._stamp(off + p)}，"
+                            f"{word} {abs(delta):.0f} 秒")
+        if drift_n:
+            self.log_signal.emit(
+                "info", f"另有 {drift_n} 个采样点存在缓慢漂移（累计 {drift_sum:+.0f} 秒），"
+                        f"已逐点修正换算基准")
+        if not big and not drift_n:
+            self.log_signal.emit("info", "全片扫描：画面时钟连续，未发现跳变")
+
+    @staticmethod
+    def _hms(seconds: float) -> str:
+        total = int(round(max(0.0, seconds))) % 86400
+        return f"{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
+
+    @staticmethod
+    def _stamp(epoch: float) -> str:
+        try:
+            import datetime as _d
+            return _d.datetime.fromtimestamp(epoch).strftime("%H:%M:%S")
+        except Exception:  # noqa: BLE001
+            return "--:--:--"
 
     def _write_range_report(self, job_dir: str, rows, path: str, info, s) -> None:
         """每个源视频在任务目录写一份「时间区间记录」（xlsx + csv）。"""

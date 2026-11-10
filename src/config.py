@@ -22,6 +22,7 @@ class Settings:
     precision_mode: str = "copy"          # copy（无损流复制）| encode（精确重编码）
     snap_policy: str = "floor"            # floor | nearest | ceil
     land_frames: bool = True              # 按画面时间逐帧落点（抵消录像机对时跳变、丢帧）
+    scan_jumps: bool = True               # 全片扫描画面时钟跳变，换算按跳变分段
     min_tail: float = 30.0                # 尾段短于该秒数则并入上一段，0 表示不处理
     # 抽帧
     extract_frames: bool = True

@@ -48,6 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="段文件保留画面时间轴（start_time=当天秒）；默认关闭，时间轴从 0 开始")
     p.add_argument("--no-land", action="store_true",
                    help="不做画面时间逐帧落点校正（默认会校正，抵消录像机对时跳变与丢帧）")
+    p.add_argument("--no-scan", action="store_true",
+                   help="不扫描全片画面时钟跳变（默认扫描，换算按跳变分段，跨跳变段按真实内容收短）")
     p.add_argument("--check", action="store_true", help="只预演：打印张数、策略与输出位置")
     p.add_argument("--json", action="store_true", help="结束时输出 JSON 摘要")
     p.add_argument("--quiet", action="store_true", help="不打印过程日志")
@@ -105,6 +107,8 @@ def _apply_args(s, args) -> None:
         s.keep_pts = True
     if args.no_land:
         s.land_frames = False
+    if args.no_scan:
+        s.scan_jumps = False
 
 
 def _check(files: list[str], ranges_text: str, s) -> int:

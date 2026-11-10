@@ -11,7 +11,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.clock import ClockAnchor, clock_ranges_to_pts, find_pts_for_epoch  # noqa: E402
+from src.clock import (ClockAnchor, clock_ranges_to_pts,  # noqa: E402
+                       find_pts_for_epoch, scan_clock_jumps)
 from src.extractor import interval_count  # noqa: E402
 from src.planner import plan_ranges  # noqa: E402
 from src.timecode import parse_clock_value  # noqa: E402
@@ -160,6 +161,146 @@ class TestFindPtsForEpoch(unittest.TestCase):
         self.assertIsNotNone(got)
         self.assertGreaterEqual(got + 1e-6, 10.0)
         self.assertLess(got, 10.0 + 2.0 / FPS)
+
+
+class TestJumpTable(unittest.TestCase):
+    """全片跳变表：换算按跳变分段，跨跳变的段按真实内容收短。
+
+    现场素材 003左 实测：45% 处画面从 10:29:02 直接跳到 10:30:27（+84 秒），
+    85% 处再跳到 10:54:51（+277 秒）。跳变之后的单一直线换算会整体偏掉。
+    """
+
+    def anchor(self) -> ClockAnchor:
+        base = DAY0 + 1000.0            # pts=0 时画面时间是当天第 1000 秒
+        return ClockAnchor(ok=True, offset=base, jump_pts=0.0, scanned=True,
+                           jumps=[[100.0, base + 84.0, 1]])
+
+    def test_offset_switches_at_jump(self):
+        a = self.anchor()
+        self.assertAlmostEqual(a.offset_at(50.0) - DAY0, 1000.0, places=3)
+        self.assertAlmostEqual(a.offset_at(150.0) - DAY0, 1084.0, places=3)
+
+    def test_osd_epoch_uses_segment(self):
+        a = self.anchor()
+        self.assertAlmostEqual(a.osd_epoch_at(50.0) - DAY0, 1050.0, places=3)
+        self.assertAlmostEqual(a.osd_epoch_at(150.0) - DAY0, 1234.0, places=3)
+
+    def test_pts_of_epoch_across_jump(self):
+        a = self.anchor()
+        self.assertAlmostEqual(a.pts_of_epoch(DAY0 + 1090.0), 90.0, places=3)
+        # 跳变后的画面时间 1190 秒 → pts 106，而不是线性外推的 190
+        self.assertAlmostEqual(a.pts_of_epoch(DAY0 + 1190.0), 106.0, places=3)
+
+    def test_jump_crossing(self):
+        a = self.anchor()
+        self.assertTrue(a.jump_crossing(90.0, 190.0))
+        self.assertFalse(a.jump_crossing(10.0, 90.0))
+        self.assertFalse(a.jump_crossing(150.0, 200.0))
+
+    def test_range_across_jump_shrinks(self):
+        a = self.anchor()
+        ranges, _notes, _day0, _pairs = clock_ranges_to_pts(
+            [(1090.0, 1190.0)], a, 600.0, FPS)
+        self.assertEqual(len(ranges), 1)
+        p0, p1 = ranges[0]
+        self.assertAlmostEqual(p0, 90.0, places=3)
+        # 标称 100 秒，实际只有 16 秒内容（中间 84 秒被时钟跳过去了）
+        self.assertAlmostEqual(p1, 106.0, places=3)
+        self.assertEqual(int(round((p1 - p0) * FPS)), 480)
+
+    def test_range_without_jump_unchanged(self):
+        a = self.anchor()
+        ranges, _n, _d, _p = clock_ranges_to_pts([(1010.0, 1030.0)], a, 600.0, FPS)
+        p0, p1 = ranges[0]
+        self.assertAlmostEqual(p0, 10.0, places=3)
+        self.assertAlmostEqual(p1, 30.0, places=3)
+
+
+class TestScanJumps(unittest.TestCase):
+    """全片扫描：用假的抽帧 + 假 OCR 验证能找出跳变位置和跳变量。"""
+
+    @staticmethod
+    def _grab(path, t, timeout=60.0):
+        p = round(t * FPS) / FPS
+        return p, f"{p:.6f}".encode()
+
+    class _Reader:
+        """png 里编码了帧 pts，按它算出画面显示时间（截断到秒，模拟 OSD 精度）。"""
+
+        def __init__(self, jumps):
+            self.jumps = jumps          # [(pts, delta), ...]
+
+        def read(self, png):
+            p = float(png.decode())
+            delta = 0.0
+            for at, d in self.jumps:
+                if p >= at - 1e-9:
+                    delta += d
+            return dt.datetime.fromtimestamp(int(DAY0 + p + delta))
+
+    def _scan(self, duration, jumps, steps):
+        from unittest import mock
+        base = ClockAnchor(ok=True, offset=DAY0)
+        with mock.patch("src.clock.grab_frame_at", self._grab):
+            return scan_clock_jumps("", duration, base,
+                                    reader=self._Reader(jumps), steps=steps)
+
+    def test_continuous_video_has_no_jump(self):
+        jumps, samples = self._scan(600.0, [], 6)
+        self.assertFalse([j for j in jumps if j[2]], jumps)   # 无突变
+        self.assertTrue(all(s[3] for s in samples), samples)
+
+    def test_single_jump(self):
+        jumps, _s = self._scan(600.0, [(240.0, 84.0)], 6)
+        big = [j for j in jumps if j[2]]
+        self.assertEqual(len(big), 1)
+        self.assertAlmostEqual(big[0][0], 240.0, delta=2.0 / FPS)
+        self.assertAlmostEqual(big[0][1] - DAY0, 84.0, delta=1.1)
+
+    def test_two_jumps_like_field_sample(self):
+        jumps, _s = self._scan(1000.0, [(300.0, 84.0), (700.0, 277.0)], 10)
+        big = [j for j in jumps if j[2]]
+        self.assertEqual(len(big), 2)
+        self.assertAlmostEqual(big[0][0], 300.0, delta=2.0 / FPS)
+        self.assertAlmostEqual(big[0][1] - DAY0, 84.0, delta=1.1)
+        self.assertAlmostEqual(big[1][0], 700.0, delta=2.0 / FPS)
+        self.assertAlmostEqual(big[1][1] - DAY0, 361.0, delta=1.1)
+
+
+class TestLandRangeTail(unittest.TestCase):
+    """跨跳变的段：终点也按画面时间落点，末帧真的停在请求的结束秒。"""
+
+    def test_tail_landed_when_crossing_jump(self):
+        from unittest import mock
+        from src.worker import JobWorker
+
+        class _Sig:
+            @staticmethod
+            def emit(*_a, **_k):
+                pass
+
+        class _W:
+            log_signal = _Sig()
+            _land_ranges = JobWorker._land_ranges
+
+        base = DAY0 + 1000.0
+        anchor = ClockAnchor(ok=True, offset=base, jump_pts=0.0, scanned=True,
+                             jumps=[[100.0, base + 84.0, 1]])
+        info = type("I", (), {"fps_float": FPS, "duration": 600.0})()
+
+        def fake_find(path, target, guess, duration, fps, *a, **k):
+            if abs(target - (DAY0 + 1190.0)) < 0.5:
+                return 106.0
+            return 90.0
+
+        with mock.patch("src.worker.find_pts_for_epoch", fake_find):
+            out, fixed = _W()._land_ranges(
+                "x.mp4", info, anchor, DAY0,
+                [(90.0, 190.0)], [(1090.0, 1190.0)], "")
+        self.assertEqual(len(out), 1)
+        self.assertAlmostEqual(out[0][0], 90.0, places=3)
+        self.assertAlmostEqual(out[0][1], 106.0, places=3)
+        self.assertEqual(fixed, 0)      # 起点本来就准，只是段尾被收短了
 
 
 class TestParseClockValue(unittest.TestCase):
