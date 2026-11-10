@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as _dt
 import html
 import os
+import re
 import time
 from dataclasses import replace
 
@@ -34,9 +35,28 @@ from ..timecode import (format_clock, format_tc, format_tc_short, parse_clock_ra
 from ..verify import verify_job
 from ..worker import JobWorker
 from .styles import dark_qss
-from .widgets import DropTable, ThumbGrid, TimelineWidget, VideoPlayer
+from .widgets import DropTable, ThumbGrid, TimelineTrack, TimelineWidget, VideoPlayer
 
 LEVEL_COLOR = {"info": "#b8bec5", "ok": "#7bdc8a", "warn": "#ffb020", "error": "#ff8a80"}
+
+# 镜头标识与显示顺序（四路并排时按 前/左/右/后 排，切来切去不会跳位）
+_CAM_ORDER = {"前": 0, "F": 0, "左": 1, "L": 1, "右": 2, "R": 2, "后": 3, "B": 3}
+_CAM_SUFFIX = re.compile(r"^(?P<base>.*?)[\s_\-]*(?P<cam>左|右|前|后|F|L|R|B)$",
+                         re.IGNORECASE)
+
+
+def split_camera(path: str) -> tuple[str, str]:
+    """文件名拆成（基底, 镜头标识）：003左.mp4 → ("003", "左")。
+
+    没有镜头标识时第二项为空，判定为「自己一组」。
+    """
+    stem = os.path.splitext(os.path.basename(path))[0]
+    m = _CAM_SUFFIX.match(stem)
+    if m:
+        base = m.group("base").strip(" _-")
+        if base:
+            return base, m.group("cam").upper()
+    return stem, ""
 
 
 def _elapsed_text(seconds: float) -> str:
@@ -123,6 +143,56 @@ class _DefectTask(QRunnable):
             self.signals.error.emit(self.path, str(exc))
 
 
+class _TrackTask(QRunnable):
+    """预读同组其他镜头：画面时间（含跳变）+ 码流丢帧，一次拿全。
+
+    四路并排时要让另外三路也带上跳变与丢帧标记，而读时钟很贵（每路 10~30 秒），
+    所以只在切到某一路时后台补读，读过的结果由主窗口缓存，切回来不再重读。
+    """
+
+    def __init__(self, path: str, duration: float = 0.0, fps: float = 0.0):
+        super().__init__()
+        self.path = path
+        self.duration = duration
+        self.fps = fps
+        self.signals = _TaskSignals()
+
+    def run(self) -> None:
+        payload: dict = {"jumps": [], "defects": [], "sub": "", "state": "ok",
+                         "duration": self.duration, "fps": self.fps}
+        try:
+            if not self.duration:
+                info = probe_media(self.path)
+                if info is not None:
+                    payload["duration"] = info.duration
+                    payload["fps"] = info.fps_float
+        except Exception:  # noqa: BLE001
+            pass
+        # 先出快的：读 MP4 索引查丢帧只要几毫秒，轨道立刻能标紫色
+        try:
+            report = scan_integrity(self.path, payload["duration"], payload["fps"])
+            payload["defects"] = [d.to_dict() for d in report.defects]
+            payload["integrity"] = report.message
+            payload["stage"] = "fast"
+            self.signals.done.emit(self.path, dict(payload))
+        except Exception as exc:  # noqa: BLE001
+            payload["defect_error"] = str(exc)
+        # 再慢慢读画面时间（要逐帧 OCR，10~30 秒），顺带拿到全片跳变
+        try:
+            anchor = read_clock(self.path, payload["duration"])
+            if anchor.ok:
+                payload["jumps"] = anchor.jump_events()
+                payload["sub"] = anchor.osd_text_at(0.0, with_date=False)
+        except Exception as exc:  # noqa: BLE001
+            payload["clock_error"] = str(exc)
+        if payload["defects"]:
+            payload["state"] = "bad"
+        elif payload["jumps"]:
+            payload["state"] = "warn"
+        payload["stage"] = "full"
+        self.signals.done.emit(self.path, payload)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -144,6 +214,12 @@ class MainWindow(QMainWindow):
         self._logged_jumps: set[tuple[str, float]] = set()   # 跳变日志去重（换镜头再切回来不重复刷）
         self._defect_cache: dict[str, object] = {}           # 素材检测结果（内存，重测才刷新）
         self._logged_defects: set[tuple[str, float, int]] = set()
+        # 四路轨道：每路的跳变 / 丢帧 / 画面时间起点，作为时间轴四条轨道的唯一数据源
+        self._track_data: dict[str, dict] = {}
+        self._track_pending: set[str] = set()
+        self._track_pool = QThreadPool(self)                 # 预读最多两路并行，免把 CPU 吃满
+        self._track_pool.setMaxThreadCount(2)
+        self._hint_shown: set[str] = set()                   # 同目录还有几路没加入，只提示一次
         self._last_batch: str = ""
         self.worker: JobWorker | None = None
         self.last_job_dir = ""
@@ -336,6 +412,7 @@ class MainWindow(QMainWindow):
         self.timeline.seekRequested.connect(self.seek_preview)
         self.timeline.markMoved.connect(self.on_mark_moved)
         self.timeline.markReleased.connect(self.on_mark_released)
+        self.timeline.trackActivated.connect(self._on_track_clicked)
         self.timeline.setMinimumHeight(96)
         lp.addWidget(self.timeline)
 
@@ -861,10 +938,15 @@ class MainWindow(QMainWindow):
             self.cur_keys = keys
             self.vplayer.open(path, info.fps_float, info.rotation)
             self.timeline.set_media(info.duration, keys)
+            self._sync_tracks()
             self.replan()
             self._load_defects(path)
             if self.clock_mode() and self.cur_clock is None:
                 self._load_clock(path)
+            self._prefetch_siblings()
+            self._sibling_hint(path)
+        else:
+            self._sync_tracks()      # 同组里其他路的时长到了，轨道刻度跟着更新
 
     def _on_probe_error(self, path: str, message: str) -> None:
         row = self.rows.get(path)
@@ -899,8 +981,11 @@ class MainWindow(QMainWindow):
         self.cur_info = None
         self.cur_keys = []
         self.cur_segments = []
+        self._track_data.clear()
+        self._track_pending.clear()
         self.clear_marks()
         self.timeline.set_media(0, [])
+        self.timeline.set_tracks([])
         self.timeline.set_segments([])
         self.lbl_jumps.setText("画面时钟跳变：选择视频后自动检测")
         self.lbl_defects.setText("素材检测：选择视频后自动检测丢帧")
@@ -923,8 +1008,6 @@ class MainWindow(QMainWindow):
             return
         self.cur_path = path
         self.cur_clock = None
-        self.timeline.set_jumps([])
-        self.timeline.set_defects([])
         self.btn_jumps.setEnabled(True)
         self.btn_defects.setEnabled(True)
         self.lbl_jumps.setText("画面时钟跳变：正在检测…")
@@ -938,15 +1021,186 @@ class MainWindow(QMainWindow):
             self.cur_keys = cached.get("keys") or []
             self.vplayer.open(path, info.fps_float, info.rotation)
             self.timeline.set_media(info.duration, self.cur_keys)
+            self._sync_tracks()          # 先把四条轨道换到这一组，再补检测结果
             self.replan()
             self._load_defects(path)
             if self.clock_mode():
                 self._load_clock(path)
+            self._prefetch_siblings()
         else:
             self.cur_info = None
             self.cur_keys = []
             self.timeline.set_media(0, [])
+            self._sync_tracks()
+            self._prefetch_siblings()
+            self._sibling_hint(path)
             self.vplayer.fallback.image_label.setText("正在探测…")
+
+    # ------------------------------------------------------------ 四路轨道
+    def _sibling_tracks(self, path: str) -> list[str]:
+        """同一目录、同一基底名的镜头文件（最多四路），按 前/左/右/后 排序。
+
+        例如 003左.mp4 / 003右.mp4 / 003前.mp4 / 003后.mp4 归为一组；
+        文件名没有镜头标识时自己一组，时间轴就退回单轨。
+        """
+        if not path:
+            return []
+        folder = os.path.dirname(os.path.abspath(path))
+        base, cam = split_camera(path)
+        if not cam:
+            return [path]
+        found = []
+        for p in self.files:
+            if os.path.dirname(os.path.abspath(p)) != folder:
+                continue
+            b, c = split_camera(p)
+            if c and b == base:
+                found.append((_CAM_ORDER.get(c, 9), c, p))
+        found.sort(key=lambda x: (x[0], x[1]))
+        paths = [p for _o, _c, p in found][:4]
+        if path not in paths:
+            paths.append(path)
+        return paths
+
+    def _track_state(self, path: str) -> tuple[str, str]:
+        """(名字下方小字, 状态点)：小字放画面时间起点，状态决定圆点颜色。"""
+        data = self._track_data.get(path) or {}
+        sub = str(data.get("sub") or "")
+        if data.get("defects"):
+            return sub, "bad"
+        if data.get("jumps"):
+            return sub, "warn"
+        if path in self._track_pending:
+            return sub, "loading"
+        if data.get("done"):
+            return sub, "ok"
+        return sub, ""
+
+    def _sync_tracks(self) -> None:
+        """把当前镜头所在的一组镜头整理成轨道表，交给时间轴并排显示。"""
+        if not self.cur_path:
+            self.timeline.set_tracks([])
+            return
+        paths = self._sibling_tracks(self.cur_path)
+        segs = list(self.cur_segments or [])
+        tracks = []
+        for p in paths:
+            active = p == self.cur_path
+            if active and self.cur_info is not None:
+                dur = self.cur_info.duration
+            else:
+                info = (self.cache.get(p) or {}).get("info")
+                dur = info.duration if info else float(
+                    (self._track_data.get(p) or {}).get("duration") or 0.0)
+            t = TimelineTrack(key=p, label=camera_tag(p), duration=dur)
+            data = self._track_data.get(p) or {}
+            t.jumps = list(data.get("jumps") or [])
+            t.defects = list(data.get("defects") or [])
+            # 四路切的是同一段时间，段块照当前镜头画过去，方便看同一段落在各路的位置
+            t.segments = segs if (active or segs) else list(data.get("segments") or [])
+            t.sub, t.state = self._track_state(p)
+            tracks.append(t)
+        self.timeline.set_tracks(tracks)
+        self.timeline.set_active_key(self.cur_path)
+
+    def _prefetch_siblings(self) -> None:
+        """后台补读同组其他镜头（画面时间 + 跳变 + 丢帧），读完刷新轨道。"""
+        if not self.cur_path:
+            return
+        todo = []
+        for p in self._sibling_tracks(self.cur_path):
+            if p == self.cur_path or p in self._track_pending:
+                continue
+            if (self._track_data.get(p) or {}).get("done"):
+                continue
+            todo.append(p)
+        for p in todo:
+            self._track_pending.add(p)
+            info = (self.cache.get(p) or {}).get("info")
+            task = _TrackTask(p, info.duration if info else 0.0,
+                              info.fps_float if info else 0.0)
+            task.signals.done.connect(self._on_track_done)
+            task.signals.error.connect(self._on_track_error)
+            self._track_pool.start(task)
+        if todo:
+            names = "、".join(camera_tag(p) for p in todo)
+            self.log("info", f"同组还有 {len(todo)} 路（{names}），"
+                             "后台读取画面时间与丢帧…")
+        self._sync_tracks()
+
+    def _on_track_done(self, path: str, payload: object) -> None:
+        data = dict(payload or {})
+        stage = str(data.get("stage") or "full")
+        cur = self._track_data.setdefault(path, {})
+        if stage == "fast":
+            # 第一阶段只有丢帧结果：先让轨道亮出紫色，画面时间还在后台读
+            for k in ("defects", "duration", "fps", "integrity"):
+                if k in data:
+                    cur[k] = data[k]
+            self._sync_tracks()
+            return
+        self._track_pending.discard(path)
+        merged = {**cur, **data}
+        merged["done"] = True
+        self._track_data[path] = merged
+        bits = [camera_tag(path)]
+        if merged.get("sub"):
+            bits.append(f"{merged['sub']} 起")
+        else:
+            bits.append("未读到画面时间")
+        n_def = len(merged.get("defects") or [])
+        n_jump = len(merged.get("jumps") or [])
+        if n_def:
+            bits.append(f"丢帧 {n_def} 处")
+        elif n_jump:
+            bits.append(f"跳变 {n_jump} 处")
+        else:
+            bits.append("无跳变、码流完整")
+        self.log("info", "　".join(bits))
+        self._sync_tracks()
+
+    def _on_track_error(self, path: str, message: str) -> None:
+        self._track_pending.discard(path)
+        self._track_data.setdefault(path, {})["done"] = True
+        self.log("warn", f"{camera_tag(path)} 预读失败：{message}")
+        self._sync_tracks()
+
+    def _on_track_clicked(self, path: str) -> None:
+        """点了另一条轨道：切到那一路，轨道高亮与播放器一起换过去。"""
+        row = self.rows.get(path)
+        if row is None:
+            return
+        self.table.selectRow(row)
+
+    def _sibling_hint(self, path: str) -> None:
+        """队列里只有一路、但同目录还有其余几路时提一句，免得用户以为没有四轨。"""
+        base, cam = split_camera(path)
+        if not cam or base in self._hint_shown:
+            return
+        if len(self._sibling_tracks(path)) > 1:
+            self._hint_shown.add(base)
+            return
+        folder = os.path.dirname(os.path.abspath(path))
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return
+        extra = []
+        for n in names:
+            stem, ext = os.path.splitext(n)
+            if ext.lower() not in {".mp4", ".mov", ".mkv", ".avi", ".ts",
+                                   ".m2ts", ".mts", ".dav", ".flv", ".wmv"}:
+                continue
+            b, c = split_camera(n)
+            p = os.path.join(folder, n)
+            if c and b == base and p not in self.files:
+                extra.append(n)
+        if not extra:
+            return
+        self._hint_shown.add(base)
+        shown = "、".join(extra[:3]) + ("…" if len(extra) > 3 else "")
+        self.log("info", f"同目录还有 {len(extra)} 路没加进队列（{shown}），"
+                         "用「添加文件夹」一起加入，时间轴就会并排显示四路")
 
     # ------------------------------------------------------------ 画面内置时间
     def _load_clock(self, path: str, force: bool = False) -> None:
@@ -981,6 +1235,7 @@ class MainWindow(QMainWindow):
             return
         self.cur_clock = anchor
         if not anchor.ok:
+            self._track_data.setdefault(path, {})["jumps"] = []
             self.lbl_clock.setText(
                 f"<span style='color:#ff8a80'>未读到画面时间：{html.escape(anchor.message)}"
                 f"；请换一个画面时间清晰的视频</span>")
@@ -989,7 +1244,12 @@ class MainWindow(QMainWindow):
             self.lbl_clock.setText(
                 f"画面时间 <b>{anchor.osd_text_at(0)}</b> → <b>{anchor.osd_text_at(dur)}</b>"
                 f"　<span style='color:#8ab4f8'>{html.escape(anchor.message)}</span>")
+            data = self._track_data.setdefault(path, {})
+            data["jumps"] = anchor.jump_events()
+            data["sub"] = anchor.osd_text_at(0.0, with_date=False)
+            data["done"] = True
         self._apply_jumps(anchor)
+        self._sync_tracks()
         self._schedule_replan()
 
     def _apply_jumps(self, anchor) -> None:
@@ -1109,7 +1369,11 @@ class MainWindow(QMainWindow):
 
     def _apply_defects(self, path: str, report) -> None:
         """丢帧事件画到时间轴 + 一行摘要 + 明细写日志（同一处只记一次）。"""
+        data = self._track_data.setdefault(path, {})
+        data["defects"] = [d.to_dict() for d in report.defects]
+        data["done"] = True
         self.timeline.set_defects([d.to_dict() for d in report.defects])
+        self._sync_tracks()
 
         if report.frames <= 0:
             self.lbl_defects.setText(
@@ -1173,6 +1437,11 @@ class MainWindow(QMainWindow):
         return "\n".join(j.get("ranges", "") for j in self._jobs if j.get("ranges"))
 
     def replan(self) -> None:
+        """重算切段预览；算完把段块同步到四条轨道（四路切的是同一段时间）。"""
+        self._replan()
+        self._sync_tracks()
+
+    def _replan(self) -> None:
         if not allow_run("replan"):
             return
         info = self.cur_info

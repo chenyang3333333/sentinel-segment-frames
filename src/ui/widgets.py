@@ -101,57 +101,164 @@ class MarkSlider(QSlider):
             p.drawLine(QPointF(x, mid - 6), QPointF(x, mid + 6))
 
 
+class TimelineTrack:
+    """一条轨道 = 一路镜头。四路并排时每条轨道各自带段块、跳变与丢帧标记。"""
+
+    __slots__ = ("key", "label", "sub", "duration", "keyframes", "segments",
+                 "jumps", "defects", "marks", "state")
+
+    def __init__(self, key: str = "", label: str = "主镜头",
+                 duration: float = 0.0):
+        self.key = key
+        self.label = label
+        self.sub = ""          # 名字下面一行小字：画面时间起点或状态
+        self.duration = float(duration or 0.0)
+        self.keyframes: list[float] = []
+        self.segments: list = []
+        self.jumps: list[dict] = []
+        self.defects: list[dict] = []
+        self.marks: list[dict] = []
+        self.state = ""        # "" 未读 / "loading" / "ok" / "bad"
+
+
 class TimelineWidget(QWidget):
-    """整片时间轴：段块、关键帧刻度、切点、标记首尾、画面时钟跳变、码流丢帧。"""
+    """整片时间轴：单路时和原来一样，多路时纵向叠成多条轨道共用一把横轴刻度。
+
+    set_tracks() 传入两条以上时自动切成多轨：左侧一列镜头名（当前镜头高亮、
+    可点选切换），右侧每条轨道各画自己的段块、时钟跳变与码流丢帧；
+    播放头与起止标记贯穿全部轨道，方便看四路画面在同一时刻对不对得上。
+    """
 
     seekRequested = pyqtSignal(float)
     markMoved = pyqtSignal(str, float)      # "in"/"out", 视频内秒数（拖动中）
     markReleased = pyqtSignal(str, float)   # 松手时再发一次，用于提交区间
+    trackActivated = pyqtSignal(str)        # 点了另一条轨道（传该轨道的 key）
 
     PAD = 10
+    LEFT = 62                               # 多轨时左侧镜头名栏的宽度
     JUMP_FORWARD = QColor("#ff6b5a")        # 画面时钟前跳：那段时间的画面不存在
     JUMP_BACKWARD = QColor("#ffb020")       # 画面时钟回退：那段时间的画面会重复
     DEFECT = QColor("#c07bff")              # 码流丢帧：这几帧真的没录上
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.duration = 0.0
-        self.keyframes: list[float] = []
-        self.segments: list = []
-        self.jumps: list[dict] = []
-        self.defects: list[dict] = []
-        self._marks: list[dict] = []
+        self.tracks: list[TimelineTrack] = []
+        self.active = 0
         self.playhead = 0.0
         self.mark_in: float | None = None
         self.mark_out: float | None = None
         self._drag: str | None = None
         self._hover_x: int | None = None
+        self._cur()                          # 至少留一条轨道
         self.setMinimumHeight(96)
         self.setMouseTracking(True)
 
+    # -------------------------------------------------- 轨道与代理字段
+    def _cur(self) -> TimelineTrack:
+        if not self.tracks:
+            self.tracks.append(TimelineTrack())
+        self.active = max(0, min(self.active, len(self.tracks) - 1))
+        return self.tracks[self.active]
+
+    @property
+    def duration(self) -> float:
+        return self._cur().duration
+
+    @duration.setter
+    def duration(self, value) -> None:
+        self._cur().duration = max(0.0, float(value or 0.0))
+
+    @property
+    def keyframes(self) -> list:
+        return self._cur().keyframes
+
+    @keyframes.setter
+    def keyframes(self, value) -> None:
+        self._cur().keyframes = list(value or [])
+
+    @property
+    def segments(self) -> list:
+        return self._cur().segments
+
+    @segments.setter
+    def segments(self, value) -> None:
+        self._cur().segments = list(value or [])
+
+    @property
+    def jumps(self) -> list:
+        return self._cur().jumps
+
+    @jumps.setter
+    def jumps(self, value) -> None:
+        self._cur().jumps = list(value or [])
+
+    @property
+    def defects(self) -> list:
+        return self._cur().defects
+
+    @defects.setter
+    def defects(self, value) -> None:
+        self._cur().defects = list(value or [])
+
+    @property
+    def _marks(self) -> list:
+        return self._cur().marks
+
+    @_marks.setter
+    def _marks(self, value) -> None:
+        self._cur().marks = value
+
+    # -------------------------------------------------- 对外接口
+    def set_tracks(self, tracks: list | None) -> None:
+        """整体替换轨道表；key 不变则保持当前选中的那条。"""
+        keep = self._cur().key
+        self.tracks = [t for t in (tracks or []) if isinstance(t, TimelineTrack)]
+        if not self.tracks:
+            self.tracks = [TimelineTrack()]
+        self.active = next((i for i, t in enumerate(self.tracks)
+                            if t.key == keep), 0)
+        for t in self.tracks:
+            self._rebuild_track_marks(t)
+        self.setMinimumHeight(self._want_height())
+        self.update()
+
+    def set_active_key(self, key: str) -> None:
+        i = next((i for i, t in enumerate(self.tracks) if t.key == key), None)
+        if i is not None and i != self.active:
+            self.active = i
+            self.update()
+
+    def track_count(self) -> int:
+        return len(self.tracks)
+
     def set_media(self, duration: float, keyframes: list[float] | None = None) -> None:
-        self.duration = max(0.0, duration)
-        self.keyframes = list(keyframes or [])
+        t = self._cur()
+        t.duration = max(0.0, float(duration or 0.0))
+        t.keyframes = list(keyframes or [])
+        t.jumps = []
+        t.defects = []
+        t.marks = []
         self.playhead = 0.0
-        self.jumps = []
-        self.defects = []
-        self._marks = []
         self.update()
 
     def set_segments(self, segments: list) -> None:
-        self.segments = list(segments or [])
+        self._cur().segments = list(segments or [])
         self.update()
 
     def set_jumps(self, events: list | None) -> None:
         """画面时钟跳变事件（来自 ClockAnchor.jump_events）。"""
-        self.jumps = [e for e in (events or []) if isinstance(e, dict)]
-        self._rebuild_marks()
+        if len(self.tracks) > 1:
+            # 多轨时只动当前这条，其他轨道的数据由主窗口整体下发
+            self._cur().jumps = [e for e in (events or []) if isinstance(e, dict)]
+        else:
+            self._cur().jumps = [e for e in (events or []) if isinstance(e, dict)]
+        self._rebuild_track_marks(self._cur())
         self.update()
 
     def set_defects(self, events: list | None) -> None:
         """码流丢帧事件（来自 IntegrityReport.defects 转成的 dict）。"""
-        self.defects = [e for e in (events or []) if isinstance(e, dict)]
-        self._rebuild_marks()
+        self._cur().defects = [e for e in (events or []) if isinstance(e, dict)]
+        self._rebuild_track_marks(self._cur())
         self.update()
 
     def set_marks(self, start: float | None, end: float | None) -> None:
@@ -163,33 +270,52 @@ class TimelineWidget(QWidget):
         self.playhead = max(0.0, min(seconds, self.duration or seconds))
         self.update()
 
+    def _want_height(self) -> int:
+        n = len(self.tracks)
+        return 96 if n <= 1 else 26 + 46 * n
+
+    # -------------------------------------------------- 坐标换算
+    def _left(self) -> int:
+        return 0 if len(self.tracks) <= 1 else self.LEFT
+
     def _x(self, t: float) -> int:
+        left = self._left()
         if self.duration <= 0:
-            return self.PAD
-        span = max(1, self.width() - 2 * self.PAD)
-        return int(self.PAD + (t / self.duration) * span)
+            return left + self.PAD
+        span = max(1, self.width() - left - 2 * self.PAD)
+        return int(left + self.PAD + (t / self.duration) * span)
 
     def _t(self, x: int) -> float:
-        span = max(1, self.width() - 2 * self.PAD)
-        return max(0.0, min(self.duration, (x - self.PAD) / span * self.duration))
+        left = self._left()
+        span = max(1, self.width() - left - 2 * self.PAD)
+        return max(0.0, min(self.duration, (x - left - self.PAD) / span * self.duration))
 
-    def _hit(self, x: int) -> str | None:
-        """判断鼠标是否压在首/尾标记上（6px 热区）。"""
-        if self.duration <= 0:
-            return None
-        for name, value in (("in", self.mark_in), ("out", self.mark_out)):
-            if value is not None and abs(self._x(value) - x) <= 6:
-                return name
+    def _rows(self) -> list[tuple[int, int]]:
+        """每条轨道的上下边界。顶部留刻度，底部留秒数标签。"""
+        top = 24 if len(self.tracks) <= 1 else 20
+        bottom = self.height() - 18
+        n = max(1, len(self.tracks))
+        if n == 1:
+            return [(top, bottom)]
+        th = max(12.0, (bottom - top) / n)
+        return [(int(top + i * th), int(top + (i + 1) * th) - 3)
+                for i in range(n)]
+
+    def _row_at(self, y: int) -> int | None:
+        for i, (y0, y1) in enumerate(self._rows()):
+            if y0 - 1 <= y <= y1 + 1:
+                return i
         return None
 
-    def _rebuild_marks(self) -> None:
+    # -------------------------------------------------- 标记构建
+    def _rebuild_track_marks(self, track: TimelineTrack) -> None:
         """把两类事件统一成可绘制的标记：时钟跳变（9px 竖带）与码流丢帧（紫色区间）。
 
-        按严重程度排序后再决定谁先占标签道——跳变永远优先，丢帧只给缺 2 帧以上
+        按严重程度排序后再决定谁先占标签道——跳变永远优先，丢帧只给缺 6 帧以上
         的、且最多 12 个标出帧数，否则几百处碎丢帧会把轨道写成一片。
         """
         marks: list[dict] = []
-        for ev in self.jumps:
+        for ev in track.jumps:
             try:
                 pts = float(ev.get("pts") or 0.0)
                 delta = float(ev.get("delta") or 0.0)
@@ -203,7 +329,7 @@ class TimelineWidget(QWidget):
                 "tip": self._jump_tip(ev), "rank": 1e9, "kind": "jump",
             })
 
-        for ev in self.defects:
+        for ev in track.defects:
             try:
                 pts = float(ev.get("pts") or 0.0)
                 missing = int(ev.get("missing") or 0)
@@ -226,7 +352,7 @@ class TimelineWidget(QWidget):
             labelled += 1
             if labelled > 12:
                 m["text"] = ""
-        self._marks = marks
+        track.marks = marks
 
     @staticmethod
     def _defect_tip(ev: dict) -> str:
@@ -247,23 +373,6 @@ class TimelineWidget(QWidget):
                         "这一段帧率低于标称，动作会一顿一顿的")
         return "\n".join(body)
 
-    def _mark_at(self, x: int) -> dict | None:
-        """鼠标落在哪个标记上（7px 热区）。"""
-        if self.duration <= 0 or not self._marks:
-            return None
-        best, dist = None, 8
-        for m in self._marks:
-            left = self._x(m["pts"])
-            right = left + 2
-            if m["span"] > 0:
-                right = max(right, self._x(m["pts"] + m["span"]))
-            elif m["anchor"] == "center":
-                left, right = left - 4, left + 5
-            d = 0 if left <= x <= right else min(abs(x - left), abs(x - right))
-            if d <= dist:
-                best, dist = m, d
-        return best
-
     @staticmethod
     def _jump_tip(ev: dict) -> str:
         delta = float(ev.get("delta") or 0.0)
@@ -279,12 +388,42 @@ class TimelineWidget(QWidget):
                     "画面时间被拨回，这几秒内容会重复出现一次")
         return "\n".join(body)
 
+    def _mark_at(self, x: int, track: TimelineTrack | None = None
+                 ) -> dict | None:
+        """鼠标落在哪条轨道的哪个标记上（7px 热区）。"""
+        track = track or self._cur()
+        if self.duration <= 0 or not track.marks:
+            return None
+        best, dist = None, 8
+        for m in track.marks:
+            left = self._x(m["pts"])
+            right = left + 2
+            if m["span"] > 0:
+                right = max(right, self._x(m["pts"] + m["span"]))
+            elif m["anchor"] == "center":
+                left, right = left - 4, left + 5
+            d = 0 if left <= x <= right else min(abs(x - left), abs(x - right))
+            if d <= dist:
+                best, dist = m, d
+        return best
+
+    def _hit(self, x: int) -> str | None:
+        """判断鼠标是否压在首/尾标记上（6px 热区）。"""
+        if self.duration <= 0:
+            return None
+        for name, value in (("in", self.mark_in), ("out", self.mark_out)):
+            if value is not None and abs(self._x(value) - x) <= 6:
+                return name
+        return None
+
     def _tick_step(self) -> float:
         for step in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200):
-            if self.duration / step * 70 <= max(1, self.width() - 2 * self.PAD) or step >= self.duration:
+            if self.duration / step * 70 <= max(1, self.width() - self._left() - 2 * self.PAD) \
+                    or step >= self.duration:
                 return float(step)
         return 3600.0
 
+    # -------------------------------------------------- 绘制
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -297,35 +436,109 @@ class TimelineWidget(QWidget):
         p.setPen(QPen(QColor("#2e333a"), 1))
         p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 6, 6)
 
-        top, bottom = 24, h - 18
         if self.duration <= 0:
             p.setPen(QColor("#6b737b"))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "载入视频后显示时间轴")
             return
 
-        # 段块
-        p.setPen(Qt.PenStyle.NoPen)
-        for i, seg in enumerate(self.segments):
-            x1, x2 = self._x(seg.start), max(self._x(seg.end), self._x(seg.start) + 1)
-            color = QColor("#2c4a6e") if i % 2 == 0 else QColor("#273f5c")
-            if seg.start <= self.playhead < seg.end:
-                color = QColor("#3a6a99")
-            p.setBrush(color)
-            p.drawRoundedRect(QRectF(x1, top + 1, max(1, x2 - x1 - 1),
-                                     bottom - top - 2), 3, 3)
+        left = self._left()
+        rows = self._rows()
+        multi = len(self.tracks) > 1
 
-        # 码流丢帧：明显的缺口铺紫色区域，零散的一两帧只在轨道下缘点一道刻度。
-        # 都在像素列上合并，几百处碎丢帧也不会把段块刷成一片紫。
-        if self._marks:
+        for i, (y0, y1) in enumerate(rows):
+            track = self.tracks[i]
+            active = i == self.active
+            if multi:
+                self._paint_name(p, track, y0, y1, active)
+            p.save()
+            p.setClipRect(QRect(left, y0 - 6, w - left, y1 - y0 + 10))
+            self._paint_track_body(p, track, y0, y1, active)
+            p.restore()
+
+        if multi:
+            # 轨道之间的细分隔线，让人一眼看出是四路
+            p.setPen(QPen(QColor("#2c333b"), 1))
+            for y0, _y1 in rows[1:]:
+                p.drawLine(left + 4, y0 - 4, w - 4, y0 - 4)
+
+        self._paint_ruler(p, w, h)
+        self._paint_playhead(p, w, h)
+
+    def _paint_name(self, p: QPainter, track: TimelineTrack,
+                    y0: int, y1: int, active: bool) -> None:
+        """左侧镜头名栏：当前镜头高亮，状态用一个小圆点表示。"""
+        if active:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#232c38"))
+            p.drawRoundedRect(QRectF(1, y0 - 2, self.LEFT - 6, y1 - y0 + 6), 4, 4)
+            p.setBrush(QColor("#3d8bfd"))
+            p.drawRoundedRect(QRectF(1, y0 - 2, 3, y1 - y0 + 6), 1.5, 1.5)
+
+        cx = 12
+        cy = (y0 + y1) // 2 - (5 if track.sub else 0)
+        color = {"ok": QColor("#7bdc8a"), "warn": QColor("#ffb020"),
+                 "bad": QColor("#c07bff"), "loading": QColor("#5a8fd0")}.get(
+                     track.state, QColor("#5a6169"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        p.drawEllipse(QPointF(cx, cy), 3.2, 3.2)
+
+        p.setPen(QColor("#e6ebf0") if active else QColor("#98a2ac"))
+        f = QFont()
+        f.setPointSize(8)
+        f.setBold(active)
+        p.setFont(f)
+        p.drawText(QRect(cx + 7, cy - 8, self.LEFT - 20, 16),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   track.label)
+
+        if track.sub:
+            p.setPen(QColor("#6b737b"))
+            f2 = QFont("Consolas", 7)
+            p.setFont(f2)
+            p.drawText(QRect(cx - 2, cy + 6, self.LEFT - 12, 12),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                       track.sub)
+
+    def _paint_track_body(self, p: QPainter, track: TimelineTrack,
+                          top: int, bottom: int, active: bool) -> None:
+        # 轨道底条：还没切段时也有个"载体"，四条轨道看起来才像四条轨道
+        if not track.segments:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#2b333d") if active else QColor("#242c35"))
+            p.drawRoundedRect(QRectF(self._left() + self.PAD, top + 1,
+                                     max(1, self.width() - self._left() - 2 * self.PAD),
+                                     bottom - top - 2), 3, 3)
+        # 段块
+        if track.segments:
+            p.setPen(Qt.PenStyle.NoPen)
+            for i, seg in enumerate(track.segments):
+                s = min(seg.start, self.duration)
+                e = min(seg.end, self.duration)
+                x1, x2 = self._x(s), max(self._x(e), self._x(s) + 1)
+                if active:
+                    color = QColor("#2c4a6e") if i % 2 == 0 else QColor("#273f5c")
+                    if seg.start <= self.playhead < seg.end:
+                        color = QColor("#3a6a99")
+                else:
+                    color = QColor("#22303f") if i % 2 == 0 else QColor("#1e2a37")
+                p.setBrush(color)
+                p.drawRoundedRect(QRectF(x1, top + 1, max(1, x2 - x1 - 1),
+                                         bottom - top - 2), 3, 3)
+
+        # 码流丢帧：大缺口铺紫区，零散的一两帧只在轨道下缘点一道刻度。
+        if track.marks:
             cols: dict[int, int] = {}
             ticks: list[int] = []
-            for m in self._marks:
+            for m in track.marks:
                 if m["kind"] != "defect":
                     continue
-                left = min(max(self.PAD, self._x(m["pts"])), w - self.PAD)
+                left = min(max(self._left() + self.PAD, self._x(m["pts"])),
+                           self.width() - self.PAD)
                 right = left
                 if m["span"] > 0:
-                    right = min(max(left, self._x(m["pts"] + m["span"])), w - self.PAD)
+                    right = min(max(left, self._x(m["pts"] + m["span"])),
+                                self.width() - self.PAD)
                 if right - left >= 3 and m.get("missing", 0) >= 6:
                     for cx in range(left, right + 1):
                         cols[cx] = 1
@@ -340,31 +553,30 @@ class TimelineWidget(QWidget):
                         runs.append([cx, cx])
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(self.DEFECT))
-                p.setOpacity(0.42)
+                p.setOpacity(0.42 if active else 0.28)
                 for a, b in runs:
                     p.drawRect(QRect(a, top, b - a + 1, bottom - top))
                 p.setOpacity(1.0)
-                p.setPen(QPen(QColor(192, 123, 255, 210), 1))
+                p.setPen(QPen(QColor(192, 123, 255, 210 if active else 140), 1))
                 for a, b in runs:
                     p.drawLine(a, top, a, bottom)
                     p.drawLine(b, top, b, bottom)
             if ticks:
                 tail = bottom - max(7, (bottom - top) // 3)
-                p.setPen(QPen(QColor(192, 123, 255, 165), 1))
+                p.setPen(QPen(QColor(192, 123, 255, 165 if active else 110), 1))
                 for x in ticks:
                     p.drawLine(x, tail, x, bottom)
 
-        # 画面时钟跳变：9px 竖带 + 虚线；两类标记共用下面的标签道
-        if self._marks:
+        # 画面时钟跳变：9px 竖带 + 虚线；标签只给当前轨道，免得四条轨道都在写字
+        if track.marks:
             mark_x = [self._x(v) for v in (self.mark_in, self.mark_out)
-                      if v is not None]
-            # 标签三条道：第一道与「起」「止」方块同高，撞上了就往下挪一道
+                      if v is not None] if active else []
             lanes: list[list[tuple[float, float]]] = [
                 [(x - 16, x + 2) for x in mark_x], [], []]
-            lane_y = (top + 2, top + 20, top + 38)
+            lane_y = (top + 2, top + 18, top + 34)
             old_font = p.font()
             p.setFont(QFont("Consolas", 7))
-            for m in self._marks:
+            for m in track.marks:
                 x = self._x(m["pts"])
                 left = x - m["width"] // 2 if m["anchor"] == "center" else x
                 right = left + m["width"]
@@ -372,7 +584,7 @@ class TimelineWidget(QWidget):
                     right = max(right, self._x(m["pts"] + m["span"]))
                 if m["kind"] == "jump":
                     fill = QColor(m["color"])
-                    fill.setAlpha(m["alpha"])
+                    fill.setAlpha(m["alpha"] if active else 40)
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(fill)
                     p.drawRect(QRect(left, top, max(1, right - left), bottom - top))
@@ -380,16 +592,20 @@ class TimelineWidget(QWidget):
                     p.setPen(QPen(m["color"], 1,
                                   Qt.PenStyle.DashLine if m["dash"]
                                   else Qt.PenStyle.SolidLine))
-                    p.drawLine(x, top - 5, x, bottom + 1)
-                text = m["text"]
+                    p.drawLine(x, top - 3, x, bottom + 1)
+                text = m["text"] if active else ""
                 if not text:
                     continue
                 tw = p.fontMetrics().horizontalAdvance(text) + 8
                 mid = (left + right) // 2
-                lx = min(max(self.PAD, mid - tw // 2), max(self.PAD, w - self.PAD - tw))
+                lx = min(max(self._left() + self.PAD, mid - tw // 2),
+                         max(self._left() + self.PAD,
+                             self.width() - self.PAD - tw))
                 lane = next((i for i, used in enumerate(lanes)
                              if not any(lx < b and lx + tw > a for a, b in used)), None)
                 if lane is None:                      # 三条道都占满了就不写字，只留色带
+                    continue
+                if lane_y[lane] + 12 > bottom:        # 多轨时轨道矮，放不下就不写
                     continue
                 lanes[lane].append((lx - 2, lx + tw + 2))
                 p.setPen(Qt.PenStyle.NoPen)
@@ -400,25 +616,34 @@ class TimelineWidget(QWidget):
                            Qt.AlignmentFlag.AlignCenter, text)
             p.setFont(old_font)
 
+        # 切点
+        if track.segments and active:
+            p.setPen(QPen(QColor("#ff7a66"), 1))
+            for seg in track.segments[1:]:
+                p.drawLine(self._x(seg.start), top - 3, self._x(seg.start), bottom)
+
         # 关键帧刻度（按像素列抽稀）
-        if self.keyframes and self.duration > 0:
+        if track.keyframes and active:
             p.setPen(QPen(QColor("#4d7ea8"), 1))
             seen: set[int] = set()
-            for k in self.keyframes:
+            for k in track.keyframes:
                 x = self._x(k)
                 if x in seen:
                     continue
                 seen.add(x)
-                p.drawLine(x, h - 14, x, h - 8)
+                p.drawLine(x, bottom - 5, x, bottom)
 
-        # 切点
-        if self.segments:
-            p.setPen(QPen(QColor("#ff7a66"), 1))
-            for seg in self.segments[1:]:
-                x = self._x(seg.start)
-                p.drawLine(x, top - 4, x, bottom)
+        if active:
+            self._paint_marks(p, top, bottom)
+        elif self.mark_in is not None or self.mark_out is not None:
+            # 其他轨道上也打两条淡竖线，方便看同一区间在四路上的位置
+            p.setPen(QPen(QColor(255, 176, 32, 90), 1, Qt.PenStyle.DashLine))
+            for v in (self.mark_in, self.mark_out):
+                if v is not None:
+                    p.drawLine(self._x(v), top, self._x(v), bottom)
 
-        # 标记首尾（进度条上的起止标记）
+    def _paint_marks(self, p: QPainter, top: int, bottom: int) -> None:
+        """当前轨道的起止标记：区间淡黄底 + 两条实线 + 「起」「止」方块。"""
         mi = self._x(self.mark_in) if self.mark_in is not None else None
         mo = self._x(self.mark_out) if self.mark_out is not None else None
         if mi is not None and mo is not None and mo > mi:
@@ -430,21 +655,22 @@ class TimelineWidget(QWidget):
             if x is None:
                 continue
             p.setPen(QPen(color, 2))
-            p.drawLine(x, top - 6, x, bottom + 2)
+            p.drawLine(x, top - 4, x, bottom + 2)
             p.setBrush(color)
             p.setPen(Qt.PenStyle.NoPen)
-            lx = min(max(0, x - 14), max(0, w - 15))
+            lx = min(max(1, x - 14), max(1, self.width() - 15))
             ly = top + 2
             p.drawRoundedRect(QRect(lx, ly, 14, 14), 3, 3)
             p.setPen(QColor("#14171a"))
             p.drawText(QRect(lx, ly, 14, 14), Qt.AlignmentFlag.AlignCenter, text)
 
-        # 标尺
+    def _paint_ruler(self, p: QPainter, w: int, h: int) -> None:
+        left = self._left()
+        top = 24 if len(self.tracks) <= 1 else 20
         step = self._tick_step()
         p.setPen(QPen(QColor("#3d434a"), 1))
-        p.drawLine(self.PAD, top - 6, w - self.PAD, top - 6)
-        font = QFont("Consolas", 8)
-        p.setFont(font)
+        p.drawLine(left + self.PAD, top - 6, w - self.PAD, top - 6)
+        p.setFont(QFont("Consolas", 8))
         p.setPen(QColor("#9aa3ad"))
         t = 0.0
         while t <= self.duration + 1e-6:
@@ -454,23 +680,36 @@ class TimelineWidget(QWidget):
             p.drawText(x + 3, top - 9, label)
             t += step
 
-        # 播放头
+    def _paint_playhead(self, p: QPainter, w: int, h: int) -> None:
+        top = 24 if len(self.tracks) <= 1 else 20
+        bottom = h - 18
         px = self._x(self.playhead)
         p.setPen(QPen(QColor("#3d8bfd"), 2))
-        p.drawLine(px, top - 8, px, bottom + 4)
+        p.drawLine(px, top - 8, px, bottom + 2)
         label = format_tc(self.playhead)
+        p.setFont(QFont("Consolas", 8))
         tw = p.fontMetrics().horizontalAdvance(label) + 10
-        lx = min(max(self.PAD, px - tw // 2), w - tw - self.PAD)
+        lx = min(max(self._left() + self.PAD, px - tw // 2), w - tw - self.PAD)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#2f6fd0"))
         p.drawRoundedRect(QRectF(lx, bottom + 2, tw, 16), 4, 4)
         p.setPen(QColor("#ffffff"))
         p.drawText(QRect(lx, bottom + 2, tw, 16), Qt.AlignmentFlag.AlignCenter, label)
 
+    # -------------------------------------------------- 鼠标
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        if self.duration <= 0 or event.button() != Qt.MouseButton.LeftButton:
+        if event.button() != Qt.MouseButton.LeftButton:
             return
         x = int(event.position().x())
+        y = int(event.position().y())
+        row = self._row_at(y)
+        if len(self.tracks) > 1 and row is not None and row != self.active:
+            key = self.tracks[row].key
+            if key:
+                self.trackActivated.emit(key)
+            return
+        if x < self._left() or self.duration <= 0:
+            return
         hit = self._hit(x)
         if hit is not None:
             self._drag = hit
@@ -482,6 +721,7 @@ class TimelineWidget(QWidget):
         if self.duration <= 0:
             return
         x = int(event.position().x())
+        y = int(event.position().y())
         if self._drag is not None:
             t = self._t(x)
             if self._drag == "in":
@@ -495,14 +735,30 @@ class TimelineWidget(QWidget):
             self.markMoved.emit(self._drag, t)
             return
         self._hover_x = x
-        mark = self._mark_at(x) if self._hit(x) is None else None
+        if x < self._left():
+            row = self._row_at(y)
+            if row is not None:
+                t = self.tracks[row]
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+                tip = f"{t.label}　点击切到这一路"
+                if t.sub:
+                    tip += f"\n{t.sub}"
+                self.setToolTip(tip)
+            return
+        row = self._row_at(y)
+        track = self.tracks[row] if row is not None else self._cur()
+        mark = self._mark_at(x, track) if self._hit(x) is None else None
         if mark is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setToolTip(mark["tip"])
+            tip = mark["tip"]
+            if len(self.tracks) > 1:
+                tip = f"【{track.label}】\n{tip}"
+            self.setToolTip(tip)
             return
         self.setCursor(Qt.CursorShape.SizeHorCursor if self._hit(x) is not None
                        else Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(format_tc(self._t(x)))
+        prefix = f"{track.label}　" if len(self.tracks) > 1 else ""
+        self.setToolTip(prefix + format_tc(self._t(x)))
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
