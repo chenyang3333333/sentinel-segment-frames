@@ -83,6 +83,10 @@ def build_encode_cmd(info: MediaInfo, seg: Segment, out_path: str, ext: str,
         "-map_metadata", "0", "-map_chapters", "-1",
         "-c:v", "libx264", "-preset", settings.preset, "-crf", str(settings.crf),
         "-pix_fmt", "yuv420p",
+        # 关掉 B 帧：有 B 帧时首帧 DTS 为负，muxer 的 make_zero 会整体后移 1~3 帧，
+        # 导致段文件 start_time=0.066、末帧 PTS 超过声明时长（末尾两帧被播放器丢弃），
+        # 内部时间轴「起止不准」。bf=0 时首帧 PTS=0、末帧 PTS=时长-1帧，完全对齐。
+        "-bf", "0",
         "-g", str(gop), "-keyint_min", str(keyint_min), "-sc_threshold", "0",
         "-fps_mode", "cfr", "-r", f"{info.fps.numerator}/{info.fps.denominator}",
         "-frames:v", str(max(1, seg.frames)),
