@@ -27,7 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("inputs", nargs="*", help="视频文件或目录（目录会递归找视频）")
     p.add_argument("-o", "--out", default="", help="输出根目录，默认程序目录下的 output")
     p.add_argument("--ranges", default="",
-                   help="时间段，画面上的时:分:秒，多段用逗号或分号分隔：18:03:30-18:03:40")
+                   help="时间段：可写 18:03:30-18:03:40 或 180330-180340 或 "
+                        "18时03分30秒-18时03分40秒，多段用逗号或分号分隔")
     p.add_argument("--master", default="", help="主镜头：文件路径，或镜头标识 F/L/R/B")
     p.add_argument("--mode", default="time", choices=["time", "fps", "frame", "count"],
                    help="抽帧方式：time 每N秒 / fps 每秒N张 / frame 每N帧 / count 每段N张")

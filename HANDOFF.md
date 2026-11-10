@@ -156,7 +156,7 @@
 - 纳入版本库：`main.py`、`src\`、`tests\`（含 `tests\baseline_p0\` 16 个回归基线）、`sentinel.spec`、`requirements.txt`、`README.md`、`HANDOFF.md`、`.gitignore`、`打包.bat`、三个启动脚本。
 - 不入库（见 `.gitignore`）：`dist\`、`build\`、`_probe\`、`output\`、`logs\`、`third_party\`（181MB 二进制）、`config\settings.json`、`config\_ui\`、`config\clock_cache.json`、`.workbuddy\`、`.stfolder\`。
 - 拿到仓库后要跑起来还需：`pip install -r requirements.txt`，并把 `third_party\ffmpeg\`（ffmpeg.exe/ffprobe.exe + 运行库）放回原位，否则切段与读画面时间不可用。
-- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（83 项）。
+- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（102 项）。
 
 ## 已修复：段文件「电影和电视」打不开（2026-11-09）
 
@@ -307,3 +307,26 @@
   `pts=1167.43 +74s 18:18:15 → 18:19:29`；离屏渲染确认色带/标签/悬停提示不压刻度、不挡播放头。
 - 取舍：跳变在码流里就是一个点，色带只能画成窄带（不是一段宽度）；被跳过的时长通过标签
   秒数与悬停提示表达。
+
+## 新增：起点/终点时间兼容多种写法（2026-11-10，与跳变标记同批 v1.0.6）
+
+- 动机：现场抄时间的方式五花八门（`180330`、`18时03分30秒`、`18-03-30`），原来只认
+  `18:03:30` 一种，输错就弹「时间格式有误」。
+- `src/timecode.py` 统一加了一层「带单位」解析 `_parse_units()`：
+  `18时03分30秒` / `18点03分` / `3分30秒` / `90秒` / `1小时2分3秒` / `1.5分` /
+  `1h2m3s` / `500ms` / `5分10`（省略「秒」，尾巴当秒）。单位优先于分隔符：`1.5分` 是 90 秒，
+  不能按 `1` 分 `5` 秒拆。三个入口（`parse_timecode` / `parse_mmss` / `parse_clock_value`）都接。
+- `parse_clock_value` 另外支持：
+  - 空格分隔 `18 03 30`（`_CLOCK_SEP` 加上 `\s`）；
+  - 紧凑纯数字 `180330`（时分秒）、`1803`（时分）、`18:03:30.500`、`20261108180330`（日期时间连写）；
+  - `dash=True` 时 `18-03-30` 也算时间——只在「起点/终点」单值输入里开，时间段文本里
+    `-` 是区间分隔符，不能开。
+  - 位数不合法的纯数字（`183`）仍报错，不会把秒数误当画面时间。
+- `parse_clock_ranges` 顺手修好「逗号分隔多段」：原来 CLI 的 `--ranges` 文档说逗号/分号都行，
+  但只有分号、换行真正生效。现在整行解析失败时才按 `,` `，` 拆分，避免把单位里的小数逗号
+  （`1,5分`）误当两段。
+- 界面：起点/终点输入框的提示文字与 tooltip 列全支持的写法；错误弹窗的提示同步更新；
+  占位符改成 `起点 18:03:30` / `终点 18:04:00`。
+- 验证：新增 `tests/test_timecode.py`（19 项），覆盖各入口的各种写法与非法输入；
+  全量单测 102 项通过；离屏跑主窗口，逐条喂 11 种写法到 `_parse_mark_text`，
+  结果全部落到同一个 PTS（18:03:30 → 65010s）。

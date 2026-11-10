@@ -260,7 +260,11 @@ class MainWindow(QMainWindow):
         self.ed_mark_in = QLineEdit()
         self.ed_mark_in.setPlaceholderText("起点")
         self.ed_mark_in.setFixedWidth(128)
-        self.ed_mark_in.setToolTip("当前起点；也可直接输入时间后回车")
+        self.ed_mark_in.setToolTip(
+            "当前起点。可直接输入后回车，写法都认：\n"
+            "18:03:30 / 18：03：30 / 18.03.30 / 18-03-30 / 18 03 30\n"
+            "180330（时分秒连写）/ 18时03分30秒 / 18点03分 / 18:03（按时:分）\n"
+            "2026-11-08 18:03:30 / 20261108180330（带日期也认）")
         self.btn_set_in = QPushButton("设为起点")
         self.btn_set_in.setFixedSize(84, 28)
         self.btn_set_in.setToolTip("把播放器当前画面设为这一段起点；时间轴上的「起」标记也能拖")
@@ -274,7 +278,11 @@ class MainWindow(QMainWindow):
         self.ed_mark_out = QLineEdit()
         self.ed_mark_out.setPlaceholderText("终点")
         self.ed_mark_out.setFixedWidth(128)
-        self.ed_mark_out.setToolTip("当前终点；也可直接输入时间后回车")
+        self.ed_mark_out.setToolTip(
+            "当前终点。可直接输入后回车，写法都认：\n"
+            "18:04:00 / 18：04：00 / 18.04.00 / 18-04-00 / 18 04 00\n"
+            "180400（时分秒连写）/ 18时04分 / 18点04分 / 18:04（按时:分）\n"
+            "2026-11-08 18:04:00 / 20261108180400（带日期也认）")
         self.btn_set_out = QPushButton("设为终点")
         self.btn_set_out.setFixedSize(84, 28)
         self.btn_set_out.setToolTip("设为终点，这一段直接排进任务列表")
@@ -661,8 +669,8 @@ class MainWindow(QMainWindow):
     def _apply_settings(self) -> None:
         s = self.settings
         self._restore_jobs_from_text(s.custom_ranges)
-        self.ed_mark_in.setPlaceholderText("起点 时:分:秒")
-        self.ed_mark_out.setPlaceholderText("终点 时:分:秒")
+        self.ed_mark_in.setPlaceholderText("起点 18:03:30")
+        self.ed_mark_out.setPlaceholderText("终点 18:04:00")
         self.ck_extract.setChecked(s.extract_frames)
         self.ck_skip_first.setChecked(s.skip_first_frame)
         self.sp_quality.setValue(max(1, min(100, s.quality_pct)))
@@ -1193,7 +1201,7 @@ class MainWindow(QMainWindow):
             return None
         try:
             if self.clock_mode():
-                tod = parse_clock_value(text)[0]
+                tod = parse_clock_value(text, dash=True)[0]
                 if self.cur_clock is None or not self.cur_clock.ok:
                     raise ValueError("这个视频的画面时间还没读出来")
                 first = self.cur_clock.osd_epoch_at(0.0)
@@ -1203,9 +1211,10 @@ class MainWindow(QMainWindow):
                 return self.cur_clock.pts_of_epoch(target)
             return parse_mmss(text)
         except ValueError as exc:
-            hint = ("支持 18:03:30 / 18：03：30 / 18.03.30 / 18:03 / "
-                    "2026-11-08 18:03:30") if self.clock_mode() else \
-                   "支持：5.10 / 5-10 / 5：10 / 5:10 / 00:05:10，纯数字按秒（如 310 = 5分10秒）。"
+            hint = ("支持 18:03:30 / 18：03：30 / 18.03.30 / 18-03-30 / 180330 / "
+                    "18时03分30秒 / 18:03（按时:分）/ 2026-11-08 18:03:30") \
+                if self.clock_mode() else \
+                   "支持：5.10 / 5-10 / 5:10 / 00:05:10 / 5分10秒 / 90秒，纯数字按秒（如 310）。"
             QMessageBox.warning(self, "时间格式有误", f"{exc}\n\n{hint}")
             return None
 

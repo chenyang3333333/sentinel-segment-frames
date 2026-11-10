@@ -10,14 +10,63 @@ import re
 
 _ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
+# ---------------------------------------------------------------- 带单位写法
+# 用户抄监控时间时经常写「18时03分30秒」「3分10秒」「90秒」，三种入口（起点/终点、
+# 时间段文本、切点）都要认。单位优先于分隔符解析：「1.5分」是 90 秒，不能按 1 分 5 秒拆。
+_UNIT_RE = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*"
+    r"(小时|毫秒|分钟|秒钟|点钟|ms|MS|时|時|点|分|秒|h|H|m|M|s|S)")
+_UNIT_H = {"小时", "时", "時", "点", "点钟", "h", "H"}
+_UNIT_M = {"分", "分钟", "m", "M"}
+_UNIT_MS = {"毫秒", "ms", "MS"}
+_UNIT_SEC = {"秒", "秒钟", "s", "S"}
+_UNIT_JUNK = re.compile(r"[\s:：.．,，\-－—–_]+")
+
+
+def _parse_units(s: str) -> "tuple[float, float, float] | None":
+    """把带单位的写法拆成 (时, 分, 秒)；不含单位返回 None，交回分隔符解析。
+
+    兼容：18时03分30秒 / 18点03分 / 3分30秒 / 90秒 / 1小时2分3秒 / 500毫秒 /
+         1h2m3s / 5分10（省略「秒」，尾巴当秒）
+    """
+    items = _UNIT_RE.findall(s)
+    if not items:
+        return None
+    hour = minute = second = 0.0
+    for num, unit in items:
+        value = float(num.replace(",", "."))
+        if unit in _UNIT_H:
+            hour += value
+        elif unit in _UNIT_M:
+            minute += value
+        elif unit in _UNIT_MS:
+            second += value / 1000.0
+        else:
+            second += value
+    rest = _UNIT_JUNK.sub("", _UNIT_RE.sub(" ", s))
+    if rest:
+        has_sec = any(u in _UNIT_SEC for _n, u in items)
+        if has_sec or not re.fullmatch(r"\d+(?:\.\d+)?", rest):
+            return None                      # 有散落字符，不是纯单位写法
+        second += float(rest)                # 「5分10」= 5 分 10 秒
+    return hour, minute, second
+
 
 def parse_timecode(value: str | float | int) -> float:
-    """解析时间值。支持 '600' / '600.5' / '10:00' / '00:10:00' / '00:10:00.500' / '00-10-00-500'。"""
+    """解析时间值，返回秒数。
+
+    支持：'600' / '600.5'（纯数字按秒）/ '10:00' / '00:10:00' / '00:10:00.500' /
+         '00-10-00-500' / '5分10秒' / '1小时2分3秒' / '90秒'
+    """
     if isinstance(value, (int, float)):
         return float(value)
-    s = str(value).strip().replace("：", ":")
+    s = str(value).strip().replace("：", ":").replace("，", ",")
     if not s:
         raise ValueError("空的时间值")
+    units = _parse_units(s)
+    if units is not None:
+        hour, minute, second = units
+        return hour * 3600 + minute * 60 + second
     if ":" in s:
         parts = [p for p in s.split(":") if p != ""]
     elif s.count("-") >= 2:      # HH-MM-SS-mmm，文件名形式
@@ -52,7 +101,9 @@ _MARK_SEP = re.compile(r"[\s:：.\-－—–~～,，;；至到]+")
 def parse_mmss(value: str | float | int) -> float:
     """按「分秒」口径解析用户随手输入的时间。
 
-    兼容：5.10 / 5-10 / 5：10 / 5:10 / 05:10 / 00:05:10 / 1:02:03 / 310（纯数字按秒）
+    兼容：5.10 / 5-10 / 5：10 / 5:10 / 05:10 / 00:05:10 / 1:02:03 /
+         5分10秒 / 5分10 / 1分30 / 90秒 / 1小时2分3秒 / 1h2m3s
+         310（纯数字按秒）
     - 1 段 → 秒
     - 2 段 → 分*60 + 秒
     - 3 段 → 时*3600 + 分*60 + 秒
@@ -62,6 +113,10 @@ def parse_mmss(value: str | float | int) -> float:
     s = str(value).strip()
     if not s:
         raise ValueError("时间为空")
+    units = _parse_units(s)
+    if units is not None:
+        hour, minute, second = units
+        return max(0.0, hour * 3600 + minute * 60 + second)
     parts = [p for p in _MARK_SEP.split(s) if p != ""]
     if not parts:
         raise ValueError(f"无法识别的时间：{value}")
@@ -139,8 +194,8 @@ def parse_cut_lines(text: str) -> list[float]:
 # ---------------------------------------------------------------- 画面内置时间
 # 画面时间统一按「时:分:秒」口径解析，返回「当天 0 点起的秒数」以及可选的日期。
 _DATE_HEAD = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?")
-_CLOCK_SEP = re.compile(r"[:：.．]")
-_CLOCK_STRIP = re.compile(r"[\s　]+")
+_CLOCK_SEP = re.compile(r"[:：.．\s]+")
+_CLOCK_SEP_DASH = re.compile(r"[:：.．\s\-－]+")
 # 时间码内部允许的分隔符（不含 -，因为 - 是区间的分隔符，且日期里也有 -）
 _RANGE_SEPS = ("~", "～", "至", "到", "→", "—", "–", "－", "-")
 
@@ -152,12 +207,29 @@ def _tidy(text: str) -> str:
     return s
 
 
-def parse_clock_value(text: str | float | int) -> tuple[float, "_dt.date | None"]:
+def _clock_seconds(hour: float, minute: float, second: float, text: str) -> float:
+    """校验时:分:秒的取值范围，返回当天秒数。"""
+    if not (0 <= hour <= 23):
+        raise ValueError(f"小时超出 0~23：{text}")
+    if not (0 <= minute <= 59):
+        raise ValueError(f"分钟超出 0~59：{text}")
+    if not (0 <= second < 60):
+        raise ValueError(f"秒数超出 0~59：{text}")
+    return hour * 3600 + minute * 60 + second
+
+
+def parse_clock_value(text: str | float | int,
+                      dash: bool = False) -> tuple[float, "_dt.date | None"]:
     """解析画面上的日期时间，返回 (当天秒数, 日期或 None)。
 
-    兼容：18:03:30 / 18：03：30 / 18.03.30 / 18:03（按时:分）/ 18:03:30.500
+    兼容：18:03:30 / 18：03：30 / 18.03.30 / 18 03 30 / 18:03（按时:分）/ 18:03:30.500
+         18时03分30秒 / 18点03分 / 180330（时分秒连写）/ 1803（时分连写）
          2026-11-08 18:03:30 / 2026/11/08 18:03:30 / 2026年11月8日 18:03:30
-    纯数字不当作画面时间（无时:分:秒结构时歧义太大，直接报错）。
+         20261108180330（日期时间连写）
+
+    dash=True 时 18-03-30 也按时间解析（起点/终点是单个值，不会和时间段冲突）；
+    时间段文本不能开：那里的 - 是「起-止」的分隔符。
+    纯数字但位数不合法（如 183）仍报错，避免把秒数误当画面时间。
     """
     if isinstance(text, (int, float)):
         raise ValueError("画面时间请写成 时:分:秒 形式，不能只写一个数字")
@@ -174,7 +246,36 @@ def parse_clock_value(text: str | float | int) -> tuple[float, "_dt.date | None"
             raise ValueError(f"日期不合法：{text}") from exc
         s = (s[:head.start()] + " " + s[head.end():]).strip()
 
-    parts = [p for p in _CLOCK_SEP.split(s) if p.strip() != ""]
+    # 1) 带单位：18时03分30秒 / 18点03分 / 3分30秒
+    units = _parse_units(s)
+    if units is not None:
+        return _clock_seconds(*units, text), day
+
+    # 2) 紧凑纯数字：20261108180330 / 180330 / 1803
+    digits = re.sub(r"\s+", "", s)
+    m14 = re.fullmatch(r"(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:[.,](\d{1,3}))?",
+                       digits)
+    if m14:
+        year, month, dd, hh, mm, ss = (int(g) for g in m14.groups()[:6])
+        frac = m14.group(7) or ""
+        try:
+            day = day or _dt.date(year, month, dd)
+        except ValueError as exc:
+            raise ValueError(f"日期不合法：{text}") from exc
+        return _clock_seconds(hh, mm, ss + (float("0." + frac) if frac else 0.0),
+                              text), day
+    m6 = re.fullmatch(r"(\d{2})(\d{2})(\d{2})(?:[.,](\d{1,3}))?", digits)
+    if m6:
+        frac = m6.group(4) or ""
+        return _clock_seconds(int(m6.group(1)), int(m6.group(2)),
+                              int(m6.group(3)) + (float("0." + frac) if frac else 0.0),
+                              text), day
+    m4 = re.fullmatch(r"(\d{2})(\d{2})", digits)
+    if m4:
+        return _clock_seconds(int(m4.group(1)), int(m4.group(2)), 0.0, text), day
+
+    parts = [p for p in (_CLOCK_SEP_DASH if dash else _CLOCK_SEP).split(s)
+             if p.strip() != ""]
     if not parts:
         raise ValueError(f"无法识别的时间：{text}")
     try:
@@ -193,17 +294,11 @@ def parse_clock_value(text: str | float | int) -> tuple[float, "_dt.date | None"
         hour, minute = nums[0], nums[1]
         second = nums[2] + nums[3] / (10 ** len(frac)) if frac else nums[2]
     elif len(nums) == 1:
-        raise ValueError(f"「{text}」缺少分隔符，请写成 时:分:秒")
+        raise ValueError(f"「{text}」缺少分隔符，请写成 时:分:秒（如 18:03:30）")
     else:
         raise ValueError(f"无法识别的时间：{text}")
 
-    if not (0 <= hour <= 23):
-        raise ValueError(f"小时超出 0~23：{text}")
-    if not (0 <= minute <= 59):
-        raise ValueError(f"分钟超出 0~59：{text}")
-    if not (0 <= second < 60):
-        raise ValueError(f"秒数超出 0~59：{text}")
-    return hour * 3600 + minute * 60 + second, day
+    return _clock_seconds(hour, minute, second, text), day
 
 
 def format_clock(seconds: float) -> str:
@@ -212,10 +307,33 @@ def format_clock(seconds: float) -> str:
     return f"{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
 
 
-def parse_clock_ranges(text: str) -> list[tuple[float, float]]:
-    """解析「画面时间」时间段，每行 `起-止`。
+def _parse_one_range(line: str) -> tuple[float, float]:
+    """解析单条 `起-止`。逐字符试探切分点，只有两半都能解析成时间才算数。"""
+    for i in range(1, len(line)):
+        for sep in _RANGE_SEPS:
+            if not line.startswith(sep, i):
+                continue
+            left = line[:i].strip()
+            right = line[i + len(sep):].strip()
+            if not left or not right:
+                continue
+            try:
+                a, _ = parse_clock_value(left)
+                b, _ = parse_clock_value(right)
+            except ValueError:
+                continue
+            if b <= a:
+                raise ValueError(f"时间段「{line}」的结束时间必须晚于开始时间")
+            return a, b
+    raise ValueError(
+        f"无法解析时间段「{line}」，请写成 起-止。"
+        "时间支持 18:03:30 / 180330 / 18时03分30秒（如 18:03:30-18:04:00）")
 
-    起点和终点都是时:分:秒，因此短横线不会再与时间码冲突；
+
+def parse_clock_ranges(text: str) -> list[tuple[float, float]]:
+    """解析「画面时间」时间段，每行 `起-止`；多段可以用换行、分号或逗号隔开。
+
+    起点和终点都是时:分:秒（或其它支持的写法），因此短横线不会再与时间码冲突；
     但日期里也有短横线，所以逐字符试探切分点，只有两半都能解析成时间才算数。
     """
     out: list[tuple[float, float]] = []
@@ -223,32 +341,15 @@ def parse_clock_ranges(text: str) -> list[tuple[float, float]]:
         line = _tidy(raw).strip()
         if not line or line.startswith("#"):
             continue
-
-        pair: tuple[float, float] | None = None
-        for i in range(1, len(line)):
-            for sep in _RANGE_SEPS:
-                if not line.startswith(sep, i):
-                    continue
-                left = line[:i].strip()
-                right = line[i + len(sep):].strip()
-                if not left or not right:
-                    continue
-                try:
-                    a, _ = parse_clock_value(left)
-                    b, _ = parse_clock_value(right)
-                except ValueError:
-                    continue
-                if b <= a:
-                    raise ValueError(f"时间段「{line}」的结束时间必须晚于开始时间")
-                pair = (a, b)
-                break
-            if pair is not None:
-                break
-
-        if pair is None:
-            raise ValueError(
-                f"无法解析时间段「{line}」，请写成 起-止，时间用 时:分:秒（如 18:03:30-18:04:00）")
-        out.append(pair)
+        try:
+            out.append(_parse_one_range(line))
+            continue
+        except ValueError:
+            chunks = [c.strip() for c in re.split(r"[,，]", line) if c.strip()]
+            if len(chunks) < 2:
+                raise
+        # 整行不是单条区间，才按逗号拆（时间内部的小数点/单位不受影响）
+        out.extend(_parse_one_range(chunk) for chunk in chunks)
 
     out.sort()
     for (s1, e1), (s2, _e2) in zip(out, out[1:]):

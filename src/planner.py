@@ -200,8 +200,9 @@ def plan(mode: str, targets: list[float], destination_duration: float, fps: floa
 def parse_ranges(text: str) -> list[tuple[float, float]]:
     """解析时间段列表，每行 `起点-终点`。
 
-    支持 00:00:00-00:10:00、600-1200、00:00:00~00:10:00、00:00:00 至 00:10:00。
-    时间码必须用冒号形式（HH:MM:SS），因为短横线已被用作区间分隔符。
+    支持 00:00:00-00:10:00、600-1200、00:00:00~00:10:00、00:00:00 至 00:10:00、
+         5分10秒-6分、1h2m-1h3m。
+    区间分隔符不只短横线，所以时间内部不要再用短横线（用冒号或单位写法）。
     """
     out: list[tuple[float, float]] = []
     for raw in re.split(r"[\r\n;；]+", text or ""):
