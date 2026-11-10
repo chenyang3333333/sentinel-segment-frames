@@ -512,3 +512,25 @@
 - 单测 146 项（新增 `tests/test_timeline_zoom.py` 9 项：默认整片、锚点像素不动、最小跨度、
   缩小回整片、放大到段占满宽度、复位、播放头跟随、`_x/_t` 往返、视野外不画假标记；
   `tests/test_segments.py` 加 2 项：重置清干净轨道与表格、重置可撤销）。
+
+## 修复：轨道段块与任务列表不同步（2026-11-10）
+
+- 现象：任务列表里排了三条，轨道上只看到一个段块；从任务列表删掉一行，轨道上那段还在。
+- 两个根因：
+  1. `_plan_ranges_text()` 优先返回「正在标的那一段」，标记一停在那儿，轨道就只画这一段，
+     任务列表里有几条都不管。改成只认任务列表（`ranges` 全部拼起来）。
+  2. 删任务的路子不统一：`del_job()` 只刷表格不再重算；`_on_segment_delete()` 走 280ms 防抖；
+     `_restore()`（撤销）同理。三条路各自为政。
+- 改法（`src/ui/main_window.py`）：
+  - 新增 `_sync_jobs()`：`_refresh_jobs()` + `replan()`，任务列表改动只走这一个口。
+    `_push_job` / `del_job` / `clear_jobs` / `_on_segment_delete` / `_restore` / `reset_jobs` 全部改调它。
+  - 新增 `_resync_selection()`：表格选中行 → 点亮该任务第一段；没选中就一起清掉。
+    `replan()` 结尾调用，段块重排后选中态不会指错段。`_on_job_selected` 改为转调它。
+  - 新增 `_select_job(row)`：`selectRow` + 顺带点亮段块，删完自动选剩下最近的一条。
+  - 一条任务含多段时，点第二段不再被「该任务第一段」顶掉（`_on_segment_clicked` 里补一次
+    `set_selected_segment(index)`）。
+  - `_sync_tracks()` 里四条轨道统一用同一份 `segs`（原先后备分支从 `_track_data["segments"]` 取，
+    那份数据从来没被写入过）。
+  - `_replan()` 在 `cur_info is None` 时也清掉 `cur_segments/_seg_owner`，换片子不残留旧段块。
+- 验证：新增 `tests/test_jobs_sync.py` 9 项（标记停在某段时轨道仍显示全部段、表格删行立刻同步、
+  轨道删段表格跟着少、四轨段块一致、选中双向跟随、一任务多段点第二段不被顶掉），全量 155 项过。

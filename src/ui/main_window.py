@@ -257,13 +257,35 @@ class MainWindow(QMainWindow):
 
     def _on_job_selected(self) -> None:
         """任务列表选中某条时，把它的第一段在轨道上点亮，两边对得上号。"""
+        self._resync_selection()
+
+    def _resync_selection(self) -> None:
+        """表格选中哪条，轨道上就点亮哪条任务的第一段；没选中就一起清掉。
+
+        两边只认「表格选中行 → 段块」这一个方向，段块点了也是先改表格选中行，
+        所以不会出现表格选 A、轨道亮 B 的情况。
+        """
         rows = {i.row() for i in self.tbl_jobs.selectedIndexes()}
         if not rows:
+            if self.timeline.sel_segment is not None:
+                self.timeline.set_selected_segment(None)
             return
         row = min(rows)
         first = next((i for i, owner in enumerate(self._seg_owner) if owner == row), None)
-        if first is not None:
-            self.timeline.set_selected_segment(first)
+        self.timeline.set_selected_segment(first)
+
+    def _select_job(self, row: int | None) -> None:
+        """选中任务列表第 row 条（顺带点亮它对应的段块）；None / 越界 = 全清。"""
+        if row is None or not (0 <= row < len(self._jobs)):
+            self.tbl_jobs.clearSelection()
+            self.timeline.set_selected_segment(None)
+            return
+        self.tbl_jobs.selectRow(row)
+
+    def _sync_jobs(self) -> None:
+        """任务列表改动后只走这一个口：表格、轨道段块、选中态一次对齐。"""
+        self._refresh_jobs()
+        self.replan()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -1135,8 +1157,8 @@ class MainWindow(QMainWindow):
             data = self._track_data.get(p) or {}
             t.jumps = list(data.get("jumps") or [])
             t.defects = list(data.get("defects") or [])
-            # 四路切的是同一段时间，段块照当前镜头画过去，方便看同一段落在各路的位置
-            t.segments = segs if (active or segs) else list(data.get("segments") or [])
+            # 四路切的是同一段时间：段块一律照当前任务列表画，四条轨道看到的一致
+            t.segments = segs
             t.sub, t.state = self._track_state(p)
             tracks.append(t)
         self.timeline.set_tracks(tracks)
@@ -1252,10 +1274,11 @@ class MainWindow(QMainWindow):
         owner = self._owner_of_segment(index)
         text = self._segment_text(index)
         if owner >= 0:
-            self.tbl_jobs.selectRow(owner)
+            self.tbl_jobs.selectRow(owner)         # 会顺带点亮该任务第一段，下面再点回真正点的那段
             self.tbl_jobs.scrollToItem(
                 self.tbl_jobs.item(owner, 0),
                 QAbstractItemView.ScrollHint.EnsureVisible)
+            self.timeline.set_selected_segment(index)
             self.lbl_mark.setText(
                 f"已选中{text}（任务 #{owner + 1}）；按 Delete 或右键可撤掉这一段")
         else:
@@ -1272,9 +1295,8 @@ class MainWindow(QMainWindow):
         job = self._jobs[owner]
         self._snapshot()
         self._jobs.pop(owner)
-        self._refresh_jobs()
-        self._schedule_replan()
-        self.timeline.set_selected_segment(None)
+        self._sync_jobs()                     # 任务栏与轨道段块同时更新（不靠 280ms 防抖）
+        self._select_job(min(owner, len(self._jobs) - 1) if self._jobs else None)
         label = job.get("label") or job.get("ranges") or ""
         self.lbl_mark.setText(f"已撤掉任务 #{owner + 1}（{label}）；点「撤销」或 Ctrl+Z 可回退")
         self.status_label.setText(f"已排 {len(self._jobs)} 条任务" if self._jobs else "空闲")
@@ -1320,7 +1342,7 @@ class MainWindow(QMainWindow):
             self._sync_marks()
             self.lbl_mark.setText(f"起止标记已改为{text}")
         elif act_job is not None and chosen is act_job:
-            self.tbl_jobs.selectRow(owner)
+            self._select_job(owner)
 
     def _on_track_clicked(self, path: str) -> None:
         """点了另一条轨道：切到那一路，轨道高亮与播放器一起换过去。"""
@@ -1596,22 +1618,28 @@ class MainWindow(QMainWindow):
         return f"{format_tc_short(self.mark_in)}-{format_tc_short(self.mark_out)}"
 
     def _plan_ranges_text(self) -> str:
-        """预览口径：正在标的这一段优先，没标就显示任务列表里已排的全部段。"""
-        mine = self._mark_range_text()
-        if mine:
-            return mine
+        """切段口径：任务列表里排的全部时间段（轨道段块与任务栏一一对应）。
+
+        以前这里优先返回「正在标的那一段」，于是轨道上永远只剩最后标的一段，
+        任务栏里排了好几条却只看到一个段块，两边对不上。
+        """
         return "\n".join(j.get("ranges", "") for j in self._jobs if j.get("ranges"))
 
     def replan(self) -> None:
         """重算切段预览；算完把段块同步到四条轨道（四路切的是同一段时间）。"""
         self._replan()
         self._sync_tracks()
+        self._resync_selection()
 
     def _replan(self) -> None:
         if not allow_run("replan"):
             return
         info = self.cur_info
         if info is None:
+            if self.cur_segments or self._seg_owner:
+                self.cur_segments = []
+                self._seg_owner = []
+                self.timeline.set_segments([])
             self.lbl_plan.setText("在预览区标一段起止，点「设为终点」即加入任务")
             return
         fps = info.fps_float
@@ -1895,9 +1923,8 @@ class MainWindow(QMainWindow):
         self.ed_mark_out.setText(
             self._mark_text(self.mark_out) if self.mark_out is not None else "")
         self._jobs = [dict(j) for j in snap["jobs"]]
-        self._refresh_jobs()
+        self._sync_jobs()
         self._sync_marks()
-        self._schedule_replan()
 
     # ------------------------------------------------------------ 任务列表
     def _push_job(self, text: str, master: str | None = None, snapshot: bool = True) -> bool:
@@ -1923,7 +1950,8 @@ class MainWindow(QMainWindow):
             self._snapshot()
         self._jobs.append({"ranges": text, "master": master,
                            "label": label, "count": len(pairs)})
-        self._refresh_jobs()
+        self._sync_jobs()                     # 表格 + 轨道段块一起更新，别只更新一半
+        self._select_job(len(self._jobs) - 1)
         self.tbl_jobs.scrollToBottom()
         who = camera_tag(master) if master else "自动（各镜头各读自己的画面时间）"
         self.log("info", f"已排任务 {len(self._jobs)}：{text}｜主镜头 {who}")
@@ -1958,7 +1986,8 @@ class MainWindow(QMainWindow):
         for r in rows:
             if 0 <= r < len(self._jobs):
                 self._jobs.pop(r)
-        self._refresh_jobs()
+        self._sync_jobs()                     # 删完立刻重算段块，轨道上不留已删任务的残影
+        self._select_job(min(rows[-1], len(self._jobs) - 1) if self._jobs else None)
         self.log("info", f"已删除 {len(rows)} 条任务，剩 {len(self._jobs)} 条")
 
     def clear_jobs(self) -> None:
@@ -1967,8 +1996,7 @@ class MainWindow(QMainWindow):
             return
         self._snapshot()
         self._jobs.clear()
-        self._refresh_jobs()
-        self.replan()                       # 立刻把轨道上的段块也清掉，别留残影
+        self._sync_jobs()                       # 立刻把轨道上的段块也清掉，别留残影
         self._clear_track_selection()
         self.log("info", "已清空任务列表")
 
@@ -1983,11 +2011,8 @@ class MainWindow(QMainWindow):
         n = len(self._jobs)
         self._snapshot()
         self._jobs.clear()
-        self._refresh_jobs()
         self.clear_marks()
-        self.cur_segments = []
-        self._seg_owner = []
-        self.timeline.set_segments([])       # 轨道上的段块立刻消失，不等重算
+        self._sync_jobs()                    # 表格与四条轨道一起清，不等重算
         self._clear_track_selection()
         self.lbl_mark.setText("已重置：轨道段块、任务列表与首尾标记都已清空")
         self.lbl_plan.setText("在预览区标一段起止，点「设为终点」即加入任务")
