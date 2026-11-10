@@ -156,7 +156,7 @@
 - 纳入版本库：`main.py`、`src\`、`tests\`（含 `tests\baseline_p0\` 16 个回归基线）、`sentinel.spec`、`requirements.txt`、`README.md`、`HANDOFF.md`、`.gitignore`、`打包.bat`、三个启动脚本。
 - 不入库（见 `.gitignore`）：`dist\`、`build\`、`_probe\`、`output\`、`logs\`、`third_party\`（181MB 二进制）、`config\settings.json`、`config\_ui\`、`config\clock_cache.json`、`.workbuddy\`、`.stfolder\`。
 - 拿到仓库后要跑起来还需：`pip install -r requirements.txt`，并把 `third_party\ffmpeg\`（ffmpeg.exe/ffprobe.exe + 运行库）放回原位，否则切段与读画面时间不可用。
-- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（102 项）。
+- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（119 项）。
 
 ## 已修复：段文件「电影和电视」打不开（2026-11-09）
 
@@ -330,3 +330,39 @@
 - 验证：新增 `tests/test_timecode.py`（19 项），覆盖各入口的各种写法与非法输入；
   全量单测 102 项通过；离屏跑主窗口，逐条喂 11 种写法到 `_parse_mark_text`，
   结果全部落到同一个 PTS（18:03:30 → 65010s）。
+
+## 新增：素材检测（码流丢帧）+ 轨道紫色标记（2026-11-10，与上两项同批 v1.0.6）
+
+- 动机：v1.0.6 前半只标了「画面时钟跳变」（画面上的时间跳），但真正会让画面断掉的是
+  **码流里少帧**：摄像头、交换机、录像盘掉速时，画面上时间照样一秒秒走，肉眼看不出。
+- **性能决定**（最关键的一条）：`ffprobe -show_packets` 通读 6.9GB / 41min 的现场素材要
+  **80 秒**，四路镜头来回切根本等不起。改为直接解析 MP4 索引 `moov→trak→mdia→minf→stbl→stts`
+  （`src/mp4index.py`）：只按 box 头跳读，moov 在文件末尾、只有 1.5MB，实测 **0.6~32ms**。
+  非 MP4（ts/mkv/avi）自动回退 `ffprobe` 通读，界面提示「要几十秒」。
+- `src/integrity.py`：
+  - `scan_integrity(path, duration, fps)` → `IntegrityReport{ok, frames, expect, missing,
+    fps, max_gap, defects, source, elapsed}`；`analyze_index()` 是纯函数，便于单测。
+  - 判定：stts 里某段 delta 超过最大权重值的 1.55 倍即视为丢帧，`缺帧数 = round(delta/base) - 1`；
+    `delta=0` 记 `dup`（时间戳重复，该帧时长 0）；连续多帧都是 2 倍 → `sparse`（整段帧率骤降）。
+  - `Defect{pts, missing, span, kind}`：`span` 表示「这段画面有多久没有」，单点缺口按
+    `缺帧数 / 帧率` 折算，轨道上据此铺色块宽度。
+  - 事件上限 4000，超出只留最严重的（`truncated=True`）。
+  - 「应有帧数」用视频轨 stts 的总时长算，**不用**容器 duration——容器时长含音频尾巴，
+    会凭空多出几十帧，界面上就成了莫名其妙的「少 64 帧」。
+- 界面：
+  - 「分段」页新增一行摘要 + 「素材检测」按钮（`scan_defects`）。选视频时自动检测一次，
+    结果存内存 `_defect_cache`，切回同一镜头不重扫；按钮用于强制重测。
+  - `TimelineWidget.set_defects()`：大缺口（≥6 帧且像素宽 ≥3px）铺整轨紫色 `#c07bff`
+    半透明区域 + 左右边界线；零散的一两帧只在轨道**下缘点 1px 刻度**，避免几百处碎丢帧
+    把段块刷成一片紫。所有列按像素合并，5000 处也不拖慢重绘。
+  - 标签三条道（跳变优先），丢帧只给 ≥6 帧的、最多 12 个；悬停提示含「缺多少帧 / 码流位置 /
+    对切段的影响」。跳变的 `_jump_at` 与丢帧统一成 `_mark_at()`。
+  - 日志：一行汇总（帧数、帧率、缺帧、耗时）+ 最严重的前 30 条明细 + 「其余 N 处略」，
+    按（文件, 位置, 缺帧数）去重，来回切镜头不重复刷。
+- 验证：单测 119 项（新增 `tests/test_integrity.py` 17 项：索引解析、单点缺口、长缺口、
+  整段降帧、重复时间戳、抖动不误报、超限截断、ffmpeg 现场生成的丢帧样本端到端）；
+  008右 / 008左 真实素材各 0.6ms / 32ms，均报「码流完整」；6 秒合成样本抽掉第 60~90 帧后
+  准确报出 `00:00:02 处缺 31 帧`；离屏核对了单缺口、400 处、2000 处三种轨道的观感。
+- 取舍：stts 只能看到**容器记录的时间戳**。若录制端丢帧时把时间戳一起压缩（帧率整体降但
+  间隔均匀），索引看不出「丢」，只能靠 `frames / expect` 对照；判断「画面内容重复/卡帧」
+  需要解码逐帧比对，代价太大，不做。

@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
 from .. import sampling
 from ..config import Settings, load_settings, sampling_arg, save_settings, set_sampling_arg
 from ..clock import clock_ranges_to_pts, clock_stamp, read_clock
+from ..integrity import describe_defect, scan_integrity
 from ..manifest import (camera_tag, load_payload, make_batch_dir,
                         rows_from_payload)
 from ..paths import allow_run, logs_dir, output_root
@@ -36,6 +37,11 @@ from .styles import dark_qss
 from .widgets import DropTable, ThumbGrid, TimelineWidget, VideoPlayer
 
 LEVEL_COLOR = {"info": "#b8bec5", "ok": "#7bdc8a", "warn": "#ffb020", "error": "#ff8a80"}
+
+
+def _elapsed_text(seconds: float) -> str:
+    """耗时显示：不到 1 秒用毫秒，免得界面上全是 0.00s。"""
+    return f"{seconds * 1000:.0f}ms" if seconds < 1.0 else f"{seconds:.1f}s"
 STATUS_TEXT = {
     "pending": "等待", "running": "处理中", "done": "完成",
     "failed": "失败", "skipped": "已存在", "cancelled": "已停止",
@@ -99,6 +105,24 @@ class _ClockTask(QRunnable):
             self.signals.error.emit(self.path, str(exc))
 
 
+class _DefectTask(QRunnable):
+    """后台做素材完整性检测：MP4 读索引毫秒级，其他封装要通读码流。"""
+
+    def __init__(self, path: str, duration: float, fps: float):
+        super().__init__()
+        self.path = path
+        self.duration = duration
+        self.fps = fps
+        self.signals = _TaskSignals()
+
+    def run(self) -> None:
+        try:
+            self.signals.done.emit(
+                self.path, scan_integrity(self.path, self.duration, self.fps))
+        except Exception as exc:  # noqa: BLE001
+            self.signals.error.emit(self.path, str(exc))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -118,6 +142,8 @@ class MainWindow(QMainWindow):
         self._jobs: list[dict] = []
         self._history: list[dict] = []          # 撤销栈：每步前的首尾标记与任务快照          # 本次要跑的任务：{ranges, master, label}
         self._logged_jumps: set[tuple[str, float]] = set()   # 跳变日志去重（换镜头再切回来不重复刷）
+        self._defect_cache: dict[str, object] = {}           # 素材检测结果（内存，重测才刷新）
+        self._logged_defects: set[tuple[str, float, int]] = set()
         self._last_batch: str = ""
         self.worker: JobWorker | None = None
         self.last_job_dir = ""
@@ -419,6 +445,27 @@ class MainWindow(QMainWindow):
         self.btn_jumps.clicked.connect(self.scan_clock_jumps)
         row_j.addWidget(self.btn_jumps)
         bv.addLayout(row_j)
+
+        # 素材完整性：丢帧 / 帧率骤降 / 时间戳异常，同样标在下面的轨道上
+        row_d = QHBoxLayout()
+        row_d.setSpacing(6)
+        self.lbl_defects = QLabel("素材检测：选择视频后自动检测丢帧")
+        self.lbl_defects.setObjectName("hint")
+        self.lbl_defects.setWordWrap(True)
+        self.lbl_defects.setToolTip(
+            "看码流里的帧是否真的少了（画面上的时间照样一秒秒走，看不出异常）：\n"
+            "丢帧、整段帧率骤降、时间戳重复。\n"
+            "紫色标记＝这一段画面码流里没有，切开后会直接跳到后面；"
+            "鼠标停在标记上看缺了几帧。\nMP4 读索引约 1 秒，其他封装要通读码流。")
+        row_d.addWidget(self.lbl_defects, 1)
+        self.btn_defects = QPushButton("素材检测")
+        self.btn_defects.setFixedSize(84, 26)
+        self.btn_defects.setToolTip(
+            "重新检测当前视频的码流完整性（丢帧 / 帧率骤降 / 时间戳异常）。\n"
+            "选视频时会自动检测一次，这里用于强制重测。")
+        self.btn_defects.clicked.connect(self.scan_defects)
+        row_d.addWidget(self.btn_defects)
+        bv.addLayout(row_d)
 
         self.lbl_plan = QLabel("在预览区标一段起止，点「设为终点」即加入任务")
         self.lbl_plan.setObjectName("hint")
@@ -815,6 +862,7 @@ class MainWindow(QMainWindow):
             self.vplayer.open(path, info.fps_float, info.rotation)
             self.timeline.set_media(info.duration, keys)
             self.replan()
+            self._load_defects(path)
             if self.clock_mode() and self.cur_clock is None:
                 self._load_clock(path)
 
@@ -855,7 +903,9 @@ class MainWindow(QMainWindow):
         self.timeline.set_media(0, [])
         self.timeline.set_segments([])
         self.lbl_jumps.setText("画面时钟跳变：选择视频后自动检测")
+        self.lbl_defects.setText("素材检测：选择视频后自动检测丢帧")
         self.btn_jumps.setEnabled(True)
+        self.btn_defects.setEnabled(True)
         self.thumbs.clear_frames()
         self.vplayer.stop()
         self.vplayer.fallback.image_label.setText("未载入视频")
@@ -874,8 +924,11 @@ class MainWindow(QMainWindow):
         self.cur_path = path
         self.cur_clock = None
         self.timeline.set_jumps([])
+        self.timeline.set_defects([])
         self.btn_jumps.setEnabled(True)
+        self.btn_defects.setEnabled(True)
         self.lbl_jumps.setText("画面时钟跳变：正在检测…")
+        self.lbl_defects.setText("素材检测：正在检测…")
         self.clear_marks()
         self.thumbs.clear_frames()
         cached = self.cache.get(path)
@@ -886,6 +939,7 @@ class MainWindow(QMainWindow):
             self.vplayer.open(path, info.fps_float, info.rotation)
             self.timeline.set_media(info.duration, self.cur_keys)
             self.replan()
+            self._load_defects(path)
             if self.clock_mode():
                 self._load_clock(path)
         else:
@@ -985,6 +1039,100 @@ class MainWindow(QMainWindow):
         self.lbl_clock.setText(
             f"<span style='color:#ff8a80'>读取画面时间失败：{html.escape(message)}</span>")
         self.lbl_jumps.setText("画面时钟跳变：读取失败，未能检测")
+
+    # ------------------------------------------------------------ 素材完整性
+    def scan_defects(self) -> None:
+        """「素材检测」：强制重测当前视频的码流完整性。"""
+        if not allow_run("scan_defects"):
+            return
+        if not self.cur_path or self.cur_info is None:
+            QMessageBox.information(self, "提示", "先在左侧队列里选一个视频。")
+            return
+        self._defect_cache.pop(self.cur_path, None)
+        self.log("info", f"重新检测素材完整性：{os.path.basename(self.cur_path)}")
+        self._load_defects(self.cur_path, force=True)
+
+    def _load_defects(self, path: str, force: bool = False) -> None:
+        if not allow_run("load_defects"):
+            return
+        if not force:
+            cached = self._defect_cache.get(path)
+            if cached is not None:
+                self._apply_defects(path, cached)
+                return
+        info = (self.cache.get(path) or {}).get("info") or self.cur_info
+        fast = os.path.splitext(path)[1].lower() in {".mp4", ".mov", ".m4v"}
+        self.btn_defects.setEnabled(False)
+        self.lbl_defects.setText(
+            "正在检测素材（读 MP4 索引，约 1 秒）…" if fast else
+            "正在通读码流检测丢帧（非 MP4，几 GB 的片子要几十秒）…")
+        # 帧率未知时传 0，免得拿 25 去比 30 得出「探测值 25.00fps」这种误导提示
+        task = _DefectTask(path, info.duration if info else 0.0,
+                           info.fps_float if info else 0.0)
+        task.signals.done.connect(self._on_defect_done)
+        task.signals.error.connect(self._on_defect_error)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_defect_done(self, path: str, report) -> None:
+        self.btn_defects.setEnabled(True)
+        if path != self.cur_path:
+            return
+        self._defect_cache[path] = report
+        self._apply_defects(path, report)
+
+    def _on_defect_error(self, path: str, message: str) -> None:
+        self.btn_defects.setEnabled(True)
+        if path != self.cur_path:
+            return
+        self.lbl_defects.setText(
+            f"<span style='color:#ff8a80'>素材检测失败：{html.escape(message)}</span>")
+        self.log("error", f"素材检测失败：{message}")
+
+    def _apply_defects(self, path: str, report) -> None:
+        """丢帧事件画到时间轴 + 一行摘要 + 明细写日志（同一处只记一次）。"""
+        self.timeline.set_defects([d.to_dict() for d in report.defects])
+
+        if report.frames <= 0:
+            self.lbl_defects.setText(
+                f"<span style='color:#ff8a80'>素材检测："
+                f"{html.escape(report.message)}</span>")
+            return
+
+        if not report.defects:
+            self.lbl_defects.setText(
+                f"<span style='color:#7bdc8a'>码流完整</span>　"
+                f"{report.frames} 帧 / {report.fps:.2f}fps，未发现丢帧"
+                f"　<span style='color:#6b737b'>{_elapsed_text(report.elapsed)}</span>")
+            key = (path, 0.0, 0)
+            if key not in self._logged_defects:
+                self._logged_defects.add(key)
+                self.log("ok", f"素材检测：{report.message}"
+                               f"（{_elapsed_text(report.elapsed)}）")
+            return
+
+        worst = max(report.defects, key=lambda d: d.missing)
+        self.lbl_defects.setText(
+            f"<span style='color:#d9a3ff'>{len(report.defects)} 处丢帧，共缺 "
+            f"{report.missing} 帧</span>：最严重 {format_tc_short(worst.pts)}"
+            f" 缺 {worst.missing} 帧")
+        self.log("warn", f"素材检测：{report.message}"
+                         f"（{_elapsed_text(report.elapsed)}）")
+
+        shown = 0
+        for d in sorted(report.defects, key=lambda d: -d.missing):
+            key = (path, round(d.pts, 1), d.missing)
+            if key in self._logged_defects:
+                continue
+            self._logged_defects.add(key)
+            if shown >= 30:          # 只是记账，不再刷屏
+                continue
+            shown += 1
+            self.log("warn", describe_defect(d, report.fps))
+        if len(report.defects) > shown:
+            self.log("warn", f"　└ 其余 {len(report.defects) - shown} 处略"
+                             f"（都已在时间轴上标出）")
+        if report.truncated:
+            self.log("warn", f"　└ 异常点过多，只保留了最严重的 {len(report.defects)} 处")
 
     # ------------------------------------------------------------ 规划预览
     def _mark_range_text(self) -> str:

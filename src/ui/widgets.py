@@ -102,7 +102,7 @@ class MarkSlider(QSlider):
 
 
 class TimelineWidget(QWidget):
-    """整片时间轴：段块、关键帧刻度、切点、标记首尾、播放头、画面时钟跳变。"""
+    """整片时间轴：段块、关键帧刻度、切点、标记首尾、画面时钟跳变、码流丢帧。"""
 
     seekRequested = pyqtSignal(float)
     markMoved = pyqtSignal(str, float)      # "in"/"out", 视频内秒数（拖动中）
@@ -111,6 +111,7 @@ class TimelineWidget(QWidget):
     PAD = 10
     JUMP_FORWARD = QColor("#ff6b5a")        # 画面时钟前跳：那段时间的画面不存在
     JUMP_BACKWARD = QColor("#ffb020")       # 画面时钟回退：那段时间的画面会重复
+    DEFECT = QColor("#c07bff")              # 码流丢帧：这几帧真的没录上
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -118,6 +119,8 @@ class TimelineWidget(QWidget):
         self.keyframes: list[float] = []
         self.segments: list = []
         self.jumps: list[dict] = []
+        self.defects: list[dict] = []
+        self._marks: list[dict] = []
         self.playhead = 0.0
         self.mark_in: float | None = None
         self.mark_out: float | None = None
@@ -131,6 +134,8 @@ class TimelineWidget(QWidget):
         self.keyframes = list(keyframes or [])
         self.playhead = 0.0
         self.jumps = []
+        self.defects = []
+        self._marks = []
         self.update()
 
     def set_segments(self, segments: list) -> None:
@@ -140,6 +145,13 @@ class TimelineWidget(QWidget):
     def set_jumps(self, events: list | None) -> None:
         """画面时钟跳变事件（来自 ClockAnchor.jump_events）。"""
         self.jumps = [e for e in (events or []) if isinstance(e, dict)]
+        self._rebuild_marks()
+        self.update()
+
+    def set_defects(self, events: list | None) -> None:
+        """码流丢帧事件（来自 IntegrityReport.defects 转成的 dict）。"""
+        self.defects = [e for e in (events or []) if isinstance(e, dict)]
+        self._rebuild_marks()
         self.update()
 
     def set_marks(self, start: float | None, end: float | None) -> None:
@@ -170,18 +182,86 @@ class TimelineWidget(QWidget):
                 return name
         return None
 
-    def _jump_at(self, x: int) -> dict | None:
-        """鼠标落在哪个跳变标记上（6px 热区）。"""
-        if self.duration <= 0:
-            return None
-        best, dist = None, 7
+    def _rebuild_marks(self) -> None:
+        """把两类事件统一成可绘制的标记：时钟跳变（9px 竖带）与码流丢帧（紫色区间）。
+
+        按严重程度排序后再决定谁先占标签道——跳变永远优先，丢帧只给缺 2 帧以上
+        的、且最多 12 个标出帧数，否则几百处碎丢帧会把轨道写成一片。
+        """
+        marks: list[dict] = []
         for ev in self.jumps:
             try:
-                d = abs(self._x(float(ev.get("pts") or 0.0)) - x)
+                pts = float(ev.get("pts") or 0.0)
+                delta = float(ev.get("delta") or 0.0)
             except (TypeError, ValueError):
                 continue
+            marks.append({
+                "pts": pts, "span": 0.0, "anchor": "center", "width": 9,
+                "alpha": 58, "dash": True,
+                "color": self.JUMP_FORWARD if delta >= 0 else self.JUMP_BACKWARD,
+                "text": ("+" if delta >= 0 else "-") + f"{abs(delta):.0f}s",
+                "tip": self._jump_tip(ev), "rank": 1e9, "kind": "jump",
+            })
+
+        for ev in self.defects:
+            try:
+                pts = float(ev.get("pts") or 0.0)
+                missing = int(ev.get("missing") or 0)
+                span = float(ev.get("span") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            marks.append({
+                "pts": pts, "span": max(0.0, span), "anchor": "start", "width": 2,
+                "alpha": 78, "dash": False, "color": self.DEFECT,
+                "text": f"缺{missing}帧" if missing >= 6 else "",
+                "tip": self._defect_tip(ev), "rank": float(missing), "kind": "defect",
+                "missing": missing,
+            })
+
+        marks.sort(key=lambda m: (-m["rank"], m["pts"]))
+        labelled = 0
+        for m in marks:
+            if m["kind"] != "defect" or not m["text"]:
+                continue
+            labelled += 1
+            if labelled > 12:
+                m["text"] = ""
+        self._marks = marks
+
+    @staticmethod
+    def _defect_tip(ev: dict) -> str:
+        missing = int(ev.get("missing") or 0)
+        span = float(ev.get("span") or 0.0)
+        pts = float(ev.get("pts") or 0.0)
+        kind = str(ev.get("kind") or "drop")
+        if kind == "dup":
+            body = ["时间戳重复：这一帧的显示时长为 0",
+                    f"码流位置 {format_tc(pts)}",
+                    "播放时可能在这里卡一下；切段不受影响"]
+        else:
+            head = ("帧率不足" if kind == "sparse" else "丢帧")
+            body = [f"{head} {missing} 帧" + (f"，持续 {span:.2f} 秒" if span > 0 else ""),
+                    f"码流位置 {format_tc(pts)}"]
+            body.append("这一段画面码流里没有，切开后画面会直接跳到后面；"
+                        "要连续画面请避开这里" if kind != "sparse" else
+                        "这一段帧率低于标称，动作会一顿一顿的")
+        return "\n".join(body)
+
+    def _mark_at(self, x: int) -> dict | None:
+        """鼠标落在哪个标记上（7px 热区）。"""
+        if self.duration <= 0 or not self._marks:
+            return None
+        best, dist = None, 8
+        for m in self._marks:
+            left = self._x(m["pts"])
+            right = left + 2
+            if m["span"] > 0:
+                right = max(right, self._x(m["pts"] + m["span"]))
+            elif m["anchor"] == "center":
+                left, right = left - 4, left + 5
+            d = 0 if left <= x <= right else min(abs(x - left), abs(x - right))
             if d <= dist:
-                best, dist = ev, d
+                best, dist = m, d
         return best
 
     @staticmethod
@@ -234,42 +314,86 @@ class TimelineWidget(QWidget):
             p.drawRoundedRect(QRectF(x1, top + 1, max(1, x2 - x1 - 1),
                                      bottom - top - 2), 3, 3)
 
-        # 画面时钟跳变：整条轨道打一条半透明色带 + 虚线，跳过的秒数标在带子上
-        if self.jumps:
+        # 码流丢帧：明显的缺口铺紫色区域，零散的一两帧只在轨道下缘点一道刻度。
+        # 都在像素列上合并，几百处碎丢帧也不会把段块刷成一片紫。
+        if self._marks:
+            cols: dict[int, int] = {}
+            ticks: list[int] = []
+            for m in self._marks:
+                if m["kind"] != "defect":
+                    continue
+                left = min(max(self.PAD, self._x(m["pts"])), w - self.PAD)
+                right = left
+                if m["span"] > 0:
+                    right = min(max(left, self._x(m["pts"] + m["span"])), w - self.PAD)
+                if right - left >= 3 and m.get("missing", 0) >= 6:
+                    for cx in range(left, right + 1):
+                        cols[cx] = 1
+                else:
+                    ticks.append(left)
+            if cols:
+                runs: list[list[int]] = []
+                for cx in sorted(cols):
+                    if runs and cx == runs[-1][1] + 1:
+                        runs[-1][1] = cx
+                    else:
+                        runs.append([cx, cx])
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(self.DEFECT))
+                p.setOpacity(0.42)
+                for a, b in runs:
+                    p.drawRect(QRect(a, top, b - a + 1, bottom - top))
+                p.setOpacity(1.0)
+                p.setPen(QPen(QColor(192, 123, 255, 210), 1))
+                for a, b in runs:
+                    p.drawLine(a, top, a, bottom)
+                    p.drawLine(b, top, b, bottom)
+            if ticks:
+                tail = bottom - max(7, (bottom - top) // 3)
+                p.setPen(QPen(QColor(192, 123, 255, 165), 1))
+                for x in ticks:
+                    p.drawLine(x, tail, x, bottom)
+
+        # 画面时钟跳变：9px 竖带 + 虚线；两类标记共用下面的标签道
+        if self._marks:
             mark_x = [self._x(v) for v in (self.mark_in, self.mark_out)
                       if v is not None]
-            # 标签两条道：第一道与「起」「止」方块同高，撞上了就往下挪一道
+            # 标签三条道：第一道与「起」「止」方块同高，撞上了就往下挪一道
             lanes: list[list[tuple[float, float]]] = [
-                [(x - 16, x + 2) for x in mark_x], []]
-            lane_y = (top + 2, top + 20)
+                [(x - 16, x + 2) for x in mark_x], [], []]
+            lane_y = (top + 2, top + 20, top + 38)
             old_font = p.font()
             p.setFont(QFont("Consolas", 7))
-            for ev in self.jumps:
-                try:
-                    x = self._x(float(ev.get("pts") or 0.0))
-                    delta = float(ev.get("delta") or 0.0)
-                except (TypeError, ValueError):
+            for m in self._marks:
+                x = self._x(m["pts"])
+                left = x - m["width"] // 2 if m["anchor"] == "center" else x
+                right = left + m["width"]
+                if m["span"] > 0:
+                    right = max(right, self._x(m["pts"] + m["span"]))
+                if m["kind"] == "jump":
+                    fill = QColor(m["color"])
+                    fill.setAlpha(m["alpha"])
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(fill)
+                    p.drawRect(QRect(left, top, max(1, right - left), bottom - top))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.setPen(QPen(m["color"], 1,
+                                  Qt.PenStyle.DashLine if m["dash"]
+                                  else Qt.PenStyle.SolidLine))
+                    p.drawLine(x, top - 5, x, bottom + 1)
+                text = m["text"]
+                if not text:
                     continue
-                color = self.JUMP_FORWARD if delta >= 0 else self.JUMP_BACKWARD
-                fill = QColor(color)
-                fill.setAlpha(58)
-                band = 9
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(fill)
-                p.drawRect(QRect(x - band // 2, top, band, bottom - top))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(color, 1, Qt.PenStyle.DashLine))
-                p.drawLine(x, top - 5, x, bottom + 1)
-                text = ("+" if delta >= 0 else "-") + f"{abs(delta):.0f}s"
                 tw = p.fontMetrics().horizontalAdvance(text) + 8
-                lx = min(max(self.PAD, x - tw // 2), max(self.PAD, w - self.PAD - tw))
+                mid = (left + right) // 2
+                lx = min(max(self.PAD, mid - tw // 2), max(self.PAD, w - self.PAD - tw))
                 lane = next((i for i, used in enumerate(lanes)
                              if not any(lx < b and lx + tw > a for a, b in used)), None)
-                if lane is None:                      # 两条道都占满了就不写字，只留色带
+                if lane is None:                      # 三条道都占满了就不写字，只留色带
                     continue
                 lanes[lane].append((lx - 2, lx + tw + 2))
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(color)
+                p.setBrush(m["color"])
                 p.drawRoundedRect(QRectF(lx, lane_y[lane], tw, 12), 3, 3)
                 p.setPen(QColor("#14171a"))
                 p.drawText(QRect(lx, lane_y[lane], tw, 12),
@@ -371,10 +495,10 @@ class TimelineWidget(QWidget):
             self.markMoved.emit(self._drag, t)
             return
         self._hover_x = x
-        ev = self._jump_at(x) if self._hit(x) is None else None
-        if ev is not None:
+        mark = self._mark_at(x) if self._hit(x) is None else None
+        if mark is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setToolTip(self._jump_tip(ev))
+            self.setToolTip(mark["tip"])
             return
         self.setCursor(Qt.CursorShape.SizeHorCursor if self._hit(x) is not None
                        else Qt.CursorShape.PointingHandCursor)
