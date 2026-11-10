@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 
 from PyQt6.QtCore import (QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt,
                           QThreadPool, QTimer, QUrl, QRunnable, pyqtSignal)
@@ -56,7 +57,13 @@ class TimecodeEdit(QLineEdit):
 
 
 class MarkSlider(QSlider):
-    """播放进度条：在轨道上画出标记片段的选中区间与首尾两个标记。"""
+    """播放进度条：在轨道上画出标记片段的选中区间与首尾两个标记。
+
+    悬停/拖动时通过 hoverMoved 报出光标下的秒数（进度条很窄，时间牌画不下，
+    由 VideoPlayer 放进旁边的时间标签里显示，视频时间和画面内置时间一起）。
+    """
+
+    hoverMoved = pyqtSignal(object)         # float 秒 / None 离开
 
     IN_COLOR = QColor("#ffb020")
     OUT_COLOR = QColor("#7bdc8a")
@@ -65,6 +72,7 @@ class MarkSlider(QSlider):
         super().__init__(Qt.Orientation.Horizontal, parent)
         self._duration = 0.0
         self._marks: tuple[float, float] | None = None
+        self.setMouseTracking(True)
 
     def set_duration(self, seconds: float) -> None:
         self._duration = max(0.0, float(seconds or 0.0))
@@ -77,6 +85,27 @@ class MarkSlider(QSlider):
         else:
             self._marks = (float(start), float(end))
         self.update()
+
+    # ---- 悬停：把光标下的秒数报出去（拖动时 QSlider 自己的 move 事件也走这里）
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._duration > 0:
+            self.hoverMoved.emit(self._t_at(int(event.position().x())))
+        super().mouseMoveEvent(event)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self.hoverMoved.emit(self._t_at(int(event.position().x())))
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.hoverMoved.emit(None)
+        super().leaveEvent(event)
+
+    def _t_at(self, x: int) -> float:
+        half = max(1.0, self.style().pixelMetric(
+            QStyle.PixelMetric.PM_SliderLength, None, self) / 2.0)
+        span = max(1.0, self.width() - 2 * half)
+        t = (x - half) / span * self._duration
+        return max(0.0, min(self._duration, t))
 
     def _x_of(self, seconds: float) -> float:
         half = max(1.0, self.style().pixelMetric(
@@ -155,6 +184,13 @@ class TimelineWidget(QWidget):
         self._drag: str | None = None
         self._hover_x: int | None = None
         self.sel_segment: int | None = None   # 当前选中的段块（段序号）
+        self._follow = True                   # 播放头跑出视野要不要跟过去；手动缩放/平移后就别再抢视野
+        self._pan_drag: tuple[int, float] | None = None   # 中键拖平移：(按下时的 x, 当时的视野起点)
+        self._clock = None                     # ClockAnchor：算画面内置时间用
+        self._mouse: tuple[int, int] | None = None        # 光标位置：画时间徽标用
+        self._scrub = False                    # 按住空白拖动 = 拖着播放头走
+        self._last_scrub_ms = 0.0              # 上次真正向播放器发 seek 的时刻（限流）
+        self._tip = ""                         # 上次 setToolTip 的内容，变了才调（拖动卡顿主因）
         self._cur()                          # 至少留一条轨道
         self.setMinimumHeight(96)
         self.setMouseTracking(True)
@@ -303,9 +339,22 @@ class TimelineWidget(QWidget):
         self.mark_out = None if end is None else float(end)
         self.update()
 
-    def set_playhead(self, seconds: float) -> None:
+    def set_clock(self, anchor) -> None:
+        """传入 ClockAnchor，悬停/拖动时的时间徽标才多一行画面内置时间。"""
+        self._clock = anchor
+        self.update()
+
+    def set_playhead(self, seconds: float, follow: bool | None = None) -> None:
+        """移动播放头。
+
+        follow=True 表示这是用户主动定位（点时间轴/缩略图/跳转），重新接管视野；
+        默认 None 是播放过程中的跟随回调——**用户刚手动缩放/平移过就不抢视野**，
+        否则「双击段块放大到这一段」会被下一帧的播放回调瞬间拽回播放头所在的位置。
+        """
+        if follow is True:
+            self._follow = True
         self.playhead = max(0.0, min(seconds, self.duration or seconds))
-        if self.zoomed():
+        if follow is not False and self._follow and self.zoomed():
             start, span = self._view()
             if not (start <= self.playhead <= start + span):
                 # 放大后播放头跑出视野就跟过去：贴边放到 85% 处，前面留点画面
@@ -313,6 +362,13 @@ class TimelineWidget(QWidget):
                 self.view_start = min(max(0.0, self.playhead - span * 0.85),
                                       max(0.0, self.duration - span))
         self.update()
+
+    def zoom_step(self, direction: int) -> None:
+        """工具栏的放大/缩小按钮：以视野中心为锚点，一档 1.6 倍。"""
+        factor = 1.6 if direction > 0 else 1 / 1.6
+        left = self._left()
+        mid = left + self.PAD + max(1, self.width() - left - 2 * self.PAD) // 2
+        self._zoom_at(mid, factor)
 
     ROW_GAP = 7                              # 多轨时轨道之间的空隙：留够才不会看成一整条
     ZOOM_MIN_SPAN = 1.0                      # 最多放大到 1 秒一屏（30fps 也有 30 帧可看）
@@ -341,7 +397,8 @@ class TimelineWidget(QWidget):
         return (self.duration / span) if span > 0 else 1.0
 
     def reset_zoom(self) -> None:
-        """回到整片视野。"""
+        """回到整片视野，并恢复播放头跟随。"""
+        self._follow = True
         if not self.zoomed():
             self.view_start, self.view_span = 0.0, 0.0
             return
@@ -352,6 +409,7 @@ class TimelineWidget(QWidget):
         """把视窗挪到 [start, end] 并放大到刚好装下（留一点边）。"""
         if self.duration <= 0:
             return
+        self._follow = False                  # 用户要看这一段，别让播放头把视野拽走
         a, b = float(min(start, end)), float(max(start, end))
         span = max(self.ZOOM_MIN_SPAN, (b - a) * (1.0 + 2 * pad_ratio))
         span = min(span, self.duration)
@@ -375,9 +433,9 @@ class TimelineWidget(QWidget):
             anchor = start + frac * span
         new_span = min(max(self.ZOOM_MIN_SPAN, span / factor), self.duration)
         if new_span >= self.duration - 1e-6:
-            self.view_start, self.view_span = 0.0, 0.0
-            self.update()
+            self.reset_zoom()                 # 缩回整片 = 恢复跟随
             return
+        self._follow = False
         new_start = anchor - frac * new_span
         self.view_span = new_span
         self.view_start = min(max(0.0, new_start), max(0.0, self.duration - new_span))
@@ -387,6 +445,7 @@ class TimelineWidget(QWidget):
         start, span = self._view()
         if span >= self.duration - 1e-6:
             return
+        self._follow = False
         self.view_span = span
         self.view_start = min(max(0.0, start + seconds), max(0.0, self.duration - span))
         self.update()
@@ -591,6 +650,7 @@ class TimelineWidget(QWidget):
 
         self._paint_ruler(p, w, h)
         self._paint_playhead(p, w, h)
+        self._paint_time_badge(p)
 
     def _paint_name(self, p: QPainter, track: TimelineTrack,
                     y0: int, y1: int, active: bool) -> None:
@@ -897,25 +957,30 @@ class TimelineWidget(QWidget):
 
     # -------------------------------------------------- 鼠标
     def wheelEvent(self, event) -> None:  # noqa: N802
-        """Ctrl+滚轮：以光标下的时间为锚点放大/缩小；Shift+滚轮：左右平移。"""
+        """滚轮＝以光标为锚点缩放（按住 Ctrl 也一样）；Shift+滚轮 / 横向滚轮＝平移。
+
+        不再要求必须按住 Ctrl：多数人拿到时间轴的第一反应就是直接滚轮。
+        """
         if self.duration <= 0:
             return
-        dy = event.angleDelta().y()
+        delta = event.angleDelta()
+        mods = event.modifiers()
+        if delta.x() and not delta.y():               # 触控板横向滚动 = 平移
+            _start, span = self._view()
+            self._pan(delta.x() / 120.0 * span * 0.15)
+            event.accept()
+            return
+        dy = delta.y()
         if not dy:
             event.ignore()
             return
-        mods = event.modifiers()
-        if mods & Qt.KeyboardModifier.ControlModifier:
-            steps = dy / 120.0
-            self._zoom_at(int(event.position().x()), 1.25 ** steps)
-            event.accept()
-            return
         if mods & Qt.KeyboardModifier.ShiftModifier:
             _start, span = self._view()
-            self._pan(-dy / 120.0 * span * 0.15)
+            self._pan(-dy / 120.0 * span * 0.2)
             event.accept()
             return
-        event.ignore()                       # 没按修饰键：交给外层滚动，别把时间轴吃掉
+        self._zoom_at(int(event.position().x()), 1.35 ** (dy / 120.0))
+        event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         """双击段块＝放大到这一段；双击空白＝回到整片视野。"""
@@ -942,6 +1007,13 @@ class TimelineWidget(QWidget):
         y = int(event.position().y())
         row = self._row_at(y)
 
+        if event.button() == Qt.MouseButton.MiddleButton:
+            # 中键按住拖动 = 平移视野（放大后最顺手的挪法）
+            start, _span = self._view()
+            self._pan_drag = (x, start)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.RightButton:
             seg = self.segment_at(x, row)
             if seg is not None:
@@ -972,6 +1044,9 @@ class TimelineWidget(QWidget):
             self._drag = hit
             self.setCursor(Qt.CursorShape.SizeHorCursor)
             return
+        # 按住空白处拖动 = 拖着播放头走：先立刻定位一次，之后 move 里限流跟进
+        self._scrub = True
+        self._last_scrub_ms = 0.0              # 允许第一条 move 立刻发 seek
         self.seekRequested.emit(self._t(x))
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
@@ -992,6 +1067,17 @@ class TimelineWidget(QWidget):
             return
         x = int(event.position().x())
         y = int(event.position().y())
+        self._mouse = (x, y)                   # 徽标跟着光标走
+        if self._pan_drag is not None:
+            x0, start0 = self._pan_drag
+            _s, span = self._view()
+            px = max(1, self.width() - self._left() - 2 * self.PAD)
+            self._follow = False
+            self.view_span = span
+            self.view_start = min(max(0.0, start0 + (x0 - x) / px * span),
+                                  max(0.0, self.duration - span))
+            self.update()
+            return
         if self._drag is not None:
             t = self._t(x)
             if self._drag == "in":
@@ -1004,6 +1090,16 @@ class TimelineWidget(QWidget):
             self.update()
             self.markMoved.emit(self._drag, t)
             return
+        if self._scrub:
+            # 拖着播放头走：播放头和徽标立刻动（不卡），真正 seek 限流 160ms 一条
+            t = self._t(x)
+            self.playhead = t
+            now = time.monotonic() * 1000.0
+            if now - self._last_scrub_ms >= 160.0:
+                self._last_scrub_ms = now
+                self.seekRequested.emit(t)
+            self.update()
+            return
         self._hover_x = x
         if x < self._left():
             row = self._row_at(y)
@@ -1013,7 +1109,7 @@ class TimelineWidget(QWidget):
                 tip = f"{t.label}　点击切到这一路"
                 if t.sub:
                     tip += f"\n{t.sub}"
-                self.setToolTip(tip)
+                self._set_tip(tip)
             return
         row = self._row_at(y)
         track = self.tracks[row] if row is not None else self._cur()
@@ -1023,7 +1119,7 @@ class TimelineWidget(QWidget):
             tip = mark["tip"]
             if len(self.tracks) > 1:
                 tip = f"【{track.label}】\n{tip}"
-            self.setToolTip(tip)
+            self._set_tip(tip)
             return
         self.setCursor(Qt.CursorShape.SizeHorCursor if self._hit(x) is not None
                        else Qt.CursorShape.PointingHandCursor)
@@ -1031,14 +1127,74 @@ class TimelineWidget(QWidget):
         seg = self.segment_at(x, row)
         if seg is not None and row in (None, self.active):
             item = self.segments[seg]
-            self.setToolTip(
+            self._set_tip(
                 f"{prefix}第 {seg + 1} 段　{format_tc(item.start)} → {format_tc(item.end)}"
                 f"（{item.dur:.2f}s）\n点击选中这一段，按 Delete 从任务里撤掉；右键也有菜单")
             return
-        self.setToolTip(prefix + format_tc(self._t(x)))
+        self._set_tip("")                      # 悬停位置：时间直接画在徽标里，不再弹 tooltip
         super().mouseMoveEvent(event)
 
+    def _set_tip(self, text: str) -> None:
+        """setToolTip 只有内容真变了才调——每次 move 都设会让 Qt 反复弹 tooltip 窗口。"""
+        if text != self._tip:
+            self._tip = text
+            self.setToolTip(text)
+
+    def _badge_text(self, t: float) -> tuple[str, str]:
+        """悬停/拖动位置的两行时间：视频时间精确到 0.1s，画面内置时间到秒。"""
+        line1 = f"视频 {format_tc_short(t)}.{int(t * 10) % 10}"
+        line2 = ""
+        if self._clock is not None and getattr(self._clock, "ok", False):
+            line2 = f"画面 {self._clock.osd_text_at(t, with_date=False)}"
+        return line1, line2
+
+    def _paint_time_badge(self, p: QPainter) -> None:
+        """光标旁的小时间牌：拖动时也能看到正落在哪一秒（含内置时间）。"""
+        if self.duration <= 0 or self._mouse is None:
+            return
+        x, y = self._mouse
+        if x < self._left():
+            return
+        t = self.playhead if self._scrub else self._t(x)
+        line1, line2 = self._badge_text(t)
+        p.setFont(QFont("Consolas", 8))
+        fm = p.fontMetrics()
+        w1 = fm.horizontalAdvance(line1)
+        w2 = fm.horizontalAdvance(line2)
+        bw = max(w1, w2) + 14
+        bh = (fm.height() + 2) * (2 if line2 else 1) + 8
+        bx = min(max(self._left() + 2, x - bw // 2), self.width() - bw - 2)
+        by = y - bh - 10
+        if by < 2:
+            by = min(y + 12, self.height() - bh - 2)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(23, 27, 32, 235))
+        p.drawRoundedRect(QRectF(bx, by, bw, bh), 4, 4)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor("#4a525b"), 1))
+        p.drawRoundedRect(QRectF(bx + 0.5, by + 0.5, bw - 1, bh - 1), 4, 4)
+        p.setPen(QColor("#dfe6ee"))
+        ty = by + 4
+        p.drawText(QRect(bx + 7, ty, w1 + 4, fm.height()),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, line1)
+        if line2:
+            p.setPen(QColor("#ffd479"))
+            p.drawText(QRect(bx + 7, ty + fm.height() + 2, w2 + 4, fm.height()),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, line2)
+
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._pan_drag is not None:
+            self._pan_drag = None
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            event.accept()
+            return
+        if self._scrub:
+            self._scrub = False
+            # 松手时按最终位置补一次 seek：拖动中限流省掉的最后一跳在这里落定
+            self.seekRequested.emit(self._t(int(event.position().x())))
+            self.update()
+            event.accept()
+            return
         if self._drag is None:
             return
         name, value = self._drag, (self.mark_in if self._drag == "in"
@@ -1047,6 +1203,14 @@ class TimelineWidget(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         if value is not None:
             self.markReleased.emit(name, value)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        """光标离开：徽标消失、悬停提示清掉。"""
+        self._mouse = None
+        self._hover_x = None
+        self._set_tip("")
+        self.update()
+        super().leaveEvent(event)
 
 
 class _GrabSignals(QObject):
@@ -1200,6 +1364,7 @@ class VideoPlayer(QWidget):
         super().__init__(parent)
         self.path = ""
         self.rotation = 0
+        self.clock = None                     # ClockAnchor：进度条悬停时显示内置时间
         self._dragging = False
         self._want_first = False
         self._degraded = False
@@ -1233,7 +1398,7 @@ class VideoPlayer(QWidget):
         self.slider = MarkSlider()
         self.slider.setRange(0, 0)
         self.lbl_time = QLabel("00:00:00 / 00:00:00")
-        self.lbl_time.setMinimumWidth(176)
+        self.lbl_time.setMinimumWidth(240)
         self.lbl_time.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_time.setStyleSheet(
             "color:#c9ced4; font-family:'Cascadia Mono',Consolas,monospace;"
@@ -1269,6 +1434,7 @@ class VideoPlayer(QWidget):
         self.slider.sliderPressed.connect(self._on_press)
         self.slider.sliderMoved.connect(self._on_move)
         self.slider.sliderReleased.connect(self._on_release)
+        self.slider.hoverMoved.connect(self._on_hover)
         self.cmb_speed.currentIndexChanged.connect(self._on_speed)
         self.sld_vol.valueChanged.connect(self._on_volume)
 
@@ -1290,6 +1456,10 @@ class VideoPlayer(QWidget):
             self._disable_transport()
 
     # ---------------------------------------------------------------- 对外
+    def set_clock(self, anchor) -> None:
+        """传入 ClockAnchor：进度条悬停/拖动的时间标签才带上画面内置时间。"""
+        self.clock = anchor
+
     def open(self, path: str, fps: float = 25.0, rotation: int = 0) -> None:
         self.stop()
         self.path = path
@@ -1392,13 +1562,35 @@ class VideoPlayer(QWidget):
         self._dragging = True
 
     def _on_move(self, value: int) -> None:
+        self.lbl_time.setText(self._hover_text(value / 1000.0))
+
+    def _on_hover(self, seconds) -> None:
+        """悬停/拖动进度条：时间标签直接报出落点（视频时间 0.1s + 内置时间到秒）。"""
+        if seconds is None or self._dragging:
+            if not self._dragging:
+                self._reset_time_label()
+            return
+        self.lbl_time.setText(self._hover_text(seconds))
+
+    def _hover_text(self, seconds: float) -> str:
+        text = f"视频 {format_tc_short(max(0.0, seconds))}.{int(max(0.0, seconds) * 10) % 10}"
+        if self.clock is not None and getattr(self.clock, "ok", False):
+            text += f"｜画面 {self.clock.osd_text_at(seconds, with_date=False)}"
+        return text
+
+    def _reset_time_label(self) -> None:
+        if self.player is None:
+            self.lbl_time.setText("00:00:00 / 00:00:00")
+            return
+        total = self.player.duration() or 0
         self.lbl_time.setText(
-            f"{format_tc(value / 1000.0)} / {format_tc((self.player.duration() or 0) / 1000.0)}")
+            f"{format_tc(self.player.position() / 1000.0)} / {format_tc(total / 1000.0)}")
 
     def _on_release(self) -> None:
         self._dragging = False
         if self.player is not None:
             self.player.setPosition(self.slider.value())
+        self._reset_time_label()
 
     def _on_speed(self) -> None:
         if self.player is not None:

@@ -243,7 +243,7 @@ class MainWindow(QMainWindow):
         self._apply_settings()
         self._install_shortcuts()
         self.log("info", "就绪。添加视频后可预览切点，点「开始处理」一次完成切分与抽帧。")
-        self.log("info", "轨道：Ctrl+滚轮以光标处放大/缩小、Shift+滚轮平移、"
+        self.log("info", "轨道：滚轮直接缩放（光标处为锚点）、Shift+滚轮或中键拖动平移、"
                          "双击段块放大到该段、双击空白复原。")
 
     def _install_shortcuts(self) -> None:
@@ -469,6 +469,25 @@ class MainWindow(QMainWindow):
         self.timeline.segmentDeleteRequested.connect(self._on_segment_delete)
         self.timeline.segmentMenuRequested.connect(self._on_segment_menu)
         self.timeline.setMinimumHeight(96)
+        # 轨道视野控制：按钮给不熟悉快捷键的人，滚轮/拖动照样能用
+        zbar = QHBoxLayout()
+        zbar.setSpacing(6)
+        zhint = QLabel("滚轮缩放（光标处为锚点）｜Shift+滚轮 / 中键拖动平移｜双击段块放大到该段")
+        zhint.setObjectName("hint")
+        zbar.addWidget(zhint, 1)
+        self.btn_zoom_out = QPushButton("缩小")
+        self.btn_zoom_in = QPushButton("放大")
+        self.btn_zoom_fit = QPushButton("整片")
+        for b, tip in ((self.btn_zoom_out, "缩小一档（视野中心为锚点）"),
+                       (self.btn_zoom_in, "放大一档（视野中心为锚点）"),
+                       (self.btn_zoom_fit, "回到整片视野，并恢复播放头跟随")):
+            b.setFixedSize(52, 24)
+            b.setToolTip(tip)
+            zbar.addWidget(b)
+        self.btn_zoom_out.clicked.connect(lambda: self.timeline.zoom_step(-1))
+        self.btn_zoom_in.clicked.connect(lambda: self.timeline.zoom_step(1))
+        self.btn_zoom_fit.clicked.connect(self.timeline.reset_zoom)
+        lp.addLayout(zbar)
         lp.addWidget(self.timeline)
 
         self.btn_set_in.clicked.connect(lambda: self.set_mark("in"))
@@ -1069,6 +1088,8 @@ class MainWindow(QMainWindow):
             return
         self.cur_path = path
         self.cur_clock = None
+        self.timeline.set_clock(None)          # 换片子先把徽标里的内置时间撤掉
+        self.vplayer.set_clock(None)
         self.btn_jumps.setEnabled(True)
         self.btn_defects.setEnabled(True)
         self.lbl_jumps.setText("画面时钟跳变：正在检测…")
@@ -1422,6 +1443,8 @@ class MainWindow(QMainWindow):
         if path != self.cur_path or not self.clock_mode():
             return
         self.cur_clock = anchor
+        self.timeline.set_clock(anchor if anchor.ok else None)
+        self.vplayer.set_clock(anchor if anchor.ok else None)
         if not anchor.ok:
             self._track_data.setdefault(path, {})["jumps"] = []
             self.lbl_clock.setText(
@@ -1721,7 +1744,7 @@ class MainWindow(QMainWindow):
     def seek_preview(self, seconds: float) -> None:
         if not allow_run("seek_preview"):
             return
-        self.timeline.set_playhead(seconds)
+        self.timeline.set_playhead(seconds, follow=True)   # 主动定位才接管视野
         if self.cur_path:
             self.vplayer.seek(seconds)
 

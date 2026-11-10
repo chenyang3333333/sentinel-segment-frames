@@ -14,6 +14,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication                      # noqa: E402
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt         # noqa: E402
+from PyQt6.QtGui import QMouseEvent, QWheelEvent             # noqa: E402
 
 from src.ui.widgets import TimelineTrack, TimelineWidget      # noqa: E402
 
@@ -86,12 +88,62 @@ class TimelineZoomTest(unittest.TestCase):
         self.w.reset_zoom()
         self.assertEqual(self.w._view(), (0.0, DUR))
 
-    def test_playhead_follows_when_out_of_view(self):
+    def test_playhead_does_not_steal_view_after_manual_zoom(self):
+        """放大到某段后，播放回调不能再把视野拽回播放头（否则"归到片段"等于没用）。"""
         self.w.zoom_to(*SEG)
-        self.w.set_playhead(450.0)           # 远远在视野之外
+        start, span = self.w._view()
+        self.w.set_playhead(450.0)           # 播放头远远在视野之外
+        self.assertEqual(self.w._view(), (start, span))
+
+    def test_explicit_seek_takes_view_back(self):
+        """用户主动定位（点时间轴/缩略图）才重新接管视野。"""
+        self.w.zoom_to(*SEG)
+        self.w.set_playhead(450.0, follow=True)
         start, span = self.w._view()
         self.assertLessEqual(start, 450.0)
         self.assertGreaterEqual(start + span, 450.0)
+
+    def test_reset_zoom_restores_follow(self):
+        self.w.zoom_to(*SEG)
+        self.w.reset_zoom()
+        self.w.zoom_to(*SEG)
+        self.w.reset_zoom()
+        self.w.zoom_step(1)                  # 按钮放大也算手动操作
+        start, _span = self.w._view()
+        self.w.set_playhead(450.0)
+        self.assertEqual(self.w._view()[0], start)
+        self.w.reset_zoom()
+        self.assertFalse(self.w.zoomed())
+
+    def test_plain_wheel_zooms_without_ctrl(self):
+        """直接滚轮就能缩放，不必先想到按 Ctrl。"""
+        x = 500
+        before = self.w._t(x)
+        for _ in range(3):
+            ev = QWheelEvent(QPointF(x, 30), QPointF(x, 30), QPoint(0, 0), QPoint(0, 120),
+                             Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                             Qt.ScrollPhase.NoScrollPhase, False)
+            QApplication.sendEvent(self.w, ev)
+            self.app.processEvents()
+        self.assertTrue(self.w.zoomed())
+        self.assertAlmostEqual(self.w._t(x), before, delta=0.4)
+
+    def test_middle_drag_pans_view(self):
+        self.w.zoom_to(*SEG)
+        start, span = self.w._view()
+        for typ, x in ((QEvent.Type.MouseButtonPress, 500),
+                       (QEvent.Type.MouseMove, 380),
+                       (QEvent.Type.MouseButtonRelease, 380)):
+            ev = QMouseEvent(typ, QPointF(x, 40), Qt.MouseButton.MiddleButton,
+                             Qt.MouseButton.MiddleButton if typ != QEvent.Type.MouseButtonRelease
+                             else Qt.MouseButton.NoButton,
+                             Qt.KeyboardModifier.NoModifier)
+            QApplication.sendEvent(self.w, ev)
+            self.app.processEvents()
+        new_start, new_span = self.w._view()
+        self.assertAlmostEqual(new_span, span, places=6)
+        self.assertGreater(new_start, start)         # 往左拖 = 视野往右挪
+        self.assertIsNone(self.w._pan_drag)
 
     def test_x_and_t_roundtrip_in_view(self):
         self.w.zoom_to(*SEG)
@@ -113,6 +165,58 @@ class TimelineZoomTest(unittest.TestCase):
             c = img.pixelColor(x, y)
             warm = c.red() > 90 and c.red() - c.green() > 35 and c.red() - c.blue() > 25
             self.assertFalse(warm, f"视野边缘出现了假跳变标记：x={x} {c.getRgb()}")
+
+    # ---------------------------------------------- 悬停时间徽标 + 拖动跟手
+    def test_badge_text_video_and_osd(self):
+        """徽标文本：视频时间 0.1s 一位小数，有画面时钟时多一行内置时间到秒。"""
+        from src.clock import ClockAnchor
+        import datetime
+        day0 = datetime.datetime(2026, 11, 8, 18, 3, 18).timestamp()
+        anchor = ClockAnchor(ok=True, offset=day0, scanned=True)
+        self.w.set_clock(anchor)
+        line1, line2 = self.w._badge_text(125.4)
+        self.assertEqual(line1, "视频 00:02:05.4")
+        self.assertEqual(line2, "画面 18:05:23")
+        # 没有时钟（或未读成功）就不该胡编内置时间
+        self.w.set_clock(None)
+        _l1, line2 = self.w._badge_text(125.4)
+        self.assertEqual(line2, "")
+
+    def test_tooltip_only_updates_on_change(self):
+        """拖动卡顿主因：每次 move 都 setToolTip 会让 Qt 反复弹窗。内容没变就别调。"""
+        self.w._set_tip("abc")
+        self.w._set_tip("abc")               # 第二次内容相同，不应覆盖缓存
+        self.assertEqual(self.w._tip, "abc")
+
+    def test_scrub_moves_playhead_and_throttles_seek(self):
+        """按住空白拖动 = 播放头跟着走，seek 限流（160ms 一条），松手补一次。"""
+        seeks: list[float] = []
+        self.w.seekRequested.connect(seeks.append)
+        # 在空白处按下（不在段上、不在标记手上）
+        x = self.w._left() + self.w.PAD + 5
+        y = sum(self.w._rows()[0]) // 2
+        press = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(x, y),
+                            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                            Qt.KeyboardModifier.NoModifier)
+        self.w.mousePressEvent(press)
+        self.assertTrue(self.w._scrub)
+        self.assertEqual(len(seeks), 1)      # 按下立刻定位一次
+        for i in range(5):                   # 连续 move：即使时间变了，160ms 内只发一次
+            if i:                            # 第一次 move 距按下已超过限流窗口，该发
+                self.w._last_scrub_ms = __import__("time").monotonic() * 1000.0
+            mv = QMouseEvent(QEvent.Type.MouseMove, QPointF(x + 60, y),
+                             Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                             Qt.KeyboardModifier.NoModifier)
+            self.w.mouseMoveEvent(mv)
+            x += 60
+        self.assertEqual(len(seeks), 2)      # 限流：5 次 move 只多 1 条
+        self.assertAlmostEqual(self.w.playhead, self.w._t(x), delta=1e-6)
+        rel = QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(x, y),
+                          Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                          Qt.KeyboardModifier.NoModifier)
+        self.w.mouseReleaseEvent(rel)
+        self.assertFalse(self.w._scrub)
+        self.assertEqual(len(seeks), 3)      # 松手补最后一次
 
 
 if __name__ == "__main__":
