@@ -298,6 +298,8 @@ class TimelineWidget(QWidget):
         self.playhead = max(0.0, min(seconds, self.duration or seconds))
         self.update()
 
+    ROW_GAP = 7                              # 多轨时轨道之间的空隙：留够才不会看成一整条
+
     def _want_height(self) -> int:
         n = len(self.tracks)
         return 96 if n <= 1 else 26 + 46 * n
@@ -319,14 +321,19 @@ class TimelineWidget(QWidget):
         return max(0.0, min(self.duration, (x - left - self.PAD) / span * self.duration))
 
     def _rows(self) -> list[tuple[int, int]]:
-        """每条轨道的上下边界。顶部留刻度，底部留秒数标签。"""
+        """每条轨道的上下边界。顶部留刻度，底部留秒数标签。
+
+        轨道之间留 ROW_GAP 的缝：四路各自都有跳变时，色带贴着画会连成一条
+        贯穿所有轨道的大竖线，看不出标的是哪一路。
+        """
         top = 24 if len(self.tracks) <= 1 else 20
         bottom = self.height() - 18
         n = max(1, len(self.tracks))
         if n == 1:
             return [(top, bottom)]
+        gap = self.ROW_GAP if n > 1 else 0
         th = max(12.0, (bottom - top) / n)
-        return [(int(top + i * th), int(top + (i + 1) * th) - 3)
+        return [(int(top + i * th), int(top + (i + 1) * th) - gap)
                 for i in range(n)]
 
     def _row_at(self, y: int) -> int | None:
@@ -479,7 +486,8 @@ class TimelineWidget(QWidget):
             if multi:
                 self._paint_name(p, track, y0, y1, active)
             p.save()
-            p.setClipRect(QRect(left, y0 - 6, w - left, y1 - y0 + 10))
+            # 严格裁进本轨道：标记只在自己那一条里画，绝不越界盖到邻轨
+            p.setClipRect(QRect(left, y0, w - left, max(1, y1 - y0 + 1)))
             self._paint_track_body(p, track, y0, y1, active)
             p.restore()
 
@@ -592,19 +600,19 @@ class TimelineWidget(QWidget):
                 p.setBrush(QColor(self.DEFECT))
                 p.setOpacity(0.42 if active else 0.28)
                 for a, b in runs:
-                    p.drawRect(QRect(a, top, b - a + 1, bottom - top))
+                    p.drawRect(QRect(a, top + 1, b - a + 1, max(1, bottom - top - 1)))
                 p.setOpacity(1.0)
                 p.setPen(QPen(QColor(192, 123, 255, 210 if active else 140), 1))
                 for a, b in runs:
-                    p.drawLine(a, top, a, bottom)
-                    p.drawLine(b, top, b, bottom)
+                    p.drawLine(a, top + 1, a, bottom)
+                    p.drawLine(b, top + 1, b, bottom)
             if ticks:
                 tail = bottom - max(7, (bottom - top) // 3)
                 p.setPen(QPen(QColor(192, 123, 255, 165 if active else 110), 1))
                 for x in ticks:
                     p.drawLine(x, tail, x, bottom)
 
-        # 画面时钟跳变：9px 竖带 + 虚线；标签只给当前轨道，免得四条轨道都在写字
+        # 画面时钟跳变：本轨道内的 9px 竖带 + 虚线；标签只给当前轨道，免得四条都在写字
         if track.marks:
             mark_x = [self._x(v) for v in (self.mark_in, self.mark_out)
                       if v is not None] if active else []
@@ -620,16 +628,25 @@ class TimelineWidget(QWidget):
                 if m["span"] > 0:
                     right = max(right, self._x(m["pts"] + m["span"]))
                 if m["kind"] == "jump":
+                    # 色带只在本轨内画（上下各缩 2px）：四路同一处跳变时，四条带子
+                    # 各自独立，不会被看成一整条贯穿全屏的长竖线
+                    multi = len(self.tracks) > 1
+                    inset = 2 if multi else 1
+                    rect = QRectF(left, top + inset, max(1.0, right - left),
+                                  max(2.0, bottom - top - 2 * inset))
                     fill = QColor(m["color"])
                     fill.setAlpha(m["alpha"] if active else 40)
-                    p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(fill)
-                    p.drawRect(QRect(left, top, max(1, right - left), bottom - top))
-                    p.setBrush(Qt.BrushStyle.NoBrush)
-                    p.setPen(QPen(m["color"], 1,
-                                  Qt.PenStyle.DashLine if m["dash"]
-                                  else Qt.PenStyle.SolidLine))
-                    p.drawLine(x, top - 3, x, bottom + 1)
+                    p.setPen(QPen(QColor(m["color"]), 1) if multi
+                             else Qt.PenStyle.NoPen)
+                    p.drawRoundedRect(rect, 2, 2)
+                    if not multi:
+                        # 单轨：再用一条虚线挂到刻度上，方便对准位置
+                        p.setBrush(Qt.BrushStyle.NoBrush)
+                        p.setPen(QPen(m["color"], 1,
+                                      Qt.PenStyle.DashLine if m["dash"]
+                                      else Qt.PenStyle.SolidLine))
+                        p.drawLine(x, top + inset, x, bottom - inset)
                 text = m["text"] if active else ""
                 if not text:
                     continue
@@ -657,7 +674,7 @@ class TimelineWidget(QWidget):
         if track.segments and active:
             p.setPen(QPen(QColor("#ff7a66"), 1))
             for seg in track.segments[1:]:
-                p.drawLine(self._x(seg.start), top - 3, self._x(seg.start), bottom)
+                p.drawLine(self._x(seg.start), top + 1, self._x(seg.start), bottom)
 
         # 关键帧刻度（按像素列抽稀）
         if track.keyframes and active:
@@ -677,7 +694,7 @@ class TimelineWidget(QWidget):
             p.setPen(QPen(QColor(255, 176, 32, 90), 1, Qt.PenStyle.DashLine))
             for v in (self.mark_in, self.mark_out):
                 if v is not None:
-                    p.drawLine(self._x(v), top, self._x(v), bottom)
+                    p.drawLine(self._x(v), top + 1, self._x(v), bottom)
 
     def _paint_marks(self, p: QPainter, top: int, bottom: int) -> None:
         """当前轨道的起止标记：区间淡黄底 + 两条实线 + 「起」「止」方块。"""
