@@ -70,6 +70,8 @@ class JobWorker(QThread):
         self._pause.set()                        # set 表示允许继续
         self._lock = threading.Lock()
         self.current_proc = None
+        self.rescued_total = 0                   # 兜底取到的张数（全批次）
+        self.failed_frames = 0                   # 三层重试 + 兜底后仍失败的张数
 
     # ---------- 控制 ----------
     def pause(self) -> None:
@@ -178,6 +180,16 @@ class JobWorker(QThread):
             msg = f"完成 {ok_count} 个文件" + (f"，失败 {fail_count} 个" if fail_count else "")
             if len(jobs) > 1:
                 msg += f"（{len(jobs)} 个任务）"
+            if self.rescued_total or self.failed_frames:
+                parts = []
+                if self.rescued_total:
+                    parts.append(f"{self.rescued_total} 张是兜底取到的"
+                                 f"（邻近帧或段文件，见各段 _index.csv 备注列）")
+                if self.failed_frames:
+                    parts.append(f"{self.failed_frames} 张重试后仍失败（见 _failures.csv）")
+                tip = "抽帧提示：" + "，".join(parts)
+                self.log_signal.emit("error" if self.failed_frames else "warn", tip)
+                msg += "｜" + tip
             self.finished_all.emit(fail_count == 0, msg)
         except Exception as exc:  # noqa: BLE001
             self.finished_all.emit(False, f"任务异常：{exc}")
@@ -919,6 +931,7 @@ class JobWorker(QThread):
                 fps=info.fps_float, mode=s.sampling_mode, quantity=arg,
                 ext=ext, retries=s.frame_retries,
                 dense_threshold=s.dense_threshold,
+                alt_source=seg_path,
                 on_note=lambda msg: self.log_signal.emit("info", msg),
             )
             status = "partial" if res.failures else "done"
@@ -929,7 +942,15 @@ class JobWorker(QThread):
                 self.frames_done.emit(row, seg.idx, [p for p, _ in res.items])
                 self.log_signal.emit("info", f"段 {seg.idx:04d} 抽帧 {len(res)} 张"
                                               f"{'（密集）' if res.strategy == 'dense' else ''}")
+            if res.rescued:
+                self.rescued_total += len(res.rescued)
+                pts = "、".join(f"#{r['idx']}（{r['note']}）" for r in res.rescued[:6])
+                more = "…" if len(res.rescued) > 6 else ""
+                self.log_signal.emit(
+                    "warn", f"段 {seg.idx:04d} 有 {len(res.rescued)} 张是兜底取到的："
+                            f"{pts}{more}；明细见 _index.csv 的「备注」列")
             if res.failures:
+                self.failed_frames += len(res.failures)
                 self.log_signal.emit(
                     "warn", f"段 {seg.idx:04d} 有 {len(res.failures)} 张没抽出来，"
                             f"清单见 {DIR_FRAMES}\\seg_{seg.idx:04d}\\_failures.csv")

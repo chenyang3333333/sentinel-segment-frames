@@ -33,7 +33,7 @@ class Settings:
     quality_pct: int = 92                 # 图片质量 1~100，越大越清晰（内部换算 -q:v）
     image_format: str = "jpg"             # jpg | png
     dense_threshold: int = 240            # 单段张数超过该值时改用密集采样
-    frame_retries: int = 1                # 单张失败重试次数
+    frame_retries: int = 2                # 单张失败同参数重试次数（之后还有换 seek 口径与邻近帧/段文件兜底）
     scale_long: int = 0                   # 长边缩放像素，0 表示原始尺寸
     # 输出
     output_root: str = ""                 # 空表示 <程序目录>\output

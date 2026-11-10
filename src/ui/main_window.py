@@ -736,7 +736,8 @@ class MainWindow(QMainWindow):
         self.sp_retries.setRange(0, 3)
         self.sp_retries.setValue(1)
         self.sp_retries.setSuffix(" 次")
-        self.sp_retries.setToolTip("单张抽不出来时同参数再试几次，仍失败就记进 _failures.csv")
+        self.sp_retries.setToolTip("单张抽不出来时同参数再试几次；之后还会自动换两种取帧方式，"
+                                   "再不行就用邻近帧或段文件补上（备注写进 _index.csv）")
         row_r.addWidget(self.sp_retries)
         row_r.addStretch(1)
         g.addLayout(row_r, 7, 1)

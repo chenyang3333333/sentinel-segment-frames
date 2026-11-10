@@ -29,10 +29,11 @@ _MAX_WORKERS = 4
 
 @dataclass
 class ExtractResult:
-    """一段的抽帧结果：成功的图、失败的点、用的策略。"""
+    """一段的抽帧结果：成功的图、失败的点、兜底替代的记录、用的策略。"""
     items: list[tuple[str, float]] = field(default_factory=list)
     failures: list[dict] = field(default_factory=list)
     strategy: str = "sparse"
+    rescued: list[dict] = field(default_factory=list)   # 兜底取到的点（非原定点）
 
     def __len__(self) -> int:
         return len(self.items)
@@ -76,12 +77,22 @@ def _wallclock(base: str, seconds: float) -> str:
     return ""
 
 
-def grab_frame(source: str, abs_seconds: float, out_path: str, quality: int = 2,
-               scale: str | None = None, log_path: str | None = None,
-               retries: int = 0) -> tuple[bool, str]:
-    """从源视频精确取某绝对时间的一帧。返回 (是否成功, 失败原因)。"""
-    ext = os.path.splitext(out_path)[1].lower()
-    args = ["-ss", f"{max(0.0, abs_seconds):.6f}", "-i", source, "-frames:v", "1"]
+def _seek_args(source: str, abs_seconds: float, out_path: str, quality: int,
+               scale: str | None, ext: str, variant: str) -> list[str]:
+    """三种 seek 口径，逐级放宽：正常 → 输入后 seek → 双段 seek。
+
+    「-ss 前置」最快且帧精确，但当关键帧索引异常、或目标点紧贴文件尾时可能
+    一张都出不来；后两种更宽容（要完全解码到目标帧），作为兜底只在失败时用。
+    """
+    sec = max(0.0, abs_seconds)
+    if variant == "accurate":
+        args = ["-i", source, "-ss", f"{sec:.6f}", "-frames:v", "1"]
+    elif variant == "double":
+        head = max(0.0, sec - 1.0)
+        args = ["-ss", f"{head:.6f}", "-i", source, "-ss", f"{sec - head:.6f}",
+                "-frames:v", "1"]
+    else:
+        args = ["-ss", f"{sec:.6f}", "-i", source, "-frames:v", "1"]
     if scale:
         args += ["-vf", scale]
     if ext == ".png":
@@ -89,22 +100,65 @@ def grab_frame(source: str, abs_seconds: float, out_path: str, quality: int = 2,
     else:
         args += ["-q:v", str(quality), "-pix_fmt", "yuvj420p"]
     args.append(out_path)
+    return args
 
+
+def _unlink(path: str) -> None:
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def grab_frame(source: str, abs_seconds: float, out_path: str, quality: int = 2,
+               scale: str | None = None, log_path: str | None = None,
+               retries: int = 0) -> tuple[bool, str]:
+    """从源视频精确取某绝对时间的一帧。返回 (是否成功, 失败原因)。
+
+    失败不是直接放弃：先按同一命令重试 `retries` 次（瞬时 IO 故障），
+    再换两种 seek 口径各试一次（索引异常 / 贴片尾）。三层都失败才算失败。
+    """
+    ext = os.path.splitext(out_path)[1].lower()
     err = ""
-    for attempt in range(max(0, retries) + 1):
-        try:
-            rc, err = run_ffmpeg(args, log_path=log_path)
-        except Exception as exc:  # noqa: BLE001
-            rc, err = -1, str(exc)
-        if rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-            return True, ""
-        if attempt < retries:
-            try:                              # 半截文件先删掉，免得下次被当成成功
-                if os.path.exists(out_path):
-                    os.remove(out_path)
-            except OSError:
-                pass
+    rc = -1
+    for i, variant in enumerate(("fast", "accurate", "double")):
+        tries = max(0, retries) + 1 if i == 0 else 1
+        args = _seek_args(source, abs_seconds, out_path, quality, scale, ext, variant)
+        for _ in range(tries):
+            try:
+                rc, err = run_ffmpeg(args, log_path=log_path)
+            except Exception as exc:  # noqa: BLE001
+                rc, err = -1, str(exc)
+            if rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                return True, ""
+            _unlink(out_path)                 # 半截文件，免得被当成成功
     return False, (err.strip().splitlines()[-1] if err.strip() else f"ffmpeg 退出码 {rc}")
+
+
+def _rescue_frame(source: str, abs_sec: float, out_path: str, seg: Segment,
+                  quality: int, scale: str | None, log_path: str | None,
+                  fps: float, alt_source: str = "") -> tuple[bool, str]:
+    """三层 seek 都失败后的兜底：先取邻近帧，再从已切好的段文件取。
+
+    返回 (是否成功, 备注)。备注写进 _index.csv，标明这一张不是原定点。
+    """
+    frame = 1.0 / fps if fps > 0 else 0.04
+    for k in (-1, 1, -2, 2):
+        cand = abs_sec + k * frame
+        if cand < seg.start - 1e-6 or cand >= seg.end:
+            continue                          # 不跨出本段，免得抽到别段的内容
+        if grab_frame(source, cand, out_path, quality, scale, log_path, 0)[0]:
+            return True, f"邻近帧替代 {k * frame * 1000:+.0f}ms"
+    if alt_source and os.path.isfile(alt_source):
+        for base in (seg.start, seg.ts_base):
+            off = abs_sec - base
+            if off < 0:
+                continue
+            if grab_frame(alt_source, off, out_path, quality, scale, log_path, 0)[0]:
+                return True, "段文件替代"
+    return False, ""
+
 
 
 def _offsets(mode: str, value: float, seg: Segment, fps: float,
@@ -286,14 +340,15 @@ def _gate_dense(dense: dict, seqs: list[int], offs: list[float], source: str,
 
 
 def _rows_for(items: list[tuple[str, float]], seqs: list[int], seg: Segment,
-              base_wallclock: str) -> list[list]:
+              base_wallclock: str, notes: list[str] | None = None) -> list[list]:
     rows = []
     for k, (path, abs_sec) in enumerate(items):
         offset = abs_sec - seg.start
         rows.append([os.path.basename(path), seqs[k] if k < len(seqs) else 0,
                      f"{offset:.3f}", f"{abs_sec:.3f}",
                      _wallclock(base_wallclock, abs_sec), format_tc(abs_sec),
-                     format_tc(seg.ts_base + offset)])
+                     format_tc(seg.ts_base + offset),
+                     notes[k] if notes and k < len(notes) else ""])
     return rows
 
 
@@ -303,7 +358,7 @@ def _write_index(frames_dir: str, rows: list[list]) -> None:
                   encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
             w.writerow(["文件名", "序号", "段内偏移(s)", "绝对时间(s)", "墙钟时间",
-                        "绝对时码", "画面时码"])
+                        "绝对时码", "画面时码", "备注"])
             w.writerows(rows)
     except OSError:
         pass
@@ -319,8 +374,13 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
                     quantity: float | None = None, ext: str = ".jpg",
                     retries: int = 1, workers: int = _MAX_WORKERS,
                     dense_threshold: int = 240,
+                    alt_source: str = "",
                     on_note=None) -> ExtractResult:
-    """抽一段的帧，返回 ExtractResult（含失败清单），并写 _index.csv。"""
+    """抽一段的帧，返回 ExtractResult（含失败清单），并写 _index.csv。
+
+    alt_source 传本段已切好的段文件路径：源视频某张抽不出来时，退回段文件取，
+    保证张数与画面都不缺（备注列会标明这一张来自段文件）。
+    """
     value = float(interval if quantity is None else quantity)
     ext = ext if ext.startswith(".") else f".{ext}"
     if value <= 0 and mode != "count":
@@ -361,6 +421,8 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
     results: list[tuple[str, float]] = []
     seq_by_path = {p: seq for seq, _, p in jobs}
     failures: list[dict] = []
+    rescued: list[dict] = []
+    note_by_path: dict[str, str] = {}
     lock = threading.Lock()
 
     def _one(job):
@@ -369,19 +431,30 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
             return None
         seq, abs_sec, path = job
         ok, err = grab_frame(source, abs_sec, path, quality, scale, log_path, retries)
+        note = ""
+        if not ok:
+            ok, note = _rescue_frame(source, abs_sec, path, seg, quality, scale,
+                                     log_path, fps, alt_source)
         with lock:
             done += 1
             if on_progress:
                 on_progress(done / max(1, len(jobs)))
-        return (ok, path, abs_sec, seq, err)
+        return (ok, path, abs_sec, seq, err, note)
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         for item in pool.map(_one, jobs):
             if not item:
                 continue
-            ok, path, abs_sec, seq, err = item
+            ok, path, abs_sec, seq, err, note = item
             if ok:
                 results.append((path, abs_sec))
+                if note:
+                    note_by_path[path] = note
+                    rescued.append({
+                        "idx": seq, "offset": abs_sec - seg.start, "abs": abs_sec,
+                        "clock": format_tc(seg.ts_base + (abs_sec - seg.start)),
+                        "note": note,
+                    })
             else:
                 failures.append({
                     "idx": seq, "offset": abs_sec - seg.start, "abs": abs_sec,
@@ -390,13 +463,15 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
 
     results.sort(key=lambda x: x[1])
     failures.sort(key=lambda r: r["idx"])
+    rescued.sort(key=lambda r: r["idx"])
     rows = []
     for path, abs_sec in results:
         offset = abs_sec - seg.start
         rows.append([os.path.basename(path), seq_by_path.get(path, 0), f"{offset:.3f}",
                      f"{abs_sec:.3f}", _wallclock(base_wallclock, abs_sec),
-                     format_tc(abs_sec), format_tc(seg.ts_base + offset)])
+                     format_tc(abs_sec), format_tc(seg.ts_base + offset),
+                     note_by_path.get(path, "")])
     _write_index(frames_dir, rows)
     if failures:
         _write_failures(os.path.join(frames_dir, "_failures.csv"), failures)
-    return ExtractResult(results, failures, "sparse")
+    return ExtractResult(results, failures, "sparse", rescued)
