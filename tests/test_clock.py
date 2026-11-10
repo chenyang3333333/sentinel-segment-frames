@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.clock import ClockAnchor, clock_ranges_to_pts  # noqa: E402
+from src.clock import ClockAnchor, clock_ranges_to_pts, find_pts_for_epoch  # noqa: E402
 from src.extractor import interval_count  # noqa: E402
 from src.planner import plan_ranges  # noqa: E402
 from src.timecode import parse_clock_value  # noqa: E402
@@ -114,6 +114,52 @@ class TestClockRanges(unittest.TestCase):
             [(_hms(18, 3, 30.4), _hms(18, 3, 39.6))], a, 60.0, FPS)
         self.assertEqual(pairs, [(_hms(18, 3, 30), _hms(18, 3, 40))])
         self.assertEqual(len(pts), len(pairs))
+
+
+class TestFindPtsForEpoch(unittest.TestCase):
+    """按画面时间逐帧落点：连续、跳时、丢帧三种情况。"""
+
+    def _probe(self, jump_at=None, jump=0.0):
+        """probe(pts) 返回该帧画面显示的整秒（OSD 只有秒精度）。"""
+        def probe(pts):
+            if pts is None:
+                return None
+            offset = jump if (jump_at is not None and pts >= jump_at) else 0.0
+            return float(int(DAY0 + pts + offset))
+        return probe
+
+    def test_continuous(self):
+        got = find_pts_for_epoch("", DAY0 + 10.0, 10.0, 60.0, FPS,
+                                 probe=self._probe())
+        self.assertAlmostEqual(got, 10.0, places=3)
+
+    def test_guess_off_by_seconds(self):
+        """估算值差几秒也能收敛回目标那一帧。"""
+        got = find_pts_for_epoch("", DAY0 + 10.0, 16.0, 60.0, FPS,
+                                 probe=self._probe())
+        self.assertAlmostEqual(got, 10.0, places=3)
+
+    def test_clock_jump_forward(self):
+        """第 20 秒处画面时钟猛跳 +100 秒，落点仍在跳变处而不是线性位置。"""
+        got = find_pts_for_epoch("", DAY0 + 50.0, 50.0, 60.0, FPS,
+                                 probe=self._probe(jump_at=20.0, jump=100.0))
+        self.assertAlmostEqual(got, 20.0, places=3)
+
+    def test_beyond_end(self):
+        got = find_pts_for_epoch("", DAY0 + 999.0, 30.0, 60.0, FPS,
+                                 probe=self._probe())
+        self.assertIsNone(got)
+
+    def test_returns_real_frame_pts(self):
+        """VFR 素材：返回抽到的那一帧的真实 pts，而不是估算值。"""
+        def probe(pts):
+            real = round(pts * FPS + 1) / FPS        # 模拟抽帧落在下一帧
+            return real, float(int(DAY0 + real))
+
+        got = find_pts_for_epoch("", DAY0 + 10.0, 10.0, 60.0, FPS, probe=probe)
+        self.assertIsNotNone(got)
+        self.assertGreaterEqual(got + 1e-6, 10.0)
+        self.assertLess(got, 10.0 + 2.0 / FPS)
 
 
 class TestParseClockValue(unittest.TestCase):

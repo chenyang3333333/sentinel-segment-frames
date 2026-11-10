@@ -12,7 +12,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from . import sampling
 from .config import Settings, params_fingerprint, sampling_arg
-from .clock import clock_ranges_to_pts, clock_stamp, read_clock
+from .clock import clock_ranges_to_pts, clock_stamp, find_pts_for_epoch, read_clock
 from .extractor import extract_segment
 from .manifest import (DIR_FRAMES, DIR_LOGS, DIR_ORIGIN, DIR_SEGMENTS, RunState,
                        SegmentRow, build_plan_id, build_seg_name, camera_tag,
@@ -27,6 +27,13 @@ from .probe import keyframe_stats, list_keyframes, probe_media, verify_segment
 from .quality import pct_to_qv
 from .segmenter import container_for, run_segment, tail_error
 from .timecode import format_clock, parse_clock_ranges, safe_name
+
+
+def _is_disk_full(text: str) -> bool:
+    """识别 ffmpeg / 系统的「磁盘写满」错误，给出人话提示。"""
+    low = (text or "").lower()
+    return ("no space left" in low or "errno 28" in low or "winerror 112" in low
+            or "not enough space" in low or "磁盘空间不足" in (text or ""))
 
 
 class JobWorker(QThread):
@@ -104,8 +111,11 @@ class JobWorker(QThread):
                 return
             free = free_gb(self.batch_dir)
             if 0 <= free < 2.0:
-                self.log_signal.emit("warn", f"输出所在磁盘只剩 {free:.1f}GB，"
-                                             f"抽帧与镜像原视频可能写不下")
+                msg = (f"输出盘空间不足：当前只剩 {free:.1f}GB。切段、镜像原视频与抽帧图都要写在"
+                       f"「{self.batch_dir}」，请把输出目录换到空间充足的磁盘（如 E:\\输出）后重试")
+                self.log_signal.emit("error", msg)
+                self.finished_all.emit(False, msg)
+                return
             jobs = self.jobs or [{"ranges": "", "master": self.master, "label": ""}]
             total = max(1, len(jobs) * len(self.files))
             done = 0
@@ -156,9 +166,13 @@ class JobWorker(QThread):
                         ok_count += 1
                     except Exception as exc:  # noqa: BLE001
                         fail_count += 1
-                        self.log_signal.emit("error", f"{os.path.basename(path)}：{exc}")
-                        self.log_signal.emit("error", traceback.format_exc(limit=3))
-                        self.file_done.emit(row, False, str(exc))
+                        msg = str(exc)
+                        if _is_disk_full(msg) and "磁盘" not in msg:
+                            msg = f"磁盘已满，写入失败：{msg}。请更换输出目录或清理磁盘后重跑"
+                        self.log_signal.emit("error", f"{os.path.basename(path)}：{msg}")
+                        if not _is_disk_full(msg):
+                            self.log_signal.emit("error", traceback.format_exc(limit=3))
+                        self.file_done.emit(row, False, msg)
                     done += 1
                     self.overall.emit(done, total, 1.0)
             self._write_mapping()
@@ -294,6 +308,11 @@ class JobWorker(QThread):
                     self.log_signal.emit(level, note)
                 if not ranges:
                     raise RuntimeError("时间段全部落在视频画面时间范围之外，请核对输入时间")
+                # 录像机中途对时（OSD 跳时）或码流丢帧时，线性锚点会整体偏掉：
+                # 在画面里逐帧找「目标秒」的真实位置，再切
+                if s.land_frames:
+                    ranges, _n = self._land_ranges(
+                        path, info, clock_anchor, clock_day0, ranges, clock_pairs, "")
             else:
                 ranges = parse_ranges(ranges_text or s.custom_ranges)
             segs, stats = plan_ranges(ranges, keys, info.duration, info.fps_float,
@@ -318,6 +337,8 @@ class JobWorker(QThread):
 
         if not segs:
             raise RuntimeError("没有可切分的段，请检查时间段/段长设置")
+        # 写盘前先算账：原视频镜像 + 段文件 + 抽帧图，空间不够就别开跑
+        self._ensure_space(info, segs, job_dir, path)
         # 主镜头定下的切点：其余镜头照此切（帧数、时长、文件名时间完全一致）
         if is_master and clock_anchor is not None:
             self._master = {
@@ -540,9 +561,22 @@ class JobWorker(QThread):
                     stats.warnings.append(f"{label} 不在本镜头画面时间里，已跳过（本镜头少这一段）")
                     continue
                 p0 = got[0][0]
-                frames = int(round((got[0][1] - p0) * fps))
+                # 帧数按整秒差算（与主镜头完全一致），落点再按本镜头画面时间逐帧校准
+                frames = int(round((want_e - want_b) * fps)) or frames_m
                 if own_day0:
                     day0 = own_day0
+                if getattr(getattr(self, "settings", None), "land_frames", False):
+                    landed = find_pts_for_epoch(
+                        path, day0 + want_b, p0, info.duration, fps)
+                    if landed is not None:
+                        if abs(landed - p0) >= 0.2:
+                            self.log_signal.emit(
+                                "info", f"{tag} 落点校正 {landed - p0:+.2f}s："
+                                        f"段 {idx} 画面 {clock_stamp(day0, want_b, False)}")
+                        p0 = landed
+                    else:
+                        self.log_signal.emit(
+                            "warn", f"{tag}：段 {idx} 未能按画面时间定位到帧，沿用估算切点")
             if p0 >= info.duration - 1e-3:
                 stats.collapsed += 1
                 stats.warnings.append(f"{label} 的起点超出本镜头时长，已跳过")
@@ -572,6 +606,82 @@ class JobWorker(QThread):
                 "info", f"{tag} 已按自己的画面时间对齐主镜头的内置时间："
                         + "｜".join(f"段 {x.idx:04d} {x.frames} 帧" for x in segs))
         return segs, stats, day0, pairs, "encode"
+
+    def _land_ranges(self, path: str, info, anchor, day0: float,
+                     ranges: list[tuple[float, float]],
+                     pairs: list[tuple[float, float]], tag: str = "",
+                     ) -> tuple[list[tuple[float, float]], int]:
+        """按画面时间逐帧校正切点。
+
+        线性锚点只在画面时钟连续时成立；录像机中途对时会瞬间跳几十秒到几分钟，
+        码流丢帧也会让相邻两帧差出好几秒。这里用二分在画面里找「首个画面时间
+        ≥ 目标秒」的真实帧，作为段的起点；段内帧数仍按整秒差计算，四个镜头同一
+        段仍是同样的帧数。
+        """
+        if not ranges or anchor is None or not getattr(anchor, "ok", False):
+            return ranges, 0
+        fps = info.fps_float or 25.0
+        head = anchor.osd_epoch_at(0.0)
+        out: list[tuple[float, float]] = []
+        fixed = 0
+        for (p0, p1), (sb, sf) in zip(ranges, pairs):
+            frames = int(round((sf - sb) * fps))
+            target = day0 + sb
+            if frames < 1 or target < head - 2.0:
+                out.append((p0, p1))
+                continue
+            landed = find_pts_for_epoch(path, target, p0, info.duration, fps)
+            if landed is None:
+                self.log_signal.emit(
+                    "warn", f"{tag}画面 {clock_stamp(day0, sb, False)} 未能定位到帧，沿用估算切点")
+                out.append((p0, p1))
+                continue
+            delta = landed - p0
+            end = min(info.duration, landed + frames / fps)
+            out.append((landed, end))
+            if abs(delta) >= 0.2:
+                fixed += 1
+                self.log_signal.emit(
+                    "info", f"{tag}落点校正 {delta:+.2f}s：{clock_stamp(day0, sb, False)} "
+                            f"→ 第 {int(round(landed * fps))} 帧")
+        if fixed:
+            self.log_signal.emit(
+                "ok", f"{tag}已按画面时间逐帧校正 {fixed} 个切点（抵消时钟跳变/丢帧）")
+        return out, fixed
+
+    def _need_gb(self, info, segs, src_bytes: float) -> float:
+        """估算本次写入要占多少 GB：原视频镜像 + 段文件 + 抽帧图。"""
+        s = self.settings
+        covered = min(1.0, sum(max(0.0, x.dur) for x in segs) / max(1.0, info.duration))
+        # 重编码后码率与源接近，留 15% 余量
+        seg_bytes = src_bytes * covered * 1.15
+        frames_mb = 0.0
+        if s.extract_frames and self.task != "segment":
+            arg = sampling_arg(s)
+            per_mb = 0.25 if s.image_format == "jpg" else 1.5      # 2MP 单张估算
+            scale = max(0.25, (info.width * info.height) / (1920 * 1080))
+            for seg in segs:
+                n = sampling.expected_count(
+                    s.sampling_mode, arg, seg.dur, seg.frames, info.fps_float,
+                    s.skip_first_frame)
+                frames_mb += max(0, n) * per_mb * scale
+        total = (src_bytes + seg_bytes) / 1e9 + frames_mb / 1000.0
+        return total * 1.1 + 0.5
+
+    def _ensure_space(self, info, segs, dirpath: str, src_path: str) -> None:
+        try:
+            src_bytes = os.path.getsize(src_path) if src_path else 0.0
+        except OSError:
+            src_bytes = 0.0
+        free = free_gb(dirpath)
+        if free < 0:
+            return
+        need = self._need_gb(info, segs, src_bytes)
+        if free < need:
+            raise RuntimeError(
+                f"磁盘空间不足：{os.path.basename(src_path)} 预计需要约 {need:.1f}GB"
+                f"（原视频镜像 {src_bytes / 1e9:.1f}GB + 段文件 + 抽帧图），"
+                f"当前只剩 {free:.1f}GB。请把「输出目录」换到空间充足的磁盘后重跑")
 
     def _resolve_clock(self, path: str, info, s: Settings):
         """读画面内置时间并锚定；按画面时间切分必须精确重编码才能保证每段等长。"""
@@ -661,7 +771,9 @@ class JobWorker(QThread):
                 return r
             if rc != 0:
                 r.status = "failed"
-                r.error = tail_error(err)
+                msg = tail_error(err)
+                r.error = ("磁盘已满，写入失败：请把输出目录换到空间充足的磁盘后重跑"
+                           if _is_disk_full(msg) or _is_disk_full(err) else msg)
                 return r
             update_row_from_file(r, out_path)
             r.status = "done"

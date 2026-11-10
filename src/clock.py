@@ -534,6 +534,112 @@ def clock_ranges_to_pts(ranges: list[tuple[float, float]], anchor: ClockAnchor,
     return out, notes, day0, pairs
 
 
+def find_pts_for_epoch(path: str, target: float, guess: float, duration: float,
+                       fps: float, probe=None, max_span: float = 900.0,
+                       ) -> float | None:
+    """在视频里定位「画面时间首次 >= target」的那一帧，返回其 PTS（帧对齐）。
+
+    为什么不能只靠线性锚点：录像机中途对时会让 OSD 时间瞬间跳几十秒到几分钟，
+    码流丢帧也会让相邻两帧的 OSD 差出好几秒。单一 offset 换算在跳变之后会整体
+    偏掉，切出来的段起止就「不准」。
+
+    做法：以线性估算值 guess 为中心向两侧翻倍扩张，找到「画面时间小于目标」和
+    「不小于目标」的包围区间，再二分收敛到单帧。OSD 在两次跳变之间单调递增，
+    因此二分成立；正向跳变仍是单调的，不会破坏搜索。
+
+    probe(pts) -> epoch|None 可注入，便于单测；默认走 ffmpeg 抽帧 + OCR。
+    """
+    if fps <= 0 or duration <= 0:
+        return None
+    frame = 1.0 / fps
+    guess = min(max(0.0, guess), duration)
+
+    if probe is None:
+        try:
+            reader = _Ocr()
+        except RuntimeError:
+            return None
+        probe = _frame_probe(path, reader)
+
+    def ask(x: float) -> tuple[float, float | None]:
+        """返回 (实际抽到的那一帧的 pts, 该帧画面时间)。"""
+        value = probe(x)
+        if isinstance(value, (tuple, list)) and len(value) == 2:
+            return float(value[0]), value[1]
+        return x, value
+
+    lo = max(0.0, guess - 1.0)
+    hi = min(duration, guess + 1.0)
+    r_lo, o_lo = ask(lo)
+    r_hi, o_hi = ask(hi)
+    if o_lo is None or o_hi is None:
+        return None
+
+    # 向左扩张：直到区间左端画面时间早于目标（或已到片头）
+    step = 2.0
+    moved = 0.0
+    while o_lo >= target and lo > 0.0 and moved < max_span:
+        lo = max(0.0, lo - step)
+        r_lo, o_lo = ask(lo)
+        if o_lo is None:
+            return None
+        moved += step
+        step = min(step * 2.0, 120.0)
+    # 向右扩张：直到区间右端画面时间不早于目标（或已到片尾）
+    step = 2.0
+    while o_hi < target and hi < duration and moved < max_span:
+        hi = min(duration, hi + step)
+        r_hi, o_hi = ask(hi)
+        if o_hi is None:
+            return None
+        moved += step
+        step = min(step * 2.0, 120.0)
+
+    if o_lo >= target:
+        return 0.0                      # 片头第一帧就已经晚于目标
+    if o_hi < target:
+        return None                     # 目标晚于整段视频的画面时间
+
+    # 二分：保持 ask(lo).osd < target <= ask(hi).osd，最后返回 hi 那一侧的真实帧
+    for _ in range(80):
+        if hi - lo <= frame * 0.5:
+            break
+        mid = (lo + hi) / 2.0
+        r_mid, v_mid = ask(mid)
+        if v_mid is None:               # 偶发识别失败：往右挪两帧再试一次
+            mid = min(hi, mid + frame * 2.0)
+            r_mid, v_mid = ask(mid)
+            if v_mid is None:
+                break
+        if v_mid >= target:
+            hi, r_hi = mid, r_mid
+        else:
+            lo, r_lo = mid, r_mid
+    return r_hi
+
+
+def _frame_probe(path: str, reader: "_Ocr"):
+    """抽帧 + 识别 OSD 的探针，返回 (真实帧 pts, 画面时间)，同一位置只算一次。"""
+    cache: dict[float, tuple[float, float | None]] = {}
+
+    def probe(pts: float) -> tuple[float, float | None]:
+        key = round(pts, 3)
+        if key in cache:
+            return cache[key]
+        try:
+            real, png = grab_frame_at(path, pts)
+        except Exception:  # noqa: BLE001
+            return (pts, None)
+        if not png:
+            return (pts, None)
+        value = reader.read(png)
+        epoch = value.timestamp() if value is not None else None
+        cache[key] = (real, epoch)
+        return cache[key]
+
+    return probe
+
+
 def clock_stamp(day0: float, seconds: float, with_date: bool = True) -> str:
     """当天秒数 → `YYYY-MM-DD HH:MM:SS`（报表 / 日志用，永远按内置时间口径）。"""
     try:

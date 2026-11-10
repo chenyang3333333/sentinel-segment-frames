@@ -610,7 +610,16 @@ class MainWindow(QMainWindow):
             "进度条直接对应画面时间；但「电影和电视」等播放器可能打不开。\n"
             "关闭（默认）时段文件从 00:00 开始，任何播放器都能正常播放。")
         g.addWidget(self.ck_keep_pts, 6, 0, 1, 2)
-        g.setRowStretch(7, 1)
+
+        self.ck_land = QCheckBox("按画面时间逐帧校正切点（抵消录像机对时跳变、丢帧）")
+        self.ck_land.setChecked(True)
+        self.ck_land.setToolTip(
+            "监控录像的画面时钟中途被对时会瞬间跳几十秒到几分钟，码流丢帧也会让\n"
+            "相邻两帧差出好几秒。打开后，每段切之前会在画面里二分查找「目标那一秒」\n"
+            "的真实帧再切，四路镜头的段仍保持相同帧数。\n"
+            "代价：每个镜头多花几秒 OCR 时间；关掉则按线性锚点估算，可能差 1~2 秒。")
+        g.addWidget(self.ck_land, 7, 0, 1, 2)
+        g.setRowStretch(8, 1)
         return w
 
     # ------------------------------------------------------------ 设置同步
@@ -635,6 +644,7 @@ class MainWindow(QMainWindow):
         self.ed_wallclock.setText(s.base_wallclock)
         self.ck_verify.setChecked(s.verify_after)
         self.ck_keep_pts.setChecked(s.keep_pts)
+        self.ck_land.setChecked(s.land_frames)
         self._schedule_replan()
 
     def collect_settings(self) -> Settings:
@@ -663,6 +673,7 @@ class MainWindow(QMainWindow):
         s.base_wallclock = self.ed_wallclock.text().strip()
         s.verify_after = self.ck_verify.isChecked()
         s.keep_pts = self.ck_keep_pts.isChecked()
+        s.land_frames = self.ck_land.isChecked()
         s.window_w, s.window_h = self.width(), self.height()
         return s
 
