@@ -617,7 +617,7 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
     scan=True 时会全片采样，把录像机对时造成的 OSD 跳变全部找出来，存进
     anchor.jumps；换算时按跳变分段取偏移量，跳几次都不会整体偏掉。
 
-    force=True 时忽略缓存重新读 + 重扫（界面上「重新检测跳变」用），扫完仍会
+    force=True 时忽略缓存重新读 + 重扫（界面上「重扫时钟」用），扫完仍会
     把新结果写回缓存。
     """
     if not ocr_available():

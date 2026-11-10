@@ -156,7 +156,7 @@
 - 纳入版本库：`main.py`、`src\`、`tests\`（含 `tests\baseline_p0\` 16 个回归基线）、`sentinel.spec`、`requirements.txt`、`README.md`、`HANDOFF.md`、`.gitignore`、`打包.bat`、三个启动脚本。
 - 不入库（见 `.gitignore`）：`dist\`、`build\`、`_probe\`、`output\`、`logs\`、`third_party\`（181MB 二进制）、`config\settings.json`、`config\_ui\`、`config\clock_cache.json`、`.workbuddy\`、`.stfolder\`。
 - 拿到仓库后要跑起来还需：`pip install -r requirements.txt`，并把 `third_party\ffmpeg\`（ffmpeg.exe/ffprobe.exe + 运行库）放回原位，否则切段与读画面时间不可用。
-- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（126 项）。
+- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（132 项）。
 
 ## 已修复：段文件「电影和电视」打不开（2026-11-09）
 
@@ -437,3 +437,29 @@
 - 验证：单测 126 项（新增 `tests/test_keyframes.py` 7 项：stss 解析、GOP 时间、与 ffprobe 逐项一致、
   走索引而非 ffprobe、offset、非 MP4、文件不存在）；端到端加入两路真实素材，探测+关键帧 0.1 秒完成，
   3.4 秒内两条轨道全部就位（画面时间走缓存），日志不再出现超时。
+
+## 新增：轨道上段块可点选、可撤掉（2026-11-10）
+
+- 需求：标好的片段要在轨道上看得见，点错那一段能选中再撤销。
+- 原本「起止区间 = 黄色带 + 起/止方块」「提交后 = 蓝色段块」已经有了，缺的是**点得动**。
+- `src/ui/widgets.py`：
+  - 段块命中 `segment_at(x, row)`（只认当前轨道；一条轨道时也照常认）。
+  - 左键点段块 = 选中（不再顺手把播放头挪走，免得冲掉标好的位置）；选中段描白边 + 居中写段序号，
+    颜色提亮到 `#4f8ecb`，在一排蓝段里一眼能找到。
+  - 右键段块 = `segmentMenuRequested`（主窗口弹菜单）；Delete/Backspace = `segmentDeleteRequested`；
+    Esc = 取消选中。为此加了 `StrongFocus`，点一下轨道就拿到键盘焦点。
+  - 悬停段块出提示：`第 2 段 00:00:20 → 00:00:30（10.00s）／点击选中，Delete 撤掉`。
+- `src/ui/main_window.py`：
+  - `_seg_owner`：段块 → 任务行。规划时算（`_owners_for`），任务列表每条 ranges 先逐条解析再按
+    时间排序，与 `parse_clock_ranges` 的排序口径一致；一段被拆成多段时（如 30 分钟切 3 段）
+    每段都能对回同一条任务。
+  - 点段块：选中任务列表对应行 + 状态栏「选中第 n 段」+ 一句「按 Delete 或右键可撤掉」。
+  - Delete：撤掉那一段所属的**整条任务**（`_snapshot()` → pop → replan），日志留
+    `撤掉任务 #2：00:00:20 → 00:00:30（点的是第 2 段 …），剩 2 条`。
+  - 右键菜单：撤掉这一段 / 把这一段设成起止标记 / 跳到这一段开头 / 选中任务列表第 n 条。
+  - 反向联动：任务列表选中某条时，把它的第一段在轨道上点亮。
+  - 快捷键：`Ctrl+Z` = 撤销；任务列表里的 `Delete`/`Backspace` = 删除所选任务。
+    注意后两个用 `WidgetWithChildrenShortcut` 绑在表格上——绑成窗口级会把时间轴的 Delete 抢走。
+- 验证：单测 132 项（新增 `tests/test_segments.py` 6 项：段块对任务、点选同步表格行、
+  Delete 只删对应那条、删完可撤销、找不到任务时不误删、清空段块后选中态失效；
+  测试前后备份恢复 `config/settings.json`，避免把界面里的时间段写进仓库）。

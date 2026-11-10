@@ -1,0 +1,117 @@
+"""轨道上的段块：选中要能对上任务行，Delete 要能撤掉那一条（并可撤销）。
+
+背景：以前标错一段只能去任务列表里找那一行删，轨道上看着段块却点不动。
+这里锁死三件事——段块能对上任务、点了能选中对应行、删了能撤销回来。
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import QApplication              # noqa: E402
+
+from src.clock import ClockAnchor                      # noqa: E402
+from src.paths import config_dir                       # noqa: E402
+from src.ui.main_window import MainWindow              # noqa: E402
+
+DAY0 = _dt.datetime(2026, 11, 8).timestamp()
+
+
+class _FakeInfo:
+    duration = 60.0
+    fps_float = 30.0
+    width, height, rotation = 1920, 1080, 0
+    fps = None
+
+
+class SegmentSelectionTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        # 测完把 settings.json 复原，别把界面上手调的时间段写进仓库
+        cls.cfg = os.path.join(config_dir(), "settings.json")
+        cls.backup = None
+        if os.path.exists(cls.cfg):
+            fd, cls.backup = tempfile.mkstemp(suffix=".json")
+            os.close(fd)
+            shutil.copy2(cls.cfg, cls.backup)
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.backup and os.path.exists(cls.backup):
+            shutil.copy2(cls.backup, cls.cfg)
+            os.unlink(cls.backup)
+
+    def setUp(self):
+        self.w = MainWindow()
+        w = self.w
+        w.cur_path = os.path.join(tempfile.gettempdir(), "fake.mp4")
+        w.cur_info = _FakeInfo()
+        w.cur_keys = []
+        # 画面时间从 00:00:00 起，方便直接写 00:00:20-00:00:30
+        w.cur_clock = ClockAnchor(ok=True, offset=DAY0, scanned=True)
+        w._jobs.clear()
+        w._refresh_jobs()
+        for text in ("00:00:00-00:00:10", "00:00:20-00:00:30", "00:00:40-00:00:50"):
+            w._push_job(text, master="")
+        w.replan()
+
+    def tearDown(self):
+        self.w.close()
+        self.w.deleteLater()
+        self.app.processEvents()
+
+    def test_segments_map_to_jobs(self):
+        w = self.w
+        self.assertEqual(len(w.cur_segments), 3)
+        self.assertEqual(w._seg_owner, [0, 1, 2])
+        self.assertAlmostEqual(w.cur_segments[1].start, 20.0, delta=0.05)
+
+    def test_click_selects_job_row(self):
+        self.w.timeline.segmentClicked.emit(1)
+        self.assertEqual(self.w.timeline.sel_segment, 1)
+        self.assertEqual(self.w.tbl_jobs.currentRow(), 1)
+        self.assertIn("第 2 段", self.w.lbl_mark.text())
+
+    def test_delete_removes_that_job(self):
+        self.w.timeline.segmentDeleteRequested.emit(1)
+        self.w.replan()                       # 正常走 280ms 防抖，测试里直接重算
+        self.assertEqual(len(self.w._jobs), 2)
+        self.assertEqual(len(self.w.cur_segments), 2)
+        self.assertEqual(self.w._seg_owner, [0, 1])
+        # 删掉的是中间那段，剩下的两段区间应该还接得上
+        starts = [round(s.start, 1) for s in self.w.cur_segments]
+        self.assertEqual(starts, [0.0, 40.0])
+
+    def test_delete_is_undoable(self):
+        self.w.timeline.segmentDeleteRequested.emit(0)
+        self.w.replan()
+        self.assertEqual(len(self.w._jobs), 2)
+        self.w.undo_job()
+        self.assertEqual(len(self.w._jobs), 3)
+        self.w.replan()
+        self.assertEqual(len(self.w.cur_segments), 3)
+
+    def test_delete_without_owner_is_noop(self):
+        self.w._seg_owner = [-1] * len(self.w.cur_segments)
+        n = len(self.w._jobs)
+        self.w.timeline.segmentDeleteRequested.emit(0)
+        self.assertEqual(len(self.w._jobs), n)
+        self.assertIn("找不到对应任务", self.w.lbl_mark.text())
+
+    def test_click_clears_selection_outside_segments(self):
+        self.w.timeline.set_selected_segment(2)
+        self.assertEqual(self.w.timeline.sel_segment, 2)
+        self.w.timeline.set_segments([])      # 段块清空后选中态要跟着失效
+        self.assertIsNone(self.w.timeline.sel_segment)
+
+
+if __name__ == "__main__":
+    unittest.main()

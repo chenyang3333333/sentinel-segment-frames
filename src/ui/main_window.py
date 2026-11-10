@@ -9,12 +9,12 @@ import time
 from dataclasses import replace
 
 from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices
+from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QKeySequence, QShortcut
 from PyQt6.QtCore import QUrl
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
                              QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
                              QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                             QMainWindow, QMessageBox, QProgressBar,
+                             QMainWindow, QMenu, QMessageBox, QProgressBar,
                              QPushButton, QSpinBox, QSplitter,
                              QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
                              QVBoxLayout, QWidget)
@@ -109,7 +109,7 @@ class _VerifyTask(QRunnable):
 class _ClockTask(QRunnable):
     """后台读画面内置时间（OCR 首次约数秒，不能卡界面）。
 
-    force=True 时忽略缓存重读 + 重扫全片（界面上「重新检测」用）。
+    force=True 时忽略缓存重读 + 重扫全片（界面上「重扫时钟」用）。
     """
 
     def __init__(self, path: str, duration: float, force: bool = False):
@@ -216,6 +216,7 @@ class MainWindow(QMainWindow):
         self._jobs: list[dict] = []
         self._history: list[dict] = []          # 撤销栈：每步前的首尾标记与任务快照          # 本次要跑的任务：{ranges, master, label}
         self._logged_jumps: set[tuple[str, float]] = set()   # 跳变日志去重（换镜头再切回来不重复刷）
+        self._seg_owner: list[int] = []                      # 每个段块来自第几条任务（-1=查不到）
         self._defect_cache: dict[str, object] = {}           # 素材检测结果（内存，重测才刷新）
         self._logged_defects: set[tuple[str, float, int]] = set()
         # 四路轨道：每路的跳变 / 丢帧 / 画面时间起点，作为时间轴四条轨道的唯一数据源
@@ -240,7 +241,27 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(dark_qss())
         self._build_ui()
         self._apply_settings()
+        self._install_shortcuts()
         self.log("info", "就绪。添加视频后可预览切点，点「开始处理」一次完成切分与抽帧。")
+
+    def _install_shortcuts(self) -> None:
+        """撤销 / 删除的键盘入口：标错一段不用再拿鼠标去点按钮。"""
+        QShortcut(QKeySequence("Ctrl+Z"), self, self.undo_job)
+        # 只绑在任务列表上：绑成窗口级会把时间轴的 Delete 抢走，轨道上就删不了段了
+        for key in ("Delete", "Backspace"):
+            sc = QShortcut(QKeySequence(key), self.tbl_jobs, self.del_job)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.tbl_jobs.itemSelectionChanged.connect(self._on_job_selected)
+
+    def _on_job_selected(self) -> None:
+        """任务列表选中某条时，把它的第一段在轨道上点亮，两边对得上号。"""
+        rows = {i.row() for i in self.tbl_jobs.selectedIndexes()}
+        if not rows:
+            return
+        row = min(rows)
+        first = next((i for i, owner in enumerate(self._seg_owner) if owner == row), None)
+        if first is not None:
+            self.timeline.set_selected_segment(first)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -397,7 +418,9 @@ class MainWindow(QMainWindow):
 
         self.btn_mark_undo = QPushButton("撤销")
         self.btn_mark_undo.setFixedSize(56, 28)
-        self.btn_mark_undo.setToolTip("撤销上一步：首尾标记与任务列表一起回退")
+        self.btn_mark_undo.setToolTip(
+            "撤销上一步：首尾标记与任务列表一起回退（快捷键 Ctrl+Z）。\n"
+            "在轨道上点错段块按 Delete 撤掉的那一条，也走这里回退。")
         self.btn_mark_undo.clicked.connect(self.undo_job)
         mark.addWidget(self.btn_mark_undo)
 
@@ -417,6 +440,9 @@ class MainWindow(QMainWindow):
         self.timeline.markMoved.connect(self.on_mark_moved)
         self.timeline.markReleased.connect(self.on_mark_released)
         self.timeline.trackActivated.connect(self._on_track_clicked)
+        self.timeline.segmentClicked.connect(self._on_segment_clicked)
+        self.timeline.segmentDeleteRequested.connect(self._on_segment_delete)
+        self.timeline.segmentMenuRequested.connect(self._on_segment_menu)
         self.timeline.setMinimumHeight(96)
         lp.addWidget(self.timeline)
 
@@ -518,11 +544,12 @@ class MainWindow(QMainWindow):
             "跳变点会画在时间轴上：红色＝画面时间前跳（这段画面不存在），\n"
             "橙色＝画面时间回退（这段画面会重复）。鼠标停在标记上可看详情。")
         row_j.addWidget(self.lbl_jumps, 1)
-        self.btn_jumps = QPushButton("重新检测")
+        self.btn_jumps = QPushButton("重扫时钟")
         self.btn_jumps.setFixedSize(84, 26)
         self.btn_jumps.setToolTip(
-            "忽略缓存，重新读画面时间并把全片每约 200 秒采一点，找出所有时钟跳变。\n"
-            "首次检测随视频一起自动做（约 10~30 秒）；这里用于换了时间段或怀疑漏检时重扫。")
+            "查的是「画面左上角烧录的时间」有没有跳（录像机中途对时）。\n"
+            "忽略缓存重读 + 把全片每约 200 秒采一点重扫，约 10~30 秒。\n"
+            "选视频时会自动做一次；这里用于换过时间段或怀疑漏检时重扫。")
         self.btn_jumps.clicked.connect(self.scan_clock_jumps)
         row_j.addWidget(self.btn_jumps)
         bv.addLayout(row_j)
@@ -530,7 +557,7 @@ class MainWindow(QMainWindow):
         # 素材完整性：丢帧 / 帧率骤降 / 时间戳异常，同样标在下面的轨道上
         row_d = QHBoxLayout()
         row_d.setSpacing(6)
-        self.lbl_defects = QLabel("素材检测：选择视频后自动检测丢帧")
+        self.lbl_defects = QLabel("码流检测：选择视频后自动检测丢帧")
         self.lbl_defects.setObjectName("hint")
         self.lbl_defects.setWordWrap(True)
         self.lbl_defects.setToolTip(
@@ -539,10 +566,11 @@ class MainWindow(QMainWindow):
             "紫色标记＝这一段画面码流里没有，切开后会直接跳到后面；"
             "鼠标停在标记上看缺了几帧。\nMP4 读索引约 1 秒，其他封装要通读码流。")
         row_d.addWidget(self.lbl_defects, 1)
-        self.btn_defects = QPushButton("素材检测")
+        self.btn_defects = QPushButton("重查码流")
         self.btn_defects.setFixedSize(84, 26)
         self.btn_defects.setToolTip(
-            "重新检测当前视频的码流完整性（丢帧 / 帧率骤降 / 时间戳异常）。\n"
+            "查的是「码流里的帧」有没有少（画面上的时间照样走，肉眼看不出来）：\n"
+            "丢帧 / 整段帧率骤降 / 时间戳重复。MP4 读索引是毫秒级。\n"
             "选视频时会自动检测一次，这里用于强制重测。")
         self.btn_defects.clicked.connect(self.scan_defects)
         row_d.addWidget(self.btn_defects)
@@ -994,8 +1022,9 @@ class MainWindow(QMainWindow):
         self.timeline.set_media(0, [])
         self.timeline.set_tracks([])
         self.timeline.set_segments([])
+        self._seg_owner = []
         self.lbl_jumps.setText("画面时钟跳变：选择视频后自动检测")
-        self.lbl_defects.setText("素材检测：选择视频后自动检测丢帧")
+        self.lbl_defects.setText("码流检测：选择视频后自动检测丢帧")
         self.btn_jumps.setEnabled(True)
         self.btn_defects.setEnabled(True)
         self.thumbs.clear_frames()
@@ -1018,7 +1047,7 @@ class MainWindow(QMainWindow):
         self.btn_jumps.setEnabled(True)
         self.btn_defects.setEnabled(True)
         self.lbl_jumps.setText("画面时钟跳变：正在检测…")
-        self.lbl_defects.setText("素材检测：正在检测…")
+        self.lbl_defects.setText("码流检测：正在检测…")
         self.clear_marks()
         self.thumbs.clear_frames()
         cached = self.cache.get(path)
@@ -1172,6 +1201,116 @@ class MainWindow(QMainWindow):
         self.log("warn", f"{camera_tag(path)} 预读失败：{message}")
         self._sync_tracks()
 
+    # ------------------------------------------------------------ 段块选中与撤销
+    def _plan_range_owners(self) -> list[int]:
+        """每条时间段来自第几条任务（与 parse_clock_ranges 的排序结果一致）。"""
+        items: list[tuple[float, float, int]] = []
+        for idx, job in enumerate(self._jobs):
+            try:
+                pairs = parse_clock_ranges(job.get("ranges") or "")
+            except ValueError:
+                continue
+            for a, b in pairs:
+                items.append((a, b, idx))
+        items.sort(key=lambda it: (it[0], it[1]))
+        return [idx for _a, _b, idx in items]
+
+    def _owners_for(self, ranges: list, segs: list) -> list[int]:
+        """把规划出来的每个段块对回到任务行，撤销时才知道删哪一条。"""
+        owners = self._plan_range_owners()
+        if len(owners) != len(ranges):
+            return [-1] * len(segs)
+        out: list[int] = []
+        for seg in segs:
+            hit = -1
+            for j, (a, b) in enumerate(ranges):
+                if a - 1e-6 <= seg.start < b:
+                    hit = owners[j]
+                    break
+            out.append(hit)
+        return out
+
+    def _owner_of_segment(self, index: int) -> int:
+        if 0 <= index < len(self._seg_owner):
+            return self._seg_owner[index]
+        return -1
+
+    def _segment_text(self, index: int) -> str:
+        """「第 3 段 00:03:30 → 00:03:45」这种给提示用的一句话。"""
+        if not (0 <= index < len(self.cur_segments)):
+            return ""
+        seg = self.cur_segments[index]
+        a = self._mark_text(seg.start)
+        b = self._mark_text(seg.end)
+        return f"第 {index + 1} 段 {a} → {b}"
+
+    def _on_segment_clicked(self, index: int) -> None:
+        """点了轨道上的某一段：高亮对应任务行，并提示可以 Delete 撤掉。"""
+        owner = self._owner_of_segment(index)
+        text = self._segment_text(index)
+        if owner >= 0:
+            self.tbl_jobs.selectRow(owner)
+            self.tbl_jobs.scrollToItem(
+                self.tbl_jobs.item(owner, 0),
+                QAbstractItemView.ScrollHint.EnsureVisible)
+            self.lbl_mark.setText(
+                f"已选中{text}（任务 #{owner + 1}）；按 Delete 或右键可撤掉这一段")
+        else:
+            self.lbl_mark.setText(f"已选中{text}；这一段找不到对应任务")
+        self.status_label.setText(f"选中第 {index + 1} 段")
+
+    def _on_segment_delete(self, index: int) -> None:
+        """Delete：把这一段所属的任务整条撤掉（带撤销，点「撤销」或 Ctrl+Z 回退）。"""
+        owner = self._owner_of_segment(index)
+        text = self._segment_text(index)
+        if owner < 0 or owner >= len(self._jobs):
+            self.lbl_mark.setText(f"{text} 找不到对应任务，未删除")
+            return
+        job = self._jobs[owner]
+        self._snapshot()
+        self._jobs.pop(owner)
+        self._refresh_jobs()
+        self._schedule_replan()
+        self.timeline.set_selected_segment(None)
+        label = job.get("label") or job.get("ranges") or ""
+        self.lbl_mark.setText(f"已撤掉任务 #{owner + 1}（{label}）；点「撤销」或 Ctrl+Z 可回退")
+        self.status_label.setText(f"已排 {len(self._jobs)} 条任务" if self._jobs else "空闲")
+        self.log("info", f"撤掉任务 #{owner + 1}：{label}（点的是{text}），"
+                         f"剩 {len(self._jobs)} 条")
+
+    def _on_segment_menu(self, index: int) -> None:
+        owner = self._owner_of_segment(index)
+        text = self._segment_text(index)
+        menu = QMenu(self)
+        act_del = menu.addAction(f"撤掉这一段（{text}）")
+        act_del.setEnabled(owner >= 0)
+        act_marks = menu.addAction("把这一段设成起止标记")
+        act_seek = menu.addAction("跳到这一段开头")
+        if owner >= 0:
+            menu.addSeparator()
+            act_job = menu.addAction(f"选中任务列表第 {owner + 1} 条")
+        else:
+            act_job = None
+        chosen = menu.exec(QCursor.pos())
+        if chosen is None:
+            return
+        if chosen is act_del:
+            self._on_segment_delete(index)
+        elif chosen is act_seek:
+            seg = self.cur_segments[index]
+            self.seek_preview(seg.start)
+        elif chosen is act_marks:
+            seg = self.cur_segments[index]
+            self._snapshot()
+            self.mark_in = seg.start
+            self.mark_out = seg.end
+            self.ed_mark_in.setText(self._mark_text(seg.start))
+            self.ed_mark_out.setText(self._mark_text(seg.end))
+            self._sync_marks()
+            self.lbl_mark.setText(f"起止标记已改为{text}")
+        elif act_job is not None and chosen is act_job:
+            self.tbl_jobs.selectRow(owner)
+
     def _on_track_clicked(self, path: str) -> None:
         """点了另一条轨道：切到那一路，轨道高亮与播放器一起换过去。"""
         row = self.rows.get(path)
@@ -1226,7 +1365,7 @@ class MainWindow(QMainWindow):
         QThreadPool.globalInstance().start(task)
 
     def scan_clock_jumps(self) -> None:
-        """「重新检测」：忽略缓存重读画面时间并重扫全片跳变。"""
+        """「重扫时钟」：忽略缓存重读画面时间并重扫全片跳变。"""
         if not allow_run("scan_jumps"):
             return
         if not self.cur_path or self.cur_info is None:
@@ -1234,7 +1373,7 @@ class MainWindow(QMainWindow):
             return
         self.btn_jumps.setEnabled(False)
         self.lbl_jumps.setText("正在全片扫描画面时钟（每约 200 秒采一点，约 10~30 秒）…")
-        self.log("info", f"重新检测画面时钟跳变：{os.path.basename(self.cur_path)}")
+        self.log("info", f"重扫画面时钟跳变：{os.path.basename(self.cur_path)}")
         self._load_clock(self.cur_path, force=True)
 
     def _on_clock_progress(self, path: str, text: str) -> None:
@@ -1278,7 +1417,7 @@ class MainWindow(QMainWindow):
         if not anchor.scanned:
             self.lbl_jumps.setText(
                 "<span style='color:#8ab4f8'>本片未做全片扫描</span>"
-                "（输出页勾选「全片扫描画面时钟跳变」后点「重新检测」）")
+                "（输出页勾选「全片扫描画面时钟跳变」后点「重扫时钟」）")
             return
         if not events:
             self.lbl_jumps.setText(
@@ -1318,14 +1457,14 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ 素材完整性
     def scan_defects(self) -> None:
-        """「素材检测」：强制重测当前视频的码流完整性。"""
+        """「重查码流」：强制重测当前视频的码流完整性。"""
         if not allow_run("scan_defects"):
             return
         if not self.cur_path or self.cur_info is None:
             QMessageBox.information(self, "提示", "先在左侧队列里选一个视频。")
             return
         self._defect_cache.pop(self.cur_path, None)
-        self.log("info", f"重新检测素材完整性：{os.path.basename(self.cur_path)}")
+        self.log("info", f"重查码流完整性：{os.path.basename(self.cur_path)}")
         self._load_defects(self.cur_path, force=True)
 
     def _load_defects(self, path: str, force: bool = False) -> None:
@@ -1361,8 +1500,8 @@ class MainWindow(QMainWindow):
         if path != self.cur_path:
             return
         self.lbl_defects.setText(
-            f"<span style='color:#ff8a80'>素材检测失败：{html.escape(message)}</span>")
-        self.log("error", f"素材检测失败：{message}")
+            f"<span style='color:#ff8a80'>码流检测失败：{html.escape(message)}</span>")
+        self.log("error", f"码流检测失败：{message}")
 
     @staticmethod
     def _defect_head(count: int, worst, report) -> str:
@@ -1393,7 +1532,7 @@ class MainWindow(QMainWindow):
 
         if report.frames <= 0:
             self.lbl_defects.setText(
-                f"<span style='color:#ff8a80'>素材检测："
+                f"<span style='color:#ff8a80'>码流检测："
                 f"{html.escape(report.message)}</span>")
             return
 
@@ -1405,14 +1544,14 @@ class MainWindow(QMainWindow):
             key = (path, 0.0, 0)
             if key not in self._logged_defects:
                 self._logged_defects.add(key)
-                self.log("ok", f"素材检测：{report.message}"
+                self.log("ok", f"码流检测：{report.message}"
                                f"（{_elapsed_text(report.elapsed)}）")
             return
 
         worst = max(report.defects, key=lambda d: d.missing)
         self.lbl_defects.setText(
             self._defect_head(len(report.defects), worst, report))
-        self.log("warn", f"素材检测：{report.message}"
+        self.log("warn", f"码流检测：{report.message}"
                          f"（{_elapsed_text(report.elapsed)}）")
 
         shown = 0
@@ -1468,11 +1607,13 @@ class MainWindow(QMainWindow):
         anchor = self.cur_clock
         if anchor is None:
             self.cur_segments = []
+            self._seg_owner = []
             self.timeline.set_segments([])
             self.lbl_plan.setText("正在读取画面内置时间…")
             return
         if not anchor.ok:
             self.cur_segments = []
+            self._seg_owner = []
             self.timeline.set_segments([])
             self.lbl_plan.setText(
                 "<span style='color:#ff8a80'>未读到画面时间水印，无法按画面时间切分</span>")
@@ -1481,11 +1622,13 @@ class MainWindow(QMainWindow):
             ranges_osd = parse_clock_ranges(self._plan_ranges_text())
         except ValueError as exc:
             self.cur_segments = []
+            self._seg_owner = []
             self.timeline.set_segments([])
             self.lbl_plan.setText(f"<span style='color:#ff8a80'>{html.escape(str(exc))}</span>")
             return
         if not ranges_osd:
             self.cur_segments = []
+            self._seg_owner = []
             self.timeline.set_segments([])
             n = len(self._jobs)
             self.lbl_plan.setText(
@@ -1497,6 +1640,7 @@ class MainWindow(QMainWindow):
             ranges_osd, anchor, info.duration, fps)
         if not ranges:
             self.cur_segments = []
+            self._seg_owner = []
             self.timeline.set_segments([])
             self.lbl_plan.setText(
                 "<span style='color:#ff8a80'>时间段全部落在视频画面时间范围之外（"
@@ -1512,6 +1656,7 @@ class MainWindow(QMainWindow):
                     for seg in segs]
             self._cur_clock_pairs = []
         self.cur_segments = segs
+        self._seg_owner = self._owners_for(ranges, segs)
         self.timeline.set_segments(segs)
         total = sum(seg.dur for seg in segs)
         parts = [f"<b>{len(segs)}</b> 段｜按画面时间切｜总时长 <b>{total:.3f}s</b>｜精确重编码（严格等长）"]

@@ -133,6 +133,9 @@ class TimelineWidget(QWidget):
     markMoved = pyqtSignal(str, float)      # "in"/"out", 视频内秒数（拖动中）
     markReleased = pyqtSignal(str, float)   # 松手时再发一次，用于提交区间
     trackActivated = pyqtSignal(str)        # 点了另一条轨道（传该轨道的 key）
+    segmentClicked = pyqtSignal(int)        # 点了某一段（段序号，0 基）
+    segmentDeleteRequested = pyqtSignal(int)  # 选中段落后按 Delete
+    segmentMenuRequested = pyqtSignal(int)  # 右键某一段（主窗口弹菜单）
 
     PAD = 10
     LEFT = 62                               # 多轨时左侧镜头名栏的宽度
@@ -149,9 +152,11 @@ class TimelineWidget(QWidget):
         self.mark_out: float | None = None
         self._drag: str | None = None
         self._hover_x: int | None = None
+        self.sel_segment: int | None = None   # 当前选中的段块（段序号）
         self._cur()                          # 至少留一条轨道
         self.setMinimumHeight(96)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     # -------------------------------------------------- 轨道与代理字段
     def _cur(self) -> TimelineTrack:
@@ -243,7 +248,30 @@ class TimelineWidget(QWidget):
 
     def set_segments(self, segments: list) -> None:
         self._cur().segments = list(segments or [])
+        if self.sel_segment is not None and self.sel_segment >= len(self.segments):
+            self.sel_segment = None
         self.update()
+
+    def set_selected_segment(self, index: int | None) -> None:
+        """外部指定选中的段（-1 / None = 取消选中）。"""
+        if index is None or index < 0 or index >= len(self.segments):
+            self.sel_segment = None
+        else:
+            self.sel_segment = int(index)
+        self.update()
+
+    def segment_at(self, x: int, row: int | None = None) -> int | None:
+        """点击位置落在哪一段上（只在当前轨道上认）。"""
+        if self.duration <= 0 or not self.segments:
+            return None
+        if row is not None and len(self.tracks) > 1 and row != self.active:
+            return None
+        for i, seg in enumerate(self.segments):
+            x1 = self._x(seg.start)
+            x2 = max(self._x(seg.end), x1 + 1)
+            if x1 <= x <= x2:
+                return i
+        return None
 
     def set_jumps(self, events: list | None) -> None:
         """画面时钟跳变事件（来自 ClockAnchor.jump_events）。"""
@@ -509,22 +537,31 @@ class TimelineWidget(QWidget):
             p.drawRoundedRect(QRectF(self._left() + self.PAD, top + 1,
                                      max(1, self.width() - self._left() - 2 * self.PAD),
                                      bottom - top - 2), 3, 3)
-        # 段块
+        # 段块：选中的一段描白边、序号写中间，撤之前能确认删的是哪一段
         if track.segments:
-            p.setPen(Qt.PenStyle.NoPen)
             for i, seg in enumerate(track.segments):
                 s = min(seg.start, self.duration)
                 e = min(seg.end, self.duration)
                 x1, x2 = self._x(s), max(self._x(e), self._x(s) + 1)
+                chosen = active and i == self.sel_segment
                 if active:
                     color = QColor("#2c4a6e") if i % 2 == 0 else QColor("#273f5c")
                     if seg.start <= self.playhead < seg.end:
                         color = QColor("#3a6a99")
+                    if chosen:
+                        color = QColor("#4f8ecb")
                 else:
                     color = QColor("#22303f") if i % 2 == 0 else QColor("#1e2a37")
+                p.setPen(QPen(QColor("#eaf3ff"), 1) if chosen else Qt.PenStyle.NoPen)
                 p.setBrush(color)
                 p.drawRoundedRect(QRectF(x1, top + 1, max(1, x2 - x1 - 1),
                                          bottom - top - 2), 3, 3)
+                if chosen and x2 - x1 >= 16:
+                    p.setPen(QColor("#dce9f7"))
+                    f3 = QFont("Consolas", 7)
+                    p.setFont(f3)
+                    p.drawText(QRect(x1, top + 1, x2 - x1, bottom - top - 2),
+                               Qt.AlignmentFlag.AlignCenter, str(i + 1))
 
         # 码流丢帧：大缺口铺紫区，零散的一两帧只在轨道下缘点一道刻度。
         if track.marks:
@@ -698,11 +735,19 @@ class TimelineWidget(QWidget):
 
     # -------------------------------------------------- 鼠标
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() != Qt.MouseButton.LeftButton:
-            return
         x = int(event.position().x())
         y = int(event.position().y())
         row = self._row_at(y)
+
+        if event.button() == Qt.MouseButton.RightButton:
+            seg = self.segment_at(x, row)
+            if seg is not None:
+                self.set_selected_segment(seg)
+                self.segmentMenuRequested.emit(seg)
+            return
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+
         if len(self.tracks) > 1 and row is not None and row != self.active:
             key = self.tracks[row].key
             if key:
@@ -710,12 +755,34 @@ class TimelineWidget(QWidget):
             return
         if x < self._left() or self.duration <= 0:
             return
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        # 点段块＝选中这一段（不移动播放头，免得一跳就把标好的位置冲掉）
+        seg = self.segment_at(x, row)
+        if seg is not None:
+            self.set_selected_segment(seg)
+            self.segmentClicked.emit(seg)
+            return
+        self.sel_segment = None
+        self.update()
         hit = self._hit(x)
         if hit is not None:
             self._drag = hit
             self.setCursor(Qt.CursorShape.SizeHorCursor)
             return
         self.seekRequested.emit(self._t(x))
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        key = event.key()
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.sel_segment is not None:
+            self.segmentDeleteRequested.emit(self.sel_segment)
+            event.accept()
+            return
+        if key == Qt.Key.Key_Escape and self.sel_segment is not None:
+            self.sel_segment = None
+            self.update()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if self.duration <= 0:
@@ -758,6 +825,13 @@ class TimelineWidget(QWidget):
         self.setCursor(Qt.CursorShape.SizeHorCursor if self._hit(x) is not None
                        else Qt.CursorShape.PointingHandCursor)
         prefix = f"{track.label}　" if len(self.tracks) > 1 else ""
+        seg = self.segment_at(x, row)
+        if seg is not None and row in (None, self.active):
+            item = self.segments[seg]
+            self.setToolTip(
+                f"{prefix}第 {seg + 1} 段　{format_tc(item.start)} → {format_tc(item.end)}"
+                f"（{item.dur:.2f}s）\n点击选中这一段，按 Delete 从任务里撤掉；右键也有菜单")
+            return
         self.setToolTip(prefix + format_tc(self._t(x)))
         super().mouseMoveEvent(event)
 
