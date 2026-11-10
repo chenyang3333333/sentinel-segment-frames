@@ -144,8 +144,8 @@
 
 > 2026-11-09 已全量清理（10.9GB → 963MB）：`_probe\`、`build\`、`dist_next\`、`dist\_stage1\` 与 7 个 `dist\哨兵分段抽帧_旧_*` 备份均已删除；基线 csv 迁至 `tests\baseline_p0\`（16 个，48KB，供回归对照）。
 
-- `dist\哨兵分段抽帧\` 553MB（2026-11-09 v1.0.1 重打，含界面美化与时间轴修复）：分发版 `哨兵分段抽帧.exe`。**onedir 模式，必须整个文件夹一起拷贝**，单独拿 exe 会在目标机报缺 `_internal`；ffmpeg、OCR 模型都在 `_internal\` 里。
-- `dist\哨兵分段抽帧_v1.0.1_win64_20261109.zip`（v1.0.0 已删，段文件时间轴修复版）：上述目录的分发压缩包（376 文件，zipfile.testzip 通过），直接发给别的电脑解压即用。
+- `dist\哨兵分段抽帧\` 553MB（2026-11-10 v1.0.3 重打：界面美化 + 时间轴修复 + 逐帧落点 + 磁盘预检）：分发版 `哨兵分段抽帧.exe`。**onedir 模式，必须整个文件夹一起拷贝**，单独拿 exe 会在目标机报缺 `_internal`；ffmpeg、OCR 模型都在 `_internal\` 里。
+- `dist\哨兵分段抽帧_v1.0.3_win64_20261110.zip`（v1.0.0/v1.0.1/v1.0.2 已删）：上述目录的分发压缩包（376 文件，zipfile.testzip 通过），直接发给别的电脑解压即用。
 - `third_party\ffmpeg\` 181MB：必需的 ffmpeg/ffprobe 与运行库。
 - `output\`：默认输出根目录。
 - `config\settings.json`：参数持久化。
