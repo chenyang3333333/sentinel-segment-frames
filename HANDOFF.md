@@ -663,3 +663,40 @@
   同名不变、设置往返保号）。全量 188 项通过。
   真实素材 `008左` 带名称跑一段：目录 `任务03_东门进车_主自动\008左`，
   映射记录「任务名称=东门进车」、时间区间记录元信息「任务编号 03 / 任务名称 东门进车」。
+
+## 输出结构改为「任务名 / 任务名_镜头 / 视频|图片」（2026-11-10）
+
+目标结构（用户指定）：
+
+```
+批次_20261110_2032\
+  _地上停车场_晴天\                     任务主文件夹 = 任务名称
+    _地上停车场_晴天_左\                镜头目录 = 任务名_镜头
+      视频\_地上停车场_晴天_左_seg0001_18-03-30-000__18-03-40-000.mp4
+      图片\_地上停车场_晴天_左_seg0001_0001_18-03-30-000.jpg   段号_张号_画面时间
+      图片\_index_seg0001.csv           该段清单
+      图片\_index.csv                   本镜头全量汇总（多一列段号）
+      时间区间记录.xlsx / manifest / state / logs
+    _地上停车场_晴天_右\ … 前/后
+  映射记录.xlsx
+```
+
+- 命名常量：`manifest.DIR_VIDEO="视频"`、`DIR_IMAGE="图片"`；旧 `DIR_SEGMENTS/DIR_FRAMES` 只用于认旧批次。
+- `clean_component()`：替换 `<>:"/\|?*`、去结尾点、**保留首尾下划线**。不能用 `safe_name()`——
+  它 `strip("._")` 会把「_地上停车场_晴天」削成「地上停车场_晴天」。
+- 镜头名：新增 `split_camera()` / `camera_short()`（`008左.mp4 → 左`、`..._F.mp4 → F`），
+  从 `main_window` 下移到 `manifest`，UI 与 worker 共用一套解析；映射记录「镜头」列也随之变成「左」。
+- 任务目录不再带 `任务01_` / `_主自动`：纯任务名称，没填名称才退回 `任务01_18-03-30__18-03-40`；
+  同批次重名自动 `_2`（`worker._used_task_dirs`）。`_job_meta["name"]` 存最终目录名。
+- 段文件名 `build_seg_name(camera_prefix, seg, ext)`、图片前缀 `build_frame_prefix(camera_prefix, seg)`，
+  前缀都是 `<任务名>_<镜头>`（长度限 60，防 Windows 260 路径超限）。
+- 图片平铺到 `图片\`：`extract_segment` 新增 `index_name` / `failures_name`，每段清单写成
+  `_index_segNNNN.csv` / `_failures_segNNNN.csv`，不再互相覆盖；抽完由
+  `worker._write_frames_index_all()` 合并成 `图片\_index.csv`。
+- `_purge_stale_frames(frames_dir, ext, prefix)` 只按前缀删本段旧图——平铺后整目录扫会误删别段/别镜头的图；
+  `_list_frames()` 同样按前缀判断「这段是否已抽过」。
+- 兼容：`_process_frames_only` 优先 `图片`、没有就退回旧 `抽帧`；`verify` 走 manifest 的 rel_path，无需改。
+- 验证：新增 `tests/test_output_layout.py` 15 项（名称清理、镜头解析、段名/图片前缀、任务目录、
+  重名加后缀、镜头目录、同镜头不同源文件、前缀过滤）；全量 **203 项通过**。
+  真实素材实测：008左/008右 任务「_地上停车场_晴天」切 1 段抽 4 张，两段任务「_地库出口_雨天」
+  验证序号按段重置（seg0001_0001…、seg0002_0001…）；目录树、`_index.csv`、映射记录镜头=左 均符合。

@@ -89,13 +89,34 @@ def build_job_dir(output_root: str, source_path: str) -> str:
     return os.path.join(output_root, f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}")
 
 
-# ---------------------------------------------------------------- 批次 / 镜头目录
-# 输出结构：<输出根>\批次_20261109_145530\<任务>\<镜头>\分段|抽帧|logs
+# ---------------------------------------------------------------- 批次 / 任务 / 镜头目录
+# 输出结构：<输出根>\批次_20261109_145530\<任务名>\<任务名>_<镜头>\视频|图片|logs
 BATCH_PREFIX = "批次_"
 DIR_ORIGIN = "原视频"      # 已停用：不再镜像源视频，保留常量仅用于识别旧任务目录
+DIR_VIDEO = "视频"         # 段文件
+DIR_IMAGE = "图片"         # 抽帧图
+DIR_LOGS = "logs"
+# 旧结构（<镜头>\分段|抽帧）：新批次不再写，仅用于认旧目录
 DIR_SEGMENTS = "分段"
 DIR_FRAMES = "抽帧"
-DIR_LOGS = "logs"
+
+# 目录/文件名里不能出现的字符（Windows 全平台通用）
+_ILLEGAL_COMP = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def clean_component(text: str, limit: int = 48) -> str:
+    """目录/文件名片段：替换非法字符，**保留首尾下划线**，去掉结尾的点与空格。
+
+    不能用 safe_name()：它会 strip("._")，把「_地上停车场_晴天」削成「地上停车场_晴天」，
+    而用户的任务名就是以下划线分段的。
+    """
+    name = _ILLEGAL_COMP.sub("_", str(text or "")).strip()
+    name = re.sub(r"\s+", " ", name)
+    name = name.rstrip(" .")
+    if len(name) > limit:
+        name = name[:limit].rstrip(" .")
+    return name
+
 
 _CAMERA_WORDS = {"F", "L", "R", "B", "T", "D", "U", "FL", "FR", "BL", "BR",
                  "FRONT", "BACK", "LEFT", "RIGHT", "TOP", "BOTTOM", "UP", "DOWN"}
@@ -128,6 +149,32 @@ def camera_tag(source_path: str) -> str:
         if tok in _CAMERA_WORDS or len(tok) <= 2:
             return tok
     return safe_name(stem, 24)
+
+
+_CAM_SUFFIX = re.compile(r"^(?P<base>.*?)[\s_\-]*(?P<cam>左|右|前|后|上|下|F|L|R|B|T|D)$",
+                         re.IGNORECASE)
+
+
+def split_camera(source_path: str) -> tuple[str, str]:
+    """文件名拆成（基底, 镜头标识）：008左.mp4 → ("008", "左")；认不出时第二项为空串。"""
+    stem = os.path.splitext(os.path.basename(source_path))[0]
+    m = _CAM_SUFFIX.match(stem)
+    if m:
+        base = m.group("base").strip(" _-")
+        if base:
+            return base, m.group("cam").upper()
+    return stem, ""
+
+
+def camera_short(source_path: str) -> str:
+    """镜头名：优先取文件名尾部的 左/右/前/后（中英文都认），认不出退回 camera_tag。
+
+    目录名与清单里都用这个短名，和监控画面上的叫法一致。
+    """
+    _base, cam = split_camera(source_path)
+    if cam:
+        return cam
+    return camera_tag(source_path)
 
 
 def resolve_job_dir(output_root: str, source_path: str, params_hash: str,
@@ -226,16 +273,25 @@ def update_frames(job_dir: str, rows: list[SegmentRow]) -> None:
     os.replace(tmp, csv_path)
 
 
-def build_seg_name(source_path: str, seg: Segment, ext: str, plan_id: str) -> str:
-    """段文件名带上起止时码；按画面时间切分时用画面时间，便于与监控画面直接对照。"""
-    stem = safe_name(os.path.splitext(os.path.basename(source_path))[0], 36)
+def build_seg_name(camera_prefix: str, seg: Segment, ext: str) -> str:
+    """段文件名：<任务名>_<镜头>_seg0001_起__止.mp4。
+
+    camera_prefix 由 worker 传（已含任务名与镜头）；起止用画面内置时间，
+    打开文件就能和监控画面对照。
+    """
     base = seg.ts_base
-    return (f"{stem}_seg{seg.idx:04d}_"
+    return (f"{camera_prefix}_seg{seg.idx:04d}_"
             f"{format_tc_file(base)}__{format_tc_file(base + seg.dur)}.{ext}")
 
 
-def build_frame_prefix(seg: Segment, plan_id: str) -> str:
-    return f"seg_{seg.idx:04d}"
+def build_frame_prefix(camera_prefix: str, seg: Segment) -> str:
+    """图片名前缀：<任务名>_<镜头>_seg0001，后面接「段内序号_画面时间」。"""
+    return f"{camera_prefix}_seg{seg.idx:04d}"
+
+
+def frame_index_name(seg: Segment) -> str:
+    """每段一份清单：平铺在同一目录里，靠段号区分，不打成一堆同名 _index.csv。"""
+    return f"_index_seg{seg.idx:04d}.csv"
 
 
 def write_manifest(job_dir: str, rows: list[SegmentRow], params: dict,

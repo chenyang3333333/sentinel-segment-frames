@@ -4,7 +4,6 @@ from __future__ import annotations
 import datetime as _dt
 import html
 import os
-import re
 import time
 from dataclasses import replace
 
@@ -25,7 +24,7 @@ from ..clock import clock_ranges_to_pts, clock_stamp, read_clock
 from ..integrity import describe_defect, scan_integrity
 from ..joblist import export_tasks, read_names
 from ..manifest import (camera_tag, load_payload, make_batch_dir,
-                        rows_from_payload)
+                        rows_from_payload, split_camera)
 from ..paths import allow_run, logs_dir, output_root
 from ..planner import parse_ranges, plan, plan_ranges, resolve_targets
 from ..probe import keyframe_stats, list_keyframes, probe_media
@@ -42,22 +41,6 @@ LEVEL_COLOR = {"info": "#b8bec5", "ok": "#7bdc8a", "warn": "#ffb020", "error": "
 
 # 镜头标识与显示顺序（四路并排时按 前/左/右/后 排，切来切去不会跳位）
 _CAM_ORDER = {"前": 0, "F": 0, "左": 1, "L": 1, "右": 2, "R": 2, "后": 3, "B": 3}
-_CAM_SUFFIX = re.compile(r"^(?P<base>.*?)[\s_\-]*(?P<cam>左|右|前|后|F|L|R|B)$",
-                         re.IGNORECASE)
-
-
-def split_camera(path: str) -> tuple[str, str]:
-    """文件名拆成（基底, 镜头标识）：003左.mp4 → ("003", "左")。
-
-    没有镜头标识时第二项为空，判定为「自己一组」。
-    """
-    stem = os.path.splitext(os.path.basename(path))[0]
-    m = _CAM_SUFFIX.match(stem)
-    if m:
-        base = m.group("base").strip(" _-")
-        if base:
-            return base, m.group("cam").upper()
-    return stem, ""
 
 
 def _elapsed_text(seconds: float) -> str:

@@ -352,9 +352,9 @@ def _rows_for(items: list[tuple[str, float]], seqs: list[int], seg: Segment,
     return rows
 
 
-def _write_index(frames_dir: str, rows: list[list]) -> None:
+def _write_index(path: str, rows: list[list]) -> None:
     try:
-        with open(os.path.join(frames_dir, "_index.csv"), "w",
+        with open(path, "w",
                   encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
             w.writerow(["文件名", "序号", "段内偏移(s)", "绝对时间(s)", "墙钟时间",
@@ -375,6 +375,8 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
                     retries: int = 1, workers: int = _MAX_WORKERS,
                     dense_threshold: int = 240,
                     alt_source: str = "",
+                    index_name: str = "_index.csv",
+                    failures_name: str = "_failures.csv",
                     on_note=None) -> ExtractResult:
     """抽一段的帧，返回 ExtractResult（含失败清单），并写 _index.csv。
 
@@ -404,7 +406,7 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
             if on_note:
                 on_note(f"段 {seg.idx:04d} 用密集采样一次解码，{len(items)} 张")
             rows = _rows_for(items, seqs, seg, base_wallclock)
-            _write_index(frames_dir, rows)
+            _write_index(os.path.join(frames_dir, index_name), rows)
             return ExtractResult(items, [], "dense")
         if on_note:
             on_note(f"段 {seg.idx:04d} 密集采样未通过自证，已回退逐张抽取（{note}）")
@@ -471,7 +473,7 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
                      f"{abs_sec:.3f}", _wallclock(base_wallclock, abs_sec),
                      format_tc(abs_sec), format_tc(seg.ts_base + offset),
                      note_by_path.get(path, "")])
-    _write_index(frames_dir, rows)
+    _write_index(os.path.join(frames_dir, index_name), rows)
     if failures:
-        _write_failures(os.path.join(frames_dir, "_failures.csv"), failures)
+        _write_failures(os.path.join(frames_dir, failures_name), failures)
     return ExtractResult(results, failures, "sparse", rescued)
