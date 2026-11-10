@@ -156,7 +156,7 @@
 - 纳入版本库：`main.py`、`src\`、`tests\`（含 `tests\baseline_p0\` 16 个回归基线）、`sentinel.spec`、`requirements.txt`、`README.md`、`HANDOFF.md`、`.gitignore`、`打包.bat`、三个启动脚本。
 - 不入库（见 `.gitignore`）：`dist\`、`build\`、`_probe\`、`output\`、`logs\`、`third_party\`（181MB 二进制）、`config\settings.json`、`config\_ui\`、`config\clock_cache.json`、`.workbuddy\`、`.stfolder\`。
 - 拿到仓库后要跑起来还需：`pip install -r requirements.txt`，并把 `third_party\ffmpeg\`（ffmpeg.exe/ffprobe.exe + 运行库）放回原位，否则切段与读画面时间不可用。
-- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（62 项）。
+- 常用：`git log --oneline`、`git status`、`git diff`。提交前先跑 `python -m unittest discover -s tests`（83 项）。
 
 ## 已修复：段文件「电影和电视」打不开（2026-11-09）
 
@@ -279,3 +279,31 @@
     切 18:35:00-18:35:10 → 10.000s/300 帧，落点残差仅 -0.30s（不做漂移追踪时会偏 12 秒）。
   - 单测 79 项全过（新增 10 项：跳变表换算、跨跳变收短、扫描定位、段尾落点）。
 - 已知取舍：跨跳变的段会**变短**（被跳过的画面本来就不存在），不会补足标称时长。
+
+## 新增：画面时钟跳变标记到裁切轨道（2026-11-10，v1.0.6）
+
+- 动机：v1.0.5 能扫出全片跳变，但结果只在日志里；用户在时间轴上标时间段时看不到
+  「这里时间断过」，容易把切点标在被跳过的空洞里。
+- 数据（`src/clock.py`）：
+  - `scan_clock_jumps` 的每条跳变表从 3 位扩到 4 位 `[锚点pts, 跳变后offset, 是否突变, 跳变前offset]`，
+    第 4 位是二分前的精确偏移，界面靠它算「跳了多少秒」；老缓存的 3 位表仍兼容
+    （缺第 4 位时退回上一采样点偏移）。
+  - 新增 `ClockAnchor.jump_events()`：只返回**突变**，每条含 `pts / delta / forward / before / after`；
+    缓慢漂移不返回（换算时已逐点修正，画出来只是噪点）。
+  - `delta` 按 `math.floor(跳变后) - math.floor(跳变前)` 算：OSD 只显示到秒，这样
+    「+74s」与标签上的 `18:18:15 → 18:19:29` 严格对得上（用 round 会显示成 +73s）。
+  - `read_clock(..., force=True)`：忽略缓存重读 + 重扫，扫完仍写回缓存。
+- 界面（`src/ui/widgets.py`、`src/ui/main_window.py`）：
+  - `TimelineWidget.set_jumps()` 在轨道上画**9px 半透明色带 + 虚线**，色带上方写 `+74s / -31s`：
+    红色 `#ff6b5a` = 画面时间前跳（这段时间的画面在码流里不存在），
+    橙色 `#ffb020` = 画面时钟回退（这段画面会重复）。标签有两条道，撞上「起」「止」方块时自动下移一道。
+  - 鼠标停在标记上出多行提示：跳变方向与秒数、跳变前后画面时间、码流位置、这条跳变对切段的影响。
+  - 「分段」页新增跳变摘要 `lbl_jumps`（几处、每处的码流位置与跳变秒数）+「重新检测」按钮
+    （`scan_clock_jumps()`，后台跑，不卡界面）；读时钟结束自动填充，无需手动点。
+  - 日志逐条 warn：`画面时钟前跳 74 秒：码流 00:19:27 处，画面 18:18:15 → 18:19:29`，
+    并按 (文件, 位置) 去重，切镜头再切回来不重复刷。
+- 验证：单测 83 项全过（新增 4 项：前跳/回退事件、漂移不产生事件、老 3 位缓存兼容）；
+  合成跳变样本与现场 008右（2487s，13 个采样点，28.1s）都只出一处事件
+  `pts=1167.43 +74s 18:18:15 → 18:19:29`；离屏渲染确认色带/标签/悬停提示不压刻度、不挡播放头。
+- 取舍：跳变在码流里就是一个点，色带只能画成窄带（不是一段宽度）；被跳过的时长通过标签
+  秒数与悬停提示表达。

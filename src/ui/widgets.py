@@ -102,19 +102,22 @@ class MarkSlider(QSlider):
 
 
 class TimelineWidget(QWidget):
-    """整片时间轴：段块、关键帧刻度、切点、标记首尾、播放头。"""
+    """整片时间轴：段块、关键帧刻度、切点、标记首尾、播放头、画面时钟跳变。"""
 
     seekRequested = pyqtSignal(float)
     markMoved = pyqtSignal(str, float)      # "in"/"out", 视频内秒数（拖动中）
     markReleased = pyqtSignal(str, float)   # 松手时再发一次，用于提交区间
 
     PAD = 10
+    JUMP_FORWARD = QColor("#ff6b5a")        # 画面时钟前跳：那段时间的画面不存在
+    JUMP_BACKWARD = QColor("#ffb020")       # 画面时钟回退：那段时间的画面会重复
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.duration = 0.0
         self.keyframes: list[float] = []
         self.segments: list = []
+        self.jumps: list[dict] = []
         self.playhead = 0.0
         self.mark_in: float | None = None
         self.mark_out: float | None = None
@@ -127,10 +130,16 @@ class TimelineWidget(QWidget):
         self.duration = max(0.0, duration)
         self.keyframes = list(keyframes or [])
         self.playhead = 0.0
+        self.jumps = []
         self.update()
 
     def set_segments(self, segments: list) -> None:
         self.segments = list(segments or [])
+        self.update()
+
+    def set_jumps(self, events: list | None) -> None:
+        """画面时钟跳变事件（来自 ClockAnchor.jump_events）。"""
+        self.jumps = [e for e in (events or []) if isinstance(e, dict)]
         self.update()
 
     def set_marks(self, start: float | None, end: float | None) -> None:
@@ -160,6 +169,35 @@ class TimelineWidget(QWidget):
             if value is not None and abs(self._x(value) - x) <= 6:
                 return name
         return None
+
+    def _jump_at(self, x: int) -> dict | None:
+        """鼠标落在哪个跳变标记上（6px 热区）。"""
+        if self.duration <= 0:
+            return None
+        best, dist = None, 7
+        for ev in self.jumps:
+            try:
+                d = abs(self._x(float(ev.get("pts") or 0.0)) - x)
+            except (TypeError, ValueError):
+                continue
+            if d <= dist:
+                best, dist = ev, d
+        return best
+
+    @staticmethod
+    def _jump_tip(ev: dict) -> str:
+        delta = float(ev.get("delta") or 0.0)
+        pts = float(ev.get("pts") or 0.0)
+        before = str(ev.get("before") or "")[-8:]
+        after = str(ev.get("after") or "")[-8:]
+        head = "画面时钟前跳" if delta >= 0 else "画面时钟回退"
+        body = [f"{head} {abs(delta):.0f} 秒",
+                f"{before} → {after}",
+                f"码流位置 {format_tc(pts)}"]
+        body.append("被跳过的这几秒画面在码流里并不存在，跨跳变的段会按真实内容收短"
+                    if delta >= 0 else
+                    "画面时间被拨回，这几秒内容会重复出现一次")
+        return "\n".join(body)
 
     def _tick_step(self) -> float:
         for step in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200):
@@ -195,6 +233,48 @@ class TimelineWidget(QWidget):
             p.setBrush(color)
             p.drawRoundedRect(QRectF(x1, top + 1, max(1, x2 - x1 - 1),
                                      bottom - top - 2), 3, 3)
+
+        # 画面时钟跳变：整条轨道打一条半透明色带 + 虚线，跳过的秒数标在带子上
+        if self.jumps:
+            mark_x = [self._x(v) for v in (self.mark_in, self.mark_out)
+                      if v is not None]
+            # 标签两条道：第一道与「起」「止」方块同高，撞上了就往下挪一道
+            lanes: list[list[tuple[float, float]]] = [
+                [(x - 16, x + 2) for x in mark_x], []]
+            lane_y = (top + 2, top + 20)
+            old_font = p.font()
+            p.setFont(QFont("Consolas", 7))
+            for ev in self.jumps:
+                try:
+                    x = self._x(float(ev.get("pts") or 0.0))
+                    delta = float(ev.get("delta") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                color = self.JUMP_FORWARD if delta >= 0 else self.JUMP_BACKWARD
+                fill = QColor(color)
+                fill.setAlpha(58)
+                band = 9
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(fill)
+                p.drawRect(QRect(x - band // 2, top, band, bottom - top))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(color, 1, Qt.PenStyle.DashLine))
+                p.drawLine(x, top - 5, x, bottom + 1)
+                text = ("+" if delta >= 0 else "-") + f"{abs(delta):.0f}s"
+                tw = p.fontMetrics().horizontalAdvance(text) + 8
+                lx = min(max(self.PAD, x - tw // 2), max(self.PAD, w - self.PAD - tw))
+                lane = next((i for i, used in enumerate(lanes)
+                             if not any(lx < b and lx + tw > a for a, b in used)), None)
+                if lane is None:                      # 两条道都占满了就不写字，只留色带
+                    continue
+                lanes[lane].append((lx - 2, lx + tw + 2))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(color)
+                p.drawRoundedRect(QRectF(lx, lane_y[lane], tw, 12), 3, 3)
+                p.setPen(QColor("#14171a"))
+                p.drawText(QRect(lx, lane_y[lane], tw, 12),
+                           Qt.AlignmentFlag.AlignCenter, text)
+            p.setFont(old_font)
 
         # 关键帧刻度（按像素列抽稀）
         if self.keyframes and self.duration > 0:
@@ -291,6 +371,11 @@ class TimelineWidget(QWidget):
             self.markMoved.emit(self._drag, t)
             return
         self._hover_x = x
+        ev = self._jump_at(x) if self._hit(x) is None else None
+        if ev is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip(self._jump_tip(ev))
+            return
         self.setCursor(Qt.CursorShape.SizeHorCursor if self._hit(x) is not None
                        else Qt.CursorShape.PointingHandCursor)
         self.setToolTip(format_tc(self._t(x)))

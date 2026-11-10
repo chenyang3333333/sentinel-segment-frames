@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import math
 import os
 import re
 import subprocess
@@ -110,6 +111,48 @@ class ClockAnchor:
             if off + p > epoch + 1e-6:
                 return p
         return max(0.0, epoch - self.offset_at(max(0.0, guess)))
+
+    def jump_events(self) -> list[dict]:
+        """把 jumps 表整理成界面 / 日志可直接用的「画面时钟跳变」事件（只留突变）。
+
+        每条：{pts, delta, forward, before, after}
+          pts      码流里跳变那一帧的 PTS
+          delta    OSD 一次跳过/回拨多少秒（正=前跳，负=回退）
+          before   跳变前的画面时间（跳变前后同一 pts 上的 OSD）
+          after    跳变后的画面时间
+
+        缓慢漂移（每 200 秒零点几秒）不返回：换算时已逐点修正，画到轨道上只是噪点。
+        """
+        events: list[dict] = []
+        prev_off = self.offset
+        for item in self.jumps:
+            try:
+                p, off = float(item[0]), float(item[1])
+                big = bool(item[2]) if len(item) > 2 else False
+            except (TypeError, ValueError, IndexError):
+                continue
+            before = prev_off
+            if len(item) > 3:                       # 扫描时记下的「跳变前」精确偏移
+                try:
+                    before = float(item[3])
+                except (TypeError, ValueError):
+                    before = prev_off
+            prev_off = off
+            if not big:
+                continue
+            before_ep = before + p
+            after_ep = off + p
+            # 跳变量按「画面时间的整秒差」算：OSD 只显示到秒，用户看到的跳变
+            # 就是 18:18:15 → 18:19:29（74 秒），不能显示成 73 秒。
+            delta = float(math.floor(after_ep) - math.floor(before_ep))
+            events.append({
+                "pts": p,
+                "delta": delta,
+                "forward": delta >= 0,
+                "before": _epoch_text(before_ep),
+                "after": _epoch_text(after_ep),
+            })
+        return events
 
     def jump_crossing(self, p0: float, p1: float) -> bool:
         """[p0, p1] 之间是否有**突变式**跳变（决定段长要不要按真实内容修正）。
@@ -543,6 +586,7 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
             continue
         p, ep = got
         anchor_pts, big = p, 0
+        pre_off = off                           # 跳变前偏移量，界面要显示「跳了多少秒」
         for _attempt in range(3):
             residual = ep - (off + p)
             if abs(residual) < jump_min:
@@ -554,7 +598,7 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
             big = 1
         if not big:
             off = ep - p                      # 缓慢漂移：按采样点跟进偏移
-        jumps.append([round(anchor_pts, 3), round(off, 3), big])
+        jumps.append([round(anchor_pts, 3), round(off, 3), big, round(pre_off, 3)])
         samples.append([round(p, 3), _epoch_text(off + p), _epoch_text(ep),
                         int(abs(ep - (off + p)) <= tol)])
         last_pts = p
@@ -562,17 +606,20 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
 
 
 def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
-               scan: bool = True) -> ClockAnchor:
+               scan: bool = True, force: bool = False) -> ClockAnchor:
     """读画面内置时间并锚定到 PTS。失败返回 ok=False 的锚点，不抛异常。
 
     scan=True 时会全片采样，把录像机对时造成的 OSD 跳变全部找出来，存进
     anchor.jumps；换算时按跳变分段取偏移量，跳几次都不会整体偏掉。
+
+    force=True 时忽略缓存重新读 + 重扫（界面上「重新检测跳变」用），扫完仍会
+    把新结果写回缓存。
     """
     if not ocr_available():
         return ClockAnchor(ok=False, message="未安装 OCR 组件，无法读取画面时间")
 
     key = _cache_key(path)
-    if use_cache:
+    if use_cache and not force:
         cached = _load_cache().get(key)
         if cached:
             anchor = ClockAnchor.from_dict(cached)

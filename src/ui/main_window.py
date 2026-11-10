@@ -79,17 +79,22 @@ class _VerifyTask(QRunnable):
 
 
 class _ClockTask(QRunnable):
-    """后台读画面内置时间（OCR 首次约数秒，不能卡界面）。"""
+    """后台读画面内置时间（OCR 首次约数秒，不能卡界面）。
 
-    def __init__(self, path: str, duration: float):
+    force=True 时忽略缓存重读 + 重扫全片（界面上「重新检测」用）。
+    """
+
+    def __init__(self, path: str, duration: float, force: bool = False):
         super().__init__()
         self.path = path
         self.duration = duration
+        self.force = force
         self.signals = _TaskSignals()
 
     def run(self) -> None:
         try:
-            self.signals.done.emit(self.path, read_clock(self.path, self.duration))
+            self.signals.done.emit(
+                self.path, read_clock(self.path, self.duration, force=self.force))
         except Exception as exc:  # noqa: BLE001
             self.signals.error.emit(self.path, str(exc))
 
@@ -112,6 +117,7 @@ class MainWindow(QMainWindow):
         self._summary: dict[str, list] = {}
         self._jobs: list[dict] = []
         self._history: list[dict] = []          # 撤销栈：每步前的首尾标记与任务快照          # 本次要跑的任务：{ranges, master, label}
+        self._logged_jumps: set[tuple[str, float]] = set()   # 跳变日志去重（换镜头再切回来不重复刷）
         self._last_batch: str = ""
         self.worker: JobWorker | None = None
         self.last_job_dir = ""
@@ -385,6 +391,26 @@ class MainWindow(QMainWindow):
         self.lbl_clock.setObjectName("hint")
         self.lbl_clock.setWordWrap(True)
         bv.addWidget(self.lbl_clock)
+
+        # 画面时钟跳变：全片扫描出的跳变点直接标在下面的时间轴轨道上
+        row_j = QHBoxLayout()
+        row_j.setSpacing(6)
+        self.lbl_jumps = QLabel("画面时钟跳变：选择视频后自动检测")
+        self.lbl_jumps.setObjectName("hint")
+        self.lbl_jumps.setWordWrap(True)
+        self.lbl_jumps.setToolTip(
+            "录像机中途对时，画面上的时间会瞬间跳几十秒到几分钟。\n"
+            "跳变点会画在时间轴上：红色＝画面时间前跳（这段画面不存在），\n"
+            "橙色＝画面时间回退（这段画面会重复）。鼠标停在标记上可看详情。")
+        row_j.addWidget(self.lbl_jumps, 1)
+        self.btn_jumps = QPushButton("重新检测")
+        self.btn_jumps.setFixedSize(84, 26)
+        self.btn_jumps.setToolTip(
+            "忽略缓存，重新读画面时间并把全片每约 200 秒采一点，找出所有时钟跳变。\n"
+            "首次检测随视频一起自动做（约 10~30 秒）；这里用于换了时间段或怀疑漏检时重扫。")
+        self.btn_jumps.clicked.connect(self.scan_clock_jumps)
+        row_j.addWidget(self.btn_jumps)
+        bv.addLayout(row_j)
 
         self.lbl_plan = QLabel("在预览区标一段起止，点「设为终点」即加入任务")
         self.lbl_plan.setObjectName("hint")
@@ -820,6 +846,8 @@ class MainWindow(QMainWindow):
         self.clear_marks()
         self.timeline.set_media(0, [])
         self.timeline.set_segments([])
+        self.lbl_jumps.setText("画面时钟跳变：选择视频后自动检测")
+        self.btn_jumps.setEnabled(True)
         self.thumbs.clear_frames()
         self.vplayer.stop()
         self.vplayer.fallback.image_label.setText("未载入视频")
@@ -837,6 +865,9 @@ class MainWindow(QMainWindow):
             return
         self.cur_path = path
         self.cur_clock = None
+        self.timeline.set_jumps([])
+        self.btn_jumps.setEnabled(True)
+        self.lbl_jumps.setText("画面时钟跳变：正在检测…")
         self.clear_marks()
         self.thumbs.clear_frames()
         cached = self.cache.get(path)
@@ -856,17 +887,34 @@ class MainWindow(QMainWindow):
             self.vplayer.fallback.image_label.setText("正在探测…")
 
     # ------------------------------------------------------------ 画面内置时间
-    def _load_clock(self, path: str) -> None:
+    def _load_clock(self, path: str, force: bool = False) -> None:
         if not allow_run("load_clock"):
             return
-        self.cur_clock = None
-        self.lbl_clock.setText("正在读取画面内置时间（首次约需数秒，之后走缓存）…")
-        task = _ClockTask(path, self.cur_info.duration if self.cur_info else 0.0)
+        if not force:
+            self.cur_clock = None
+        self.lbl_clock.setText("正在重新扫描画面时钟（全片采样，约 10~30 秒）…"
+                               if force else
+                               "正在读取画面内置时间（首次约需数秒，之后走缓存）…")
+        task = _ClockTask(path, self.cur_info.duration if self.cur_info else 0.0,
+                          force=force)
         task.signals.done.connect(self._on_clock_done)
         task.signals.error.connect(self._on_clock_error)
         QThreadPool.globalInstance().start(task)
 
+    def scan_clock_jumps(self) -> None:
+        """「重新检测」：忽略缓存重读画面时间并重扫全片跳变。"""
+        if not allow_run("scan_jumps"):
+            return
+        if not self.cur_path or self.cur_info is None:
+            QMessageBox.information(self, "提示", "先在左侧队列里选一个视频。")
+            return
+        self.btn_jumps.setEnabled(False)
+        self.lbl_jumps.setText("正在全片扫描画面时钟（每约 200 秒采一点，约 10~30 秒）…")
+        self.log("info", f"重新检测画面时钟跳变：{os.path.basename(self.cur_path)}")
+        self._load_clock(self.cur_path, force=True)
+
     def _on_clock_done(self, path: str, anchor) -> None:
+        self.btn_jumps.setEnabled(True)
         if path != self.cur_path or not self.clock_mode():
             return
         self.cur_clock = anchor
@@ -879,13 +927,56 @@ class MainWindow(QMainWindow):
             self.lbl_clock.setText(
                 f"画面时间 <b>{anchor.osd_text_at(0)}</b> → <b>{anchor.osd_text_at(dur)}</b>"
                 f"　<span style='color:#8ab4f8'>{html.escape(anchor.message)}</span>")
+        self._apply_jumps(anchor)
         self._schedule_replan()
 
+    def _apply_jumps(self, anchor) -> None:
+        """把全片扫描到的画面时钟跳变画到时间轴上，并写一行摘要 + 逐条日志。"""
+        events = anchor.jump_events() if (anchor is not None and anchor.ok) else []
+        self.timeline.set_jumps(events)
+        if anchor is None or not anchor.ok:
+            self.lbl_jumps.setText("画面时钟跳变：未读到画面时间，无法检测")
+            return
+        if not anchor.scanned:
+            self.lbl_jumps.setText(
+                "<span style='color:#8ab4f8'>本片未做全片扫描</span>"
+                "（输出页勾选「全片扫描画面时钟跳变」后点「重新检测」）")
+            return
+        if not events:
+            self.lbl_jumps.setText(
+                f"<span style='color:#7bdc8a'>画面时钟连续</span>"
+                f"（全片 {len(anchor.samples)} 个采样点，无跳变）")
+            return
+        parts = []
+        for ev in events:
+            d = float(ev.get("delta") or 0.0)
+            parts.append(f"{format_tc_short(float(ev.get('pts') or 0.0))} "
+                         f"{'+' if d >= 0 else '-'}{abs(d):.0f}s")
+        self.lbl_jumps.setText(
+            f"<span style='color:#ff8a80'>{len(events)} 处跳变</span>："
+            + "；".join(parts)
+            + "　<span style='color:#6b737b'>已标在时间轴</span>")
+        for ev in events:
+            key = (self.cur_path, round(float(ev.get("pts") or 0.0), 1))
+            if key in self._logged_jumps:
+                continue
+            self._logged_jumps.add(key)
+            d = float(ev.get("delta") or 0.0)
+            self.log("warn",
+                     f"画面时钟{'前跳' if d >= 0 else '回退'} {abs(d):.0f} 秒：码流 "
+                     f"{format_tc(float(ev.get('pts') or 0.0))} 处，画面 "
+                     f"{str(ev.get('before') or '')[-8:]} → "
+                     f"{str(ev.get('after') or '')[-8:]}")
+            if d > 0:
+                self.log("warn", "　└ 这段时间的画面在码流里不存在，跨跳变的段会按真实内容收短")
+
     def _on_clock_error(self, path: str, message: str) -> None:
+        self.btn_jumps.setEnabled(True)
         if path != self.cur_path:
             return
         self.lbl_clock.setText(
             f"<span style='color:#ff8a80'>读取画面时间失败：{html.escape(message)}</span>")
+        self.lbl_jumps.setText("画面时钟跳变：读取失败，未能检测")
 
     # ------------------------------------------------------------ 规划预览
     def _mark_range_text(self) -> str:

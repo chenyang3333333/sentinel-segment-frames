@@ -256,6 +256,9 @@ class TestScanJumps(unittest.TestCase):
         self.assertEqual(len(big), 1)
         self.assertAlmostEqual(big[0][0], 240.0, delta=2.0 / FPS)
         self.assertAlmostEqual(big[0][1] - DAY0, 84.0, delta=1.1)
+        # 第 4 位记着「跳变前」的偏移量，界面靠它算跳了多少秒
+        self.assertEqual(len(big[0]), 4)
+        self.assertAlmostEqual(big[0][3] - DAY0, 0.0, delta=0.05)
 
     def test_two_jumps_like_field_sample(self):
         jumps, _s = self._scan(1000.0, [(300.0, 84.0), (700.0, 277.0)], 10)
@@ -265,6 +268,48 @@ class TestScanJumps(unittest.TestCase):
         self.assertAlmostEqual(big[0][1] - DAY0, 84.0, delta=1.1)
         self.assertAlmostEqual(big[1][0], 700.0, delta=2.0 / FPS)
         self.assertAlmostEqual(big[1][1] - DAY0, 361.0, delta=1.1)
+
+
+class TestJumpEvents(unittest.TestCase):
+    """界面标记用的事件表：只留突变，带跳变前后的画面时间与跳变量。"""
+
+    BASE = DAY0 + 1000.0            # pts=0 时画面时间是当天第 1000 秒（00:16:40）
+
+    def test_forward_jump(self):
+        a = ClockAnchor(ok=True, offset=self.BASE, scanned=True,
+                        jumps=[[100.0, self.BASE + 84.0, 1, self.BASE],
+                               [200.0, self.BASE + 84.4, 0, self.BASE + 84.0]])
+        ev = a.jump_events()
+        self.assertEqual(len(ev), 1)
+        self.assertAlmostEqual(ev[0]["pts"], 100.0)
+        self.assertAlmostEqual(ev[0]["delta"], 84.0, places=3)
+        self.assertTrue(ev[0]["forward"])
+        self.assertEqual(ev[0]["before"][-8:], "00:18:20")
+        self.assertEqual(ev[0]["after"][-8:], "00:19:44")
+
+    def test_backward_jump(self):
+        a = ClockAnchor(ok=True, offset=self.BASE, scanned=True,
+                        jumps=[[100.0, self.BASE - 31.0, 1, self.BASE]])
+        ev = a.jump_events()
+        self.assertEqual(len(ev), 1)
+        self.assertAlmostEqual(ev[0]["delta"], -31.0, places=3)
+        self.assertFalse(ev[0]["forward"])
+        self.assertEqual(ev[0]["before"][-8:], "00:18:20")
+        self.assertEqual(ev[0]["after"][-8:], "00:17:49")
+
+    def test_drift_only_yields_no_event(self):
+        a = ClockAnchor(ok=True, offset=self.BASE, scanned=True,
+                        jumps=[[100.0, self.BASE + 0.4, 0, self.BASE],
+                               [200.0, self.BASE + 0.9, 0, self.BASE + 0.4]])
+        self.assertEqual(a.jump_events(), [])
+
+    def test_old_three_field_table_still_works(self):
+        """老缓存里 jumps 只有 3 位，缺「跳变前偏移」时退回上一采样点。"""
+        a = ClockAnchor(ok=True, offset=self.BASE, scanned=True,
+                        jumps=[[100.0, self.BASE + 84.0, 1]])
+        ev = a.jump_events()
+        self.assertEqual(len(ev), 1)
+        self.assertAlmostEqual(ev[0]["delta"], 84.0, places=3)
 
 
 class TestLandRangeTail(unittest.TestCase):
