@@ -23,6 +23,7 @@ from .. import sampling
 from ..config import Settings, load_settings, sampling_arg, save_settings, set_sampling_arg
 from ..clock import clock_ranges_to_pts, clock_stamp, read_clock
 from ..integrity import describe_defect, scan_integrity
+from ..joblist import export_tasks, read_names
 from ..manifest import (camera_tag, load_payload, make_batch_dir,
                         rows_from_payload)
 from ..paths import allow_run, logs_dir, output_root
@@ -256,6 +257,7 @@ class MainWindow(QMainWindow):
             sc = QShortcut(QKeySequence(key), self.tbl_jobs, self.del_job)
             sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.tbl_jobs.itemSelectionChanged.connect(self._on_job_selected)
+        self.tbl_jobs.itemChanged.connect(self._on_job_item_changed)
 
     def _on_job_selected(self) -> None:
         """任务列表选中某条时，把它的第一段在轨道上点亮，两边对得上号。"""
@@ -631,26 +633,45 @@ class MainWindow(QMainWindow):
         self.btn_clear_jobs = QPushButton("清空")
         self.btn_clear_jobs.setToolTip("清掉任务列表里的全部任务")
         self.btn_clear_jobs.clicked.connect(self.clear_jobs)
+        self.btn_export_tasks = QPushButton("导出任务表")
+        self.btn_export_tasks.setToolTip(
+            "把任务列表导出成 Excel：每行一条任务，带固定编号。\n"
+            "在「名称」列填好名字后，点「导入名称」就能批量改名（不用一条条手输）。\n"
+            "名称会进输出目录名：任务01_<名称>_主自动")
+        self.btn_export_tasks.clicked.connect(self.export_task_sheet)
+        self.btn_import_tasks = QPushButton("导入名称")
+        self.btn_import_tasks.setToolTip(
+            "选填好的任务表（xlsx/csv），按「编号」把「名称」写回每条任务。\n"
+            "编号列不要改；名称留空的行保持原样。")
+        self.btn_import_tasks.clicked.connect(self.import_task_names)
         bar.addWidget(self.btn_del_job)
         bar.addWidget(self.btn_clear_jobs)
+        bar.addSpacing(6)
+        bar.addWidget(self.btn_export_tasks)
+        bar.addWidget(self.btn_import_tasks)
         bar.addStretch(1)
         bv.addLayout(bar)
 
-        self.tbl_jobs = QTableWidget(0, 4)
-        self.tbl_jobs.setHorizontalHeaderLabels(["#", "时间段（内置时间）", "主镜头", "段数"])
+        self.tbl_jobs = QTableWidget(0, 5)
+        self.tbl_jobs.setHorizontalHeaderLabels(
+            ["编号", "名称（可双击改，或导出到 Excel 批量填）", "时间段（内置时间）", "主镜头", "段数"])
         self.tbl_jobs.verticalHeader().setVisible(False)
         self.tbl_jobs.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_jobs.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.tbl_jobs.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        # 只有「名称」列允许编辑：其它列给的是事实数据，改了就和不出来
+        self.tbl_jobs.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked
+                                      | QAbstractItemView.EditTrigger.EditKeyPressed)
         self.tbl_jobs.setMinimumHeight(108)
         jh = self.tbl_jobs.horizontalHeader()
         jh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.tbl_jobs.setColumnWidth(0, 34)
-        jh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        jh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.tbl_jobs.setColumnWidth(2, 88)
+        self.tbl_jobs.setColumnWidth(0, 44)
+        jh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.tbl_jobs.setColumnWidth(1, 170)
+        jh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         jh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self.tbl_jobs.setColumnWidth(3, 56)
+        self.tbl_jobs.setColumnWidth(3, 80)
+        jh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_jobs.setColumnWidth(4, 52)
         bv.addWidget(self.tbl_jobs, 1)
         g.addWidget(box, 1)
 
@@ -867,7 +888,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 设置同步
     def _apply_settings(self) -> None:
         s = self.settings
-        self._restore_jobs_from_text(s.custom_ranges)
+        self._restore_jobs_from_text(s.custom_ranges, s.job_nos, s.job_names)
         self.ed_mark_in.setPlaceholderText("起点 18:03:30")
         self.ed_mark_out.setPlaceholderText("终点 18:04:00")
         self.ck_extract.setChecked(s.extract_frames)
@@ -898,7 +919,11 @@ class MainWindow(QMainWindow):
         s.precision_mode = "encode"
         s.snap_policy = "floor"
         # 任务列表就是唯一的时间段来源，顺带存进设置里，下次启动自动恢复
-        s.custom_ranges = "\n".join(j.get("ranges", "") for j in self._jobs if j.get("ranges"))
+        keep = [j for j in self._jobs if j.get("ranges")]
+        s.custom_ranges = "\n".join(j.get("ranges", "") for j in keep)
+        # 编号与名称跟着存：下次启动列表还是同一套号，之前填的 Excel 不会错位
+        s.job_nos = [self._job_no(j, i) for i, j in enumerate(keep, 1)]
+        s.job_names = [j.get("name", "") or "" for j in keep]
         s.extract_frames = self.ck_extract.isChecked()
         s.sampling_mode = self.cmb_sampling.currentData() or "time"
         set_sampling_arg(s, self.sp_sampling.value())
@@ -1997,6 +2022,20 @@ class MainWindow(QMainWindow):
         self._sync_marks()
 
     # ------------------------------------------------------------ 任务列表
+    def _job_no(self, job: dict, fallback: int = 1) -> int:
+        """取任务编号；旧配置里可能是字符串或缺失，一律兜成整数。"""
+        try:
+            return int(job.get("no") or fallback)
+        except (TypeError, ValueError):
+            return fallback
+
+    def _next_job_no(self) -> int:
+        """下一个任务编号：取现有最大号 +1。
+
+        删了中间一条也不重排——编号是给 Excel 配对用的，重排会让填好的表错位。
+        """
+        return max((self._job_no(j, 0) for j in self._jobs), default=0) + 1
+
     def _push_job(self, text: str, master: str | None = None, snapshot: bool = True) -> bool:
         """把一段「起-止」排进任务列表；同一段 + 同一主镜头不重复加。"""
         if not allow_run("add_job"):
@@ -2018,22 +2057,24 @@ class MainWindow(QMainWindow):
         label = head + (f" 等 {len(pairs)} 段" if len(pairs) > 1 else "")
         if snapshot:
             self._snapshot()
-        self._jobs.append({"ranges": text, "master": master,
+        no = self._next_job_no()
+        self._jobs.append({"ranges": text, "master": master, "no": no, "name": "",
                            "label": label, "count": len(pairs)})
         self._sync_jobs()                     # 表格 + 轨道段块一起更新，别只更新一半
         self._select_job(len(self._jobs) - 1)
         self.tbl_jobs.scrollToBottom()
         who = camera_tag(master) if master else "自动（各镜头各读自己的画面时间）"
-        self.log("info", f"已排任务 {len(self._jobs)}：{text}｜主镜头 {who}")
+        self.log("info", f"已排任务 {len(self._jobs)}：{text}｜编号 {no:02d}｜主镜头 {who}")
         return True
 
-    def _restore_jobs_from_text(self, text: str) -> None:
+    def _restore_jobs_from_text(self, text: str, nos: list | None = None,
+                                names: list | None = None) -> None:
         """上次保存的时间段 → 任务列表（主镜头一律按「自动」）。"""
         self._jobs = []
-        for line in (text or "").splitlines():
-            line = line.strip()
-            if not line:
-                continue
+        lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+        nos = list(nos or [])
+        names = list(names or [])
+        for i, line in enumerate(lines):
             try:
                 pairs = parse_clock_ranges(line)
             except ValueError:
@@ -2041,8 +2082,10 @@ class MainWindow(QMainWindow):
             if not pairs:
                 continue
             head = f"{format_clock(round(pairs[0][0]))} → {format_clock(round(pairs[0][1]))}"
+            no = int(nos[i]) if i < len(nos) and str(nos[i]).isdigit() else i + 1
             self._jobs.append({
-                "ranges": line, "master": "",
+                "ranges": line, "master": "", "no": no,
+                "name": (names[i] if i < len(names) else "") or "",
                 "label": head + (f" 等 {len(pairs)} 段" if len(pairs) > 1 else ""),
                 "count": len(pairs)})
         self._refresh_jobs()
@@ -2107,16 +2150,129 @@ class MainWindow(QMainWindow):
         self.log("info", f"撤销一步：标记 {mark}，任务剩 {len(self._jobs)} 条")
 
     def _refresh_jobs(self) -> None:
-        self.tbl_jobs.setRowCount(len(self._jobs))
-        for i, job in enumerate(self._jobs):
-            values = [str(i + 1), job.get("label", ""),
-                      camera_tag(job["master"]) if job.get("master") else "自动",
-                      str(job.get("count", 1))]
-            for j, v in enumerate(values):
-                item = QTableWidgetItem(v)
-                if j in (0, 2, 3):
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.tbl_jobs.setItem(i, j, item)
+        self.tbl_jobs.blockSignals(True)          # 重填期间别触发 itemChanged 回写
+        try:
+            self.tbl_jobs.setRowCount(len(self._jobs))
+            for i, job in enumerate(self._jobs):
+                values = [f"{self._job_no(job, i + 1):02d}",
+                          job.get("name", ""),
+                          job.get("label", ""),
+                          camera_tag(job["master"]) if job.get("master") else "自动",
+                          str(job.get("count", 1))]
+                for j, v in enumerate(values):
+                    item = QTableWidgetItem(v)
+                    if j == 1:
+                        item.setToolTip("双击改名称；也可以「导出任务表」到 Excel 批量填，再「导入名称」。\n"
+                                        "名称会进输出目录名：任务01_<名称>_主自动")
+                    else:
+                        # 只有名称列可编辑：编号/时间段是配对依据，改了表就对不上
+                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    if j in (0, 3, 4):
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.tbl_jobs.setItem(i, j, item)
+        finally:
+            self.tbl_jobs.blockSignals(False)
+
+    def _on_job_item_changed(self, item: QTableWidgetItem) -> None:
+        """名称列手工改完，写回任务字典（表格不重建，光标不跳）。"""
+        if item is None or item.column() != 1:
+            return
+        row = item.row()
+        if not (0 <= row < len(self._jobs)):
+            return
+        name = (item.text() or "").strip()
+        job = self._jobs[row]
+        if name == (job.get("name") or ""):
+            return
+        if name != item.text():
+            self.tbl_jobs.blockSignals(True)
+            item.setText(name)
+            self.tbl_jobs.blockSignals(False)
+        job["name"] = name
+        no = self._job_no(job, row + 1)
+        self.log("info", f"任务 {no:02d} 名称：{name or '（已清空，按时间段命名）'}")
+
+    # ------------------------------------------------------------ 任务表（Excel）
+    def export_task_sheet(self) -> None:
+        """导出任务表：图上填「名称」列，再点「导入名称」批量改名。"""
+        if not self._jobs:
+            QMessageBox.information(self, "提示", "任务列表还是空的，先标几段再导出。")
+            return
+        root = self.ed_out.text().strip() or output_root()
+        default = os.path.join(root, f"任务清单_{time.strftime('%Y%m%d_%H%M')}.xlsx")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出任务表", default, "Excel 表格 (*.xlsx);;CSV 表格 (*.csv)")
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += ".xlsx"
+        try:
+            files = export_tasks(path, self._jobs,
+                                 os.path.basename(getattr(self, "_last_batch", "") or ""),
+                                 camera_tag)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "导出失败", f"{exc}")
+            return
+        self.log("info", f"任务表已导出：{files[0]}")
+        self.log("info", "在表里填「名称」列（编号别改），存盘后回来点「导入名称」即可批量重命名")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(os.path.abspath(files[0]))))
+        self.status_label.setText(f"已导出 {len(self._jobs)} 条任务")
+
+    def _apply_task_names(self, names: dict[int, str]) -> tuple[int, int, list[int]]:
+        """按编号写回名称。返回 (改了几条, 本来同名几条, 对不上的编号)。"""
+        by_no = {self._job_no(j, 0): j for j in self._jobs}
+        changed = same = 0
+        missing: list[int] = []
+        for no, name in sorted(names.items()):
+            job = by_no.get(no)
+            if job is None:
+                missing.append(no)
+                continue
+            if (job.get("name") or "") == name:
+                same += 1
+                continue
+            job["name"] = name
+            changed += 1
+        if changed:
+            self._refresh_jobs()
+            self._resync_selection()
+            for job in self._jobs:
+                if job.get("name"):
+                    self.log("info", f"任务 {self._job_no(job, 0):02d} → {job['name']}")
+        return changed, same, missing
+
+    def import_task_names(self) -> None:
+        """按「编号」把任务表里的名称写回任务列表。"""
+        if not self._jobs:
+            QMessageBox.information(self, "提示", "任务列表是空的，先排任务再导入名称。")
+            return
+        root = self.ed_out.text().strip() or output_root()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择填好的任务表", root, "表格 (*.xlsx *.xlsm *.csv)")
+        if not path:
+            return
+        try:
+            names, notes = read_names(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "读不了这个表", f"{exc}")
+            return
+        changed, same, missing = self._apply_task_names(names)
+        for note in notes[:5]:
+            self.log("warn", note)
+        msg = f"已更新 {changed} 条名称"
+        if same:
+            msg += f"，{same} 条本来就是这个名"
+        if missing:
+            shown = "、".join(f"{n:02d}" for n in missing[:6])
+            msg += f"，{len(missing)} 个编号在当前列表里没有（{shown}"
+            msg += "…）" if len(missing) > 6 else "）"
+        self.log("ok" if changed else "warn", msg)
+        self.status_label.setText(msg)
+        if changed == 0 and missing:
+            QMessageBox.information(
+                self, "没对上号",
+                f"{msg}\n\n编号是导出那一刻的号；导出后删任务不会重排编号，"
+                "但新增的任务会拿新号。\n建议重新「导出任务表」再填。")
 
     # ------------------------------------------------------------ 任务执行
     def start_job(self) -> None:
@@ -2154,6 +2310,7 @@ class MainWindow(QMainWindow):
             text = self._mark_range_text()
             if text:
                 jobs = [{"ranges": text, "master": self.cmb_master.currentData() or "",
+                         "no": 1, "name": "",
                          "label": self._range_label(text, clock), "count": 0}]
                 self.log("info", "任务列表为空，按当前标记的这段时间跑一条任务")
         if not jobs:
@@ -2189,7 +2346,10 @@ class MainWindow(QMainWindow):
         self.log("info", f"本次批次：{batch}｜{len(jobs)} 条任务")
         for i, job in enumerate(jobs, 1):
             master = job.get("master") or ""
-            self.log("info", f"任务 {i}：{job.get('label') or '按设置'}｜主镜头 "
+            no = self._job_no(job, i)
+            title = job.get("name") or ""
+            self.log("info", f"任务 {no:02d}" + (f"「{title}」" if title else "")
+                             + f"：{job.get('label') or '按设置'}｜主镜头 "
                              f"{camera_tag(master) if master else '自动（各镜头各读自己的画面时间）'}")
 
         self.worker = JobWorker(pending, s, root, task=task, batch_dir=batch,

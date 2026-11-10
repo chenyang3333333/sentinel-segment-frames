@@ -228,13 +228,14 @@ def write_job_report(job_dir: str, rows, source_name: str,
 # ---------------------------------------------------------------- 映射记录
 MAP_XLSX = "映射记录.xlsx"
 MAP_CSV = "映射记录.csv"
-MAP_HEADER = ["任务", "时间段(内置)", "主镜头", "镜头", "段号", "画面起始", "画面结束",
+MAP_HEADER = ["任务", "任务名称", "时间段(内置)", "主镜头", "镜头", "段号", "画面起始", "画面结束",
               "本镜头起点(PTS)", "本镜头终点(PTS)", "帧数", "抽帧张数", "源文件", "段文件"]
 
 
 def _map_cells(it: dict) -> list:
     return [
         f"任务{int(it.get('task', 0)):02d}",
+        it.get("name", ""),
         it.get("label", ""),
         it.get("master", ""),
         it.get("camera", ""),
@@ -293,10 +294,10 @@ def _write_map_xlsx(path: str, rows: list[list], meta: list[tuple[str, str]]) ->
         for j, value in enumerate(values, start=1):
             c = ws.cell(row=i, column=j, value=value)
             c.border = border
-            if j in (1, 5, 6, 7, 8, 9, 10, 11):
+            if j in (1, 2, 6, 7, 8, 9, 10, 11, 12):
                 c.alignment = Alignment(horizontal="center")
 
-    widths = [10, 28, 8, 8, 7, 12, 12, 16, 16, 8, 10, 28, 44]
+    widths = [10, 18, 28, 8, 8, 7, 12, 12, 16, 16, 8, 10, 28, 44]
     for j, w in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(j)].width = w
     ws.freeze_panes = ws.cell(row=header_row + 1, column=1)

@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 
 from .paths import config_dir
 
@@ -19,6 +19,8 @@ class Settings:
     seg_length: float = 600.0            # 固定段长（秒）
     custom_cuts: str = ""                # 自定义切点文本，每行一个时间
     custom_ranges: str = ""              # 时间段文本，每行 起-止
+    job_nos: list = field(default_factory=list)     # 与 custom_ranges 逐行对应的任务编号
+    job_names: list = field(default_factory=list)   # 同上，任务名称（导出 Excel 配对用）
     precision_mode: str = "copy"          # copy（无损流复制）| encode（精确重编码）
     snap_policy: str = "floor"            # floor | nearest | ceil
     land_frames: bool = True              # 按画面时间逐帧落点（抵消录像机对时跳变、丢帧）

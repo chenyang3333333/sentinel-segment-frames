@@ -129,17 +129,20 @@ class JobWorker(QThread):
                 master = job.get("master") or ""
                 ranges_text = job.get("ranges") or ""
                 label = job.get("label") or self._range_label(ranges_text)
+                no = int(job.get("no") or ji)
+                jname = (job.get("name") or "").strip()
                 self._job_dir = (self.job_dirs[ji - 1] if ji - 1 < len(self.job_dirs)
                                  and self.job_dirs[ji - 1]
-                                 else self._task_dir(ji, label, master))
+                                 else self._task_dir(no, label, master, jname))
                 os.makedirs(self._job_dir, exist_ok=True)
-                check_writable(self._job_dir, f"任务 {ji} 目录")
+                check_writable(self._job_dir, f"任务 {no:02d} 目录")
                 self._job_meta = {
-                    "idx": ji, "label": label,
+                    "idx": no, "no": no, "name": jname, "label": label,
                     "master": camera_tag(master) if master else "自动",
                 }
                 self.log_signal.emit(
-                    "info", f"任务 {ji}/{len(jobs)}：{label or '按设置'}"
+                    "info", f"任务 {no:02d}/{len(jobs)}" + (f"「{jname}」" if jname else "")
+                            + f"：{label or '按设置'}"
                             f"｜主镜头 {camera_tag(master) if master else '自动（各镜头各读自己的画面时间）'}"
                             f"｜输出 {os.path.basename(self._job_dir)}")
 
@@ -207,16 +210,15 @@ class JobWorker(QThread):
         head = f"{format_clock(round(pairs[0][0]))} → {format_clock(round(pairs[0][1]))}"
         return head + (f" 等 {len(pairs)} 段" if len(pairs) > 1 else "")
 
-    def _task_dir(self, idx: int, label: str, master: str) -> str:
-        """批次下的任务目录：任务01_18-03-30__18-03-40_主F。"""
+    def _task_dir(self, no: int, label: str, master: str, name: str = "") -> str:
+        """批次下的任务目录：任务01_大厅东门_主F（没填名称时退回时间段）。"""
         tag = camera_tag(master) if master else "自动"
-        name = f"任务{idx:02d}"
-        if label:
-            clean = (label.replace(":", "-").replace("→", "__").replace(" ", "")
+        extra = safe_name(name, 40) if name else ""
+        if not extra and label:
+            extra = (label.replace(":", "-").replace("→", "__").replace(" ", "")
                      .replace("等", "_等"))
-            name += f"_{clean}"
-        name += f"_主{tag}"
-        path = os.path.join(self.batch_dir, safe_name(name, 80))
+        head = f"任务{no:02d}" + (f"_{extra}" if extra else "")
+        path = os.path.join(self.batch_dir, safe_name(f"{head}_主{tag}", 80))
         os.makedirs(path, exist_ok=True)
         return path
 
@@ -475,6 +477,7 @@ class JobWorker(QThread):
             for r in rows:
                 self._map_rows.append({
                     "task": meta.get("idx", 1),
+                    "name": meta.get("name", ""),
                     "label": meta.get("label", ""),
                     "master": meta.get("master", ""),
                     "camera": tag,
@@ -766,10 +769,16 @@ class JobWorker(QThread):
             mode_label = {"ranges": "时间段列表", "fixed": "固定时长等分",
                           "custom": "自定义切点"}.get(s.segment_mode, s.segment_mode)
             precision = "无损流复制" if s.precision_mode == "copy" else "精确重编码"
+            extra: list[tuple[str, str]] = []
+            meta = self._job_meta
+            if meta.get("idx"):
+                extra.append(("任务编号", f"{int(meta['idx']):02d}"))
+            if meta.get("name"):
+                extra.append(("任务名称", str(meta["name"])))
             files = write_job_report(
                 job_dir, rows, os.path.basename(path),
                 info.duration if info is not None else 0.0,
-                f"{mode_label} / {precision}")
+                f"{mode_label} / {precision}", extra)
             if files:
                 self.log_signal.emit("info", f"时间区间记录：{os.path.basename(files[0])}")
         except Exception as exc:  # noqa: BLE001
