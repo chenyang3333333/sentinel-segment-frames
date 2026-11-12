@@ -50,6 +50,8 @@ class JobsSyncTest(unittest.TestCase):
             os.unlink(cls.backup)
 
     def setUp(self):
+        from tests._isolate_session import isolate
+        isolate(self)
         self.w = MainWindow()
         w = self.w
         w.cur_path = os.path.join(tempfile.gettempdir(), "fake.mp4")

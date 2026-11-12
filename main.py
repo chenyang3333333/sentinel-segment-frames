@@ -8,6 +8,11 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# Qt 多媒体用 FFmpeg 后端：WMF 后端 seek 要从关键帧整段硬解、倍速支持差，
+# 长视频快进/倍速容易卡顿；FFmpeg 后端多线程软解、seek 响应快。
+# 必须在 QApplication 创建前设置。
+os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
+
 from PyQt6.QtCore import QSharedMemory, Qt  # noqa: E402
 from PyQt6.QtGui import QFont  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402

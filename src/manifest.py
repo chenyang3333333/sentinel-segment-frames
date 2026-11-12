@@ -16,7 +16,7 @@ import time
 from dataclasses import asdict, dataclass, field, fields
 
 from .planner import PlanStats, Segment
-from .timecode import format_tc, format_tc_file, safe_name
+from .timecode import format_tc, safe_name
 
 CSV_HEADER = [
     "计划ID", "源文件", "源时长(s)", "源帧率", "段序号",
@@ -89,13 +89,24 @@ def build_job_dir(output_root: str, source_path: str) -> str:
     return os.path.join(output_root, f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}")
 
 
-# ---------------------------------------------------------------- 批次 / 任务 / 镜头目录
-# 输出结构：<输出根>\批次_20261109_145530\<任务名>\<任务名>_<镜头>\视频|图片|logs
+# ---------------------------------------------------------------- 任务 / 镜头目录
+# 输出结构（主目录版）：用户自建主目录（= 输出根），直接往下铺——
+#   <主目录>\<方向>\                          方向 = 本任务主镜头的机位（前/后/左/右）
+#       <镜头文件夹>\                         前冠主镜头名：主镜头「前置主镜头」，其余「前置左对应」等
+#           <动作名>_<时间起>__<时间止>.mp4    分段视频：与动作文件夹同级平铺
+#           <动作名>\                         每个动作（任务名）一个图片文件夹
+#               <动作名>_<镜头>_<序号>_<画面时间>.jpg   序号动作内连续，不带段号
+#               _index.csv / _failures.csv    全动作照片清单（含段号列）
+#   <主目录>\_记录\<镜头文件夹>\<动作名>\      manifest / state / 时间区间记录 / 日志 / 段级清单
+#   <主目录>\_记录\映射记录.xlsx|csv           内置时间 → 各镜头 PTS
+# 旧结构（<输出根>\批次_…\<任务名>\…、<任务>\清单\…）仍能识别，不再新建
 BATCH_PREFIX = "批次_"
 DIR_ORIGIN = "原视频"      # 已停用：不再镜像源视频，保留常量仅用于识别旧任务目录
-DIR_VIDEO = "视频"         # 段文件
-DIR_IMAGE = "图片"         # 抽帧图
+DIR_VIDEO = "视频"         # 旧结构：段文件（下面再按镜头分）
+DIR_IMAGE = "图片"         # 旧结构：抽帧图（下面再按镜头 / 段分）
+DIR_META = "清单"          # 旧结构：manifest / state / 时间区间记录
 DIR_LOGS = "logs"
+DIR_RECORD = "_记录"       # 主目录版：记账文件（清单/日志/映射记录）集中地
 # 旧结构（<镜头>\分段|抽帧）：新批次不再写，仅用于认旧目录
 DIR_SEGMENTS = "分段"
 DIR_FRAMES = "抽帧"
@@ -125,7 +136,10 @@ _CAMERA_RE = re.compile(r"[_\- ]([A-Za-z]{1,6}|\d{1,2})$")
 
 
 def make_batch_dir(output_root: str) -> str:
-    """每次运行单独建一个批次目录；历史批次原样保留。"""
+    """旧结构用：每次运行单独建一个「批次_时间戳」目录。
+
+    当前版本已不再建这一层（任务文件夹直接挂输出根），保留函数仅供旧脚本复用。
+    """
     os.makedirs(output_root, exist_ok=True)
     base = BATCH_PREFIX + time.strftime("%Y%m%d_%H%M%S")
     path = os.path.join(output_root, base)
@@ -138,7 +152,7 @@ def make_batch_dir(output_root: str) -> str:
 
 
 def camera_tag(source_path: str) -> str:
-    """从文件名尾部取镜头标识：HIG_..._F.mp4 → F；取不到就用文件名。"""
+    """从文件名取镜头标识：008左.mp4 → 左；HIG_..._F.mp4 → F；取不到就用文件名。"""
     stem = os.path.splitext(os.path.basename(source_path))[0]
     m = _CAMERA_NUM_RE.search(stem)
     if m:
@@ -148,17 +162,38 @@ def camera_tag(source_path: str) -> str:
         tok = m.group(1).upper()
         if tok in _CAMERA_WORDS or len(tok) <= 2:
             return tok
+    # 开头机位字（左_merged.mp4）：与机位分拣同一套规则，标签才短得下来
+    _base, cam = split_camera(source_path)
+    if cam:
+        return cam
     return safe_name(stem, 24)
 
 
-_CAM_SUFFIX = re.compile(r"^(?P<base>.*?)[\s_\-]*(?P<cam>左|右|前|后|上|下|F|L|R|B|T|D)$",
+# 尾部机位字：中文机位字可直接跟在基底后（008左）；英文单字母要求前面不是
+# 英文字母——「实验F」能认出，「左_merged」结尾的 d 不会误当机位 D。
+_CAM_SUFFIX = re.compile(r"^(?P<base>.*?)[\s_\-]*(?P<cam>左|右|前|后|上|下)$"
+                         r"|^(?P<base2>.*?)(?<![a-zA-Z])(?P<cam2>[FLRBTD])$",
+                         re.IGNORECASE)
+# 机位字写在开头的形式：左_merged.mp4 → ("merged", "左")。
+# 要求机位字后跟分隔符，避免误拆「前后对比」「左手」这类普通词。
+_CAM_PREFIX = re.compile(r"^(?P<cam>左|右|前|后|上|下|F|L|R|B|T|D)[\s_\-]+(?P<base>.+)$",
                          re.IGNORECASE)
 
 
 def split_camera(source_path: str) -> tuple[str, str]:
-    """文件名拆成（基底, 镜头标识）：008左.mp4 → ("008", "左")；认不出时第二项为空串。"""
+    """文件名拆成（基底, 镜头标识）：008左.mp4 → ("008", "左")。
+
+    尾部机位字优先；没有时再认开头的（左_merged.mp4 → ("merged", "左")）。
+    认不出时第二项为空串。
+    """
     stem = os.path.splitext(os.path.basename(source_path))[0]
     m = _CAM_SUFFIX.match(stem)
+    if m:
+        base = (m.group("base") or m.group("base2")).strip(" _-")
+        cam = m.group("cam") or m.group("cam2")
+        if base:
+            return base, cam.upper()
+    m = _CAM_PREFIX.match(stem)
     if m:
         base = m.group("base").strip(" _-")
         if base:
@@ -167,7 +202,7 @@ def split_camera(source_path: str) -> tuple[str, str]:
 
 
 def camera_short(source_path: str) -> str:
-    """镜头名：优先取文件名尾部的 左/右/前/后（中英文都认），认不出退回 camera_tag。
+    """镜头名：优先取文件名尾部/开头的 左/右/前/后（中英文都认），认不出退回 camera_tag。
 
     目录名与清单里都用这个短名，和监控画面上的叫法一致。
     """
@@ -273,20 +308,20 @@ def update_frames(job_dir: str, rows: list[SegmentRow]) -> None:
     os.replace(tmp, csv_path)
 
 
-def build_seg_name(camera_prefix: str, seg: Segment, ext: str) -> str:
-    """段文件名：<任务名>_<镜头>_seg0001_起__止.mp4。
+def build_seg_name(action_prefix: str, seg: Segment, ext: str, variant: int = 0) -> str:
+    """段文件名：<任务名>.mp4（平铺在镜头大文件夹里），不再带时间尾缀。
 
-    camera_prefix 由 worker 传（已含任务名与镜头）；起止用画面内置时间，
-    打开文件就能和监控画面对照。
+    action_prefix 由 worker 传（任务名/动作名）；镜头靠所在文件夹区分。
+    同名段（同名动作的多条任务/一段多区间）由 worker 计 variant：第 2 条起加 _2、_3…，
+    第 1 条永远是不带尾巴的干净名字，重复运行同名文件对得上、能正确跳过。
     """
-    base = seg.ts_base
-    return (f"{camera_prefix}_seg{seg.idx:04d}_"
-            f"{format_tc_file(base)}__{format_tc_file(base + seg.dur)}.{ext}")
+    name = f"{action_prefix}_{variant}" if variant > 0 else action_prefix
+    return f"{name}.{ext}"
 
 
-def build_frame_prefix(camera_prefix: str, seg: Segment) -> str:
-    """图片名前缀：<任务名>_<镜头>_seg0001，后面接「段内序号_画面时间」。"""
-    return f"{camera_prefix}_seg{seg.idx:04d}"
+def build_frame_prefix(camera_prefix: str) -> str:
+    """图片名前缀：<任务名>_<镜头>，后面接「序号_画面时间」（序号动作内连续）。"""
+    return camera_prefix
 
 
 def frame_index_name(seg: Segment) -> str:
@@ -295,7 +330,13 @@ def frame_index_name(seg: Segment) -> str:
 
 
 def write_manifest(job_dir: str, rows: list[SegmentRow], params: dict,
-                   media: dict, stats: PlanStats, key_stats: dict) -> None:
+                   media: dict, stats: PlanStats, key_stats: dict,
+                   root: str = "") -> None:
+    """写 manifest.csv/json。
+
+    job_dir 是**清单目录**（<任务>\清单\<镜头>），段文件的 rel_path 相对 root
+    （任务目录）记录，所以清单放哪一层都不影响回查——verify 认 root 字段。
+    """
     csv_path = os.path.join(job_dir, "manifest.csv")
     os.makedirs(job_dir, exist_ok=True)
     tmp = csv_path + ".tmp"
@@ -308,6 +349,7 @@ def write_manifest(job_dir: str, rows: list[SegmentRow], params: dict,
 
     payload = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "root": os.path.abspath(root) if root else "",
         "params": params,
         "media": media,
         "plan_stats": asdict(stats),

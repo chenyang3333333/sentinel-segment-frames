@@ -355,6 +355,11 @@ QSplitter::handle:vertical { height: 5px; }
 QSplitter::handle:horizontal { width: 5px; }
 QSplitter::handle:hover { background: #3d8bfd; }
 QLabel#hint { color: #8d97a1; }
+QLabel#segPct {
+    color: #7fb0ff;
+    font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
+    font-size: 15px; font-weight: 600;
+}
 QLabel#bad { color: #ff8a80; }
 QLabel#good { color: #7bdc8a; }
 QToolTip {

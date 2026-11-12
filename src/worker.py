@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 import threading
+import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -14,16 +17,18 @@ from . import sampling
 from .config import Settings, params_fingerprint, sampling_arg
 from .clock import clock_ranges_to_pts, clock_stamp, find_pts_for_epoch, read_clock
 from .extractor import extract_segment
-from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_LOGS, DIR_SEGMENTS, DIR_VIDEO,
-                       RunState, SegmentRow, build_frame_prefix, build_plan_id,
-                       build_seg_name, camera_short, camera_tag, clean_component,
-                       frame_index_name, load_payload, make_batch_dir,
-                       rows_from_payload, segments_from_payload, update_frames,
-                       update_row_from_file, write_manifest)
+from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_META, DIR_RECORD,
+                       DIR_SEGMENTS, DIR_VIDEO, RunState, SegmentRow,
+                       build_frame_prefix, build_plan_id, build_seg_name,
+                       camera_short, camera_tag, clean_component,
+                       load_payload, rows_from_payload, segments_from_payload,
+                       update_frames, update_row_from_file, write_manifest)
 from .paths import logs_dir  # noqa: F401  (保留给日志路径扩展)
 from .planner import (PlanStats, Segment, parse_ranges, plan, plan_ranges,
                       resolve_targets)
 from .preflight import PreflightError, check_writable, free_gb
+from .proc_guard import (STALLS, auto_limit, kill_all, limit, live_pids,
+                         set_limit)
 from .probe import keyframe_stats, list_keyframes, probe_media, verify_segment
 from .quality import pct_to_qv
 from .segmenter import container_for, run_segment, tail_error
@@ -44,6 +49,7 @@ class JobWorker(QThread):
     plan_ready = pyqtSignal(int, list, dict)     # row, segments, stats
     seg_started = pyqtSignal(int, int, str)      # row, seg_idx, name
     seg_done = pyqtSignal(int, int, dict)        # row, seg_idx, row_dict
+    seg_progress = pyqtSignal(int, int, int)     # row, 已完成段数, 总段数
     frames_done = pyqtSignal(int, int, list)     # row, seg_idx, [paths]
     file_done = pyqtSignal(int, bool, str)       # row, ok, message
     overall = pyqtSignal(int, int, float)        # 已完成文件, 总文件, 当前文件进度 0..1
@@ -58,18 +64,21 @@ class JobWorker(QThread):
         self.settings = settings
         self.output_root = output_root
         self.task = task                          # segment | frames | both
-        self.batch_dir = batch_dir                # 本次运行的批次目录，空则 run 里新建
+        self.batch_dir = batch_dir                # 任务文件夹的父目录（输出根），空则用 output_root
         self.master = master or ""                # 没有 jobs 时的主镜头（兼容旧调用）
         self.jobs = list(jobs or [])              # [{ranges, master, label}, ...]
-        self.job_dirs = list(job_dirs or [])      # 指定任务目录（只抽帧时复用已有目录）
+        self.job_dirs = list(job_dirs or [])      # 兼容旧参数：主目录版不再按任务分目录
         self._master: dict | None = None          # 当前任务主镜头算出的切分基准
-        self._job_dir = ""                        # 当前任务的输出目录
+        self._job_dir = ""                        # 当前主目录（所有任务共用）
         self._job_meta = {"idx": 1, "label": "", "master": ""}   # 当前任务（映射记录用）
-        self._map_rows: list[dict] = []           # 内置时间 ↔ 本镜头 PTS 的映射记录
-        self._tags: dict[str, str] = {}           # 镜头目录名 → 源文件路径（重名时加后缀）
-        self._task_name = ""                       # 当前任务主文件夹名（= 任务名称）
-        self._cam_name = ""                        # 当前镜头文件夹名（任务名_镜头）
-        self._used_task_dirs: set[str] = set()     # 本批次已占用的任务目录（防重名互覆）
+        self._map_rows: list[dict] = []           # 内置时间 ↔ 本镜头 PTS 的映射记录（全批次累积）
+        self._tags: dict[str, str] = {}           # 图片名前缀 → 源文件路径（重名时加后缀）
+        self._task_name = ""                      # 当前动作名（图片文件夹名，同名任务共用）
+        self._rec_name = ""                       # _记录 里的任务文件夹名（同名加 _2 防互覆）
+        self._cam_name = ""                       # 当前图片名前缀（动作名_镜头）
+        self._cam_tag = ""                        # 当前镜头文件夹名（左置/右对应）
+        self._used_task_dirs: set[str] = set()     # 本次运行已占用的记录目录（防重名互覆）
+        self._used_seg_names: dict[str, set[str]] = {}   # 段目录 → 已占用段名（同名动作第 2 条起加 _2）
         self._cancel = threading.Event()
         self._pause = threading.Event()
         self._pause.set()                        # set 表示允许继续
@@ -91,6 +100,19 @@ class JobWorker(QThread):
         self._cancel.set()
         self._pause.set()
         self.log_signal.emit("warn", "正在停止，等待当前 ffmpeg 退出…")
+        threading.Thread(target=self._force_stop, daemon=True).start()
+
+    def _force_stop(self, grace: float = 6.0) -> None:
+        """先给 6 秒体面退出，还不走就强杀 —— 免得「停止」按下去半天没反应，
+        也免得关了程序还有 ffmpeg 赖在后台占着输出文件。"""
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            if not live_pids():
+                return
+            time.sleep(0.3)
+        n = kill_all()
+        if n:
+            self.log_signal.emit("warn", f"已强制结束 {n} 个未响应的 ffmpeg 进程")
 
     @property
     def cancelled(self) -> bool:
@@ -106,11 +128,22 @@ class JobWorker(QThread):
     def run(self) -> None:  # noqa: C901
         ok_count, fail_count = 0, 0
         try:
+            # 不再建「批次_时间戳」这层：任务文件夹直接挂在输出根下，
+            # 一条任务 = 一个能独立拷走的文件夹（视频/图片/清单/logs 全在里面）。
             if not self.batch_dir:
-                self.batch_dir = make_batch_dir(self.output_root)
+                self.batch_dir = self.output_root
+            # 全局进程闸门：切段与抽帧共用一套并发上限。以前是切段自己开 N 路、
+            # 抽帧再开 4 路，两层叠加后机械盘被打满，界面跟着一起卡。
+            cpu = os.cpu_count() or 4
+            io_bound = self.settings.precision_mode == "copy"
+            set_limit(auto_limit(cpu, io_bound))
+            STALLS.take()                     # 清掉上轮的看门狗记录
+            self.log_signal.emit(
+                "info", f"进程池 {limit()} 路并行（{cpu} 核，"
+                        f"{'无损搬运' if io_bound else '重编码'}）")
             # 先确认输出目录真能写，别跑了一半才发现是只读盘
             try:
-                check_writable(self.batch_dir, "批次输出目录")
+                check_writable(self.batch_dir, "输出目录")
             except PreflightError as exc:
                 self.log_signal.emit("error", str(exc))
                 self.finished_all.emit(False, str(exc))
@@ -125,6 +158,10 @@ class JobWorker(QThread):
             jobs = self.jobs or [{"ranges": "", "master": self.master, "label": ""}]
             total = max(1, len(jobs) * len(self.files))
             done = 0
+            run_id = time.strftime("%Y%m%d_%H%M%S")
+            self.log_signal.emit(
+                "info", f"运行 {run_id}｜主目录 {self.batch_dir}｜{len(jobs)} 条任务"
+                        f"（视频/照片按镜头直接铺在主目录里）")
             for ji, job in enumerate(jobs, 1):
                 if self.cancelled:
                     break
@@ -136,24 +173,32 @@ class JobWorker(QThread):
                 label = job.get("label") or self._range_label(ranges_text)
                 no = int(job.get("no") or ji)
                 jname = (job.get("name") or "").strip()
-                self._job_dir = (self.job_dirs[ji - 1] if ji - 1 < len(self.job_dirs)
-                                 and self.job_dirs[ji - 1]
-                                 else self._task_dir(no, jname, label))
-                if not self._task_name:
-                    # 复用已有任务目录（只抽帧）：拿目录名当任务名
-                    self._task_name = os.path.basename(
-                        os.path.normpath(self._job_dir)) or f"任务{no:02d}"
-                os.makedirs(self._job_dir, exist_ok=True)
-                check_writable(self._job_dir, f"任务 {no:02d} 目录")
+                # 动作名：图片文件夹直接用它（同名任务共用一个文件夹，序号接着排）；
+                # 没填名称才退回「任务01_时间起__时间止」
+                base = clean_component(jname, 40)
+                if not base:
+                    fallback = clean_component(
+                        (label or "").replace("→", "__").replace(" ", ""), 34)
+                    base = f"任务{no:02d}" + (f"_{fallback}" if fallback else "")
+                # _记录 里的任务文件夹要唯一：同名动作加 _2、_3 …
+                rec, k = base, 2
+                while os.path.normcase(os.path.join(
+                        self.batch_dir, DIR_RECORD, rec)) in self._used_task_dirs:
+                    rec = f"{base}_{k}"
+                    k += 1
+                self._used_task_dirs.add(os.path.normcase(
+                    os.path.join(self.batch_dir, DIR_RECORD, rec)))
+                self._task_name = base
+                self._rec_name = rec
+                self._job_dir = self.batch_dir
                 self._job_meta = {
-                    "idx": no, "no": no, "name": self._task_name or jname, "label": label,
+                    "idx": no, "no": no, "name": self._task_name, "label": label,
                     "master": camera_tag(master) if master else "自动",
                 }
                 self.log_signal.emit(
-                    "info", f"任务 {no:02d}/{len(jobs)}" + (f"「{jname}」" if jname else "")
-                            + f"：{label or '按设置'}"
+                    "info", f"任务 {no:02d}/{len(jobs)}「{base}」：{label or '按设置'}"
                             f"｜主镜头 {camera_tag(master) if master else '自动（各镜头各读自己的画面时间）'}"
-                            f"｜输出 {os.path.basename(self._job_dir)}")
+                            f"｜动作文件夹 {base}")
 
                 order = list(enumerate(self.files))
                 if master:
@@ -169,13 +214,17 @@ class JobWorker(QThread):
                         self.log_signal.emit(
                             "warn", "选定的主镜头不在本次队列里，改按各镜头自己的画面时间切分")
                         master = ""
+                # 没选主镜头时，方向/镜头文件夹命名仍要有一个「X置」：拿第一个镜头
+                # 当命名基准（只影响目录名，切分口径仍是各镜头各读自己的画面时间）
+                lens_master = master or (order[0][1] if order else "")
                 for row, path in order:
                     if self.cancelled:
                         break
                     self.overall.emit(done, total, 0.0)
                     try:
                         self._process_file(row, path, job_dir=self._job_dir,
-                                           ranges_text=ranges_text, master=master)
+                                           ranges_text=ranges_text, master=master,
+                                           lens_master=lens_master)
                         ok_count += 1
                     except Exception as exc:  # noqa: BLE001
                         fail_count += 1
@@ -188,10 +237,19 @@ class JobWorker(QThread):
                         self.file_done.emit(row, False, msg)
                     done += 1
                     self.overall.emit(done, total, 1.0)
-            self._write_mapping()
-            msg = f"完成 {ok_count} 个文件" + (f"，失败 {fail_count} 个" if fail_count else "")
+                # 映射记录跟着任务走（不再统一放批次根），一条任务一份
+                self._write_mapping(self._job_dir)
+            msg = f"完成 {ok_count} 个文件" + (f" · 失败 {fail_count} 个" if fail_count else "")
             if len(jobs) > 1:
-                msg += f"（{len(jobs)} 个任务）"
+                msg += f" · {len(jobs)} 个任务"
+            stalls = STALLS.take()
+            if stalls:
+                detail = "、".join(f"{it['tag']}（{it['waited']:.0f}s）" for it in stalls[:8])
+                more = "…" if len(stalls) > 8 else ""
+                # 摘要行只留一句话，细节放在单独一行，别把结束提示拼成长串
+                self.log_signal.emit(
+                    "warn", f"看门狗终止了 {len(stalls)} 个卡住的 ffmpeg：{detail}{more}")
+                msg += f" · {len(stalls)} 个 ffmpeg 被判卡死"
             if self.rescued_total or self.failed_frames:
                 parts = []
                 if self.rescued_total:
@@ -199,15 +257,32 @@ class JobWorker(QThread):
                                  f"（邻近帧或段文件，见各段 _index.csv 备注列）")
                 if self.failed_frames:
                     parts.append(f"{self.failed_frames} 张重试后仍失败（见 _failures.csv）")
-                tip = "抽帧提示：" + "，".join(parts)
-                self.log_signal.emit("error" if self.failed_frames else "warn", tip)
-                msg += "｜" + tip
+                for part in parts:
+                    self.log_signal.emit(
+                        "error" if self.failed_frames else "warn", f"抽帧提示：{part}")
+                if self.failed_frames:
+                    msg += f" · {self.failed_frames} 张抽帧失败"
             self.finished_all.emit(fail_count == 0, msg)
         except Exception as exc:  # noqa: BLE001
             self.finished_all.emit(False, f"任务异常：{exc}")
             self.log_signal.emit("error", traceback.format_exc())
 
     # ---------- 任务目录 / 映射记录 ----------
+    def _seg_name_for(self, seg_dir: str, action: str, ext: str) -> str:
+        """段名：干净的动作名优先；本次运行里同目录撞名才加 _2、_3…（确定性编号）。
+
+        编号只按本次运行内的占用顺序算，重跑同一批任务顺序不变 → 名字不变，
+        「已存在，跳过」的判断（按 out_path）才稳定。
+        """
+        used = self._used_seg_names.setdefault(os.path.normcase(seg_dir), set())
+        name = build_seg_name(action, None, ext)
+        variant = 1
+        while name.lower() in used:
+            variant += 1
+            name = build_seg_name(action, None, ext, variant)
+        used.add(name.lower())
+        return name
+
     def _range_label(self, text: str) -> str:
         """把时间段文本变成显示用的内置时间标签，如 18:03:30 → 18:03:40。"""
         try:
@@ -219,59 +294,77 @@ class JobWorker(QThread):
         head = f"{format_clock(round(pairs[0][0]))} → {format_clock(round(pairs[0][1]))}"
         return head + (f" 等 {len(pairs)} 段" if len(pairs) > 1 else "")
 
-    def _task_dir(self, no: int, name: str, label: str) -> str:
-        """批次下的任务主文件夹：直接用任务名称（如「_地上停车场_晴天」）。
-
-        没填名称才退回「任务01_18-03-30__18-03-40」；同一批次里重名自动加 _2，
-        免得两条任务写进同一个目录。
-        """
-        base = clean_component(name, 40)
-        if not base:
-            fallback = clean_component(
-                (label or "").replace("→", "__").replace(" ", ""), 34)
-            base = f"任务{no:02d}" + (f"_{fallback}" if fallback else "")
-        stem, k = base, 2
-        while os.path.normcase(os.path.join(self.batch_dir, stem)) in self._used_task_dirs:
-            stem = f"{base}_{k}"
-            k += 1
-        self._used_task_dirs.add(os.path.normcase(os.path.join(self.batch_dir, stem)))
-        self._task_name = stem            # 镜头目录、段文件名、图片名都跟着它
-        path = os.path.join(self.batch_dir, stem)
-        os.makedirs(path, exist_ok=True)
-        return path
-
-    def _write_mapping(self) -> None:
-        """把本次所有任务的内置时间 → 本镜头 PTS 映射写成表格，放在批次根目录。"""
-        if not self._map_rows:
+    def _write_mapping(self, root: str) -> None:
+        """把全批次的「内置时间 → 各镜头 PTS」映射写成表格，放主目录\_记录 里。"""
+        if not self._map_rows or not root:
             return
         try:
             from .report import write_mapping_report
 
-            files = write_mapping_report(self.batch_dir, self._map_rows)
+            rec = os.path.join(root, DIR_RECORD)
+            os.makedirs(rec, exist_ok=True)
+            files = write_mapping_report(rec, self._map_rows)
             if files:
-                self.log_signal.emit("ok", f"映射记录：{os.path.basename(files[0])}")
+                self.log_signal.emit(
+                    "ok", f"映射记录：{DIR_RECORD}\\{os.path.basename(files[0])}")
         except Exception as exc:  # noqa: BLE001
             self.log_signal.emit("warn", f"映射记录写入失败：{exc}")
 
     # ---------- 输出目录 ----------
-    def _camera_dir(self, path: str, job_dir: str) -> str:
-        """任务目录下的镜头文件夹：<任务名>_<镜头>（左/右/前/后，跟文件名一致）。"""
+    def _camera_dirs(self, path: str, root: str, lens_master: str = "") -> dict:
+        """按「主目录\方向\镜头」铺开目录：
+
+        <主目录>\<方向>\<镜头文件夹>\…mp4              分段视频平铺在镜头文件夹
+        <主目录>\<方向>\<镜头文件夹>\<动作名>\…jpg      图片按动作（任务名）建文件夹
+        <主目录>\_记录\<镜头文件夹>\<动作名>\           manifest / state / 报表 / 段级清单
+
+        方向 = 本任务主镜头的机位（前/后/左/右——模特此刻在主镜头前）；
+        文件夹名前冠主镜头名：主镜头那路叫「前置主镜头」，其余三路叫
+        「前置左对应」「前置右对应」等；没定主镜头时退回旧的「左置/右对应」。
+        机位认不出时用文件名兜底，同名不同源才加 _2 防互覆。
+        """
+        mst = lens_master or ""
+        direction = camera_short(mst) if mst else camera_short(path)
         tag = camera_short(path)
-        cam_name = clean_component(f"{self._task_name}_{tag}", 60)
-        holder = self._tags.get(cam_name)
-        if holder is not None and os.path.normcase(holder) != os.path.normcase(path):
-            n = 2
-            while f"{cam_name}_{n}" in self._tags:
-                n += 1
-            cam_name = f"{cam_name}_{n}"
+        is_master = bool(mst) and os.path.normcase(path) == os.path.normcase(mst)
+        mst_tag = camera_short(mst) if mst else ""
+        if mst_tag:
+            prefix = f"{mst_tag}置"        # 主镜头名：前置
+            base_dir = f"{prefix}主镜头" if is_master else f"{prefix}{tag}对应"
+        else:
+            base_dir = f"{tag}置" if is_master else f"{tag}对应"
+        dir_name, cam_name, n = base_dir, clean_component(
+            f"{self._task_name}_{tag}", 60), 2
+        while True:
+            holder = self._tags.get(cam_name)
+            if holder is None or os.path.normcase(holder) == os.path.normcase(path):
+                break
+            dir_name = f"{base_dir}_{n}"
+            cam_name = clean_component(f"{self._task_name}_{tag}_{n}", 60)
+            n += 1
         self._tags[cam_name] = path
-        self._cam_name = cam_name          # 段文件名与图片名都用它打头
-        cam_dir = os.path.join(job_dir, cam_name)
-        os.makedirs(cam_dir, exist_ok=True)
-        return cam_dir
+        self._cam_name = cam_name          # 图片名前缀（动作名_镜头）
+        self._cam_tag = dir_name           # 镜头文件夹名（前置主镜头/前置左对应）
+        action = self._task_name or "任务"
+        lens_dir = os.path.join(root, direction, dir_name)
+        rec_dir = os.path.join(root, DIR_RECORD, dir_name, self._rec_name or action)
+        ctx = {
+            "task": root,
+            "direction": direction,
+            "tag": dir_name,
+            "name": cam_name,
+            "video": lens_dir,
+            "image": os.path.join(lens_dir, action),
+            "meta": rec_dir,
+            "logs": os.path.join(rec_dir, "logs"),
+        }
+        os.makedirs(ctx["video"], exist_ok=True)
+        os.makedirs(ctx["meta"], exist_ok=True)
+        return ctx
 
     def _process_file(self, row: int, path: str, job_dir: str = "",
-                      ranges_text: str = "", master: str = "") -> None:
+                      ranges_text: str = "", master: str = "",
+                      lens_master: str = "") -> None:
         s = self.settings
         self.file_started.emit(row, path)
         self.log_signal.emit("info", f"开始处理：{path}")
@@ -290,10 +383,12 @@ class JobWorker(QThread):
                if keys else ""))
 
         fp = params_fingerprint(s)
-        job_dir = self._camera_dir(path, job_dir or self.batch_dir)
+        root = job_dir or self.batch_dir          # 主目录：所有镜头/动作都铺在它下面
+        ctx = self._camera_dirs(path, root, lens_master)
+        job_dir = root
         prev_state = None
         if self.task == "frames":
-            self._process_frames_only(row, path, info, job_dir)
+            self._process_frames_only(row, path, info, job_dir, ctx)
             return
 
         clock_anchor = None
@@ -339,7 +434,9 @@ class JobWorker(QThread):
         if clock_pairs and len(clock_pairs) == len(segs):
             # 段文件时间戳直接用校准后的整秒（内置时间口径），播放器时间轴与画面
             # 烧录时间逐秒对齐；不拿 PTS 反推，避免各镜头带进不到一帧的锚定残差。
-            segs = [replace(seg, ts_offset=pair[0])
+            # 终点同样照抄标称值：非整数帧率下「起点+帧数÷帧率」各镜头差几毫秒，
+            # 四路文件名就对不上了；终点写任务时间段的原值，四路完全一致。
+            segs = [replace(seg, ts_offset=pair[0], ts_end=pair[1])
                     for seg, pair in zip(segs, clock_pairs)]
             clock_sec = {seg.idx: pair for seg, pair in zip(segs, clock_pairs)}
         elif clock_anchor is not None:
@@ -389,15 +486,15 @@ class JobWorker(QThread):
 
         ext = container_for(path, s.container_mode)
         plan_id = (prev_state or {}).get("plan_id") or build_plan_id(fp, path)
-        seg_dir = os.path.join(job_dir, DIR_VIDEO)      # <任务>_<镜头>\视频\
-        frames_root = os.path.join(job_dir, DIR_IMAGE)  # <任务>_<镜头>\图片\
-        log_dir = os.path.join(job_dir, DIR_LOGS)
-        for d in (seg_dir, frames_root, log_dir):
-            os.makedirs(d, exist_ok=True)
+        seg_dir = ctx["video"]        # <主目录>\<方向>\<镜头文件夹>\
+        frames_root = ctx["image"]    # …\镜头文件夹\<动作名>\（图片平铺在这）
+        meta_dir = ctx["meta"]        # <主目录>\_记录\<镜头文件夹>\<动作名>\
+        log_dir = ctx["logs"]
         if s.extract_frames and self.task != "segment":
+            os.makedirs(frames_root, exist_ok=True)
             check_writable(frames_root, "抽帧目录")
 
-        state = RunState(job_dir)
+        state = RunState(meta_dir)
         try:
             st = os.stat(path)
             state.reset_if_changed(plan_id, params_fingerprint(s), path, st.st_size, st.st_mtime)
@@ -405,6 +502,7 @@ class JobWorker(QThread):
             pass
 
         self.plan_ready.emit(row, segs, {**asdict(stats), "ext": ext, "job_dir": job_dir,
+                                         "meta_dir": meta_dir, "camera": ctx["tag"],
                                          "clock": clock_anchor.to_dict() if clock_anchor else {}})
         self.log_signal.emit(
             "info", f"规划 {len(segs)} 段｜模式 {stats.mode}｜最大吸附偏差 {stats.max_dev:.3f}s")
@@ -412,7 +510,7 @@ class JobWorker(QThread):
         rows: list[SegmentRow] = []
         pending: list[tuple] = []
         for seg in segs:
-            name = build_seg_name(self._cam_name or camera_short(path), seg, ext)
+            name = self._seg_name_for(seg_dir, self._task_name or camera_short(path), ext)
             out_path = os.path.join(seg_dir, name)
             r = SegmentRow(
                 plan_id=plan_id,
@@ -453,25 +551,13 @@ class JobWorker(QThread):
                 pending.append((seg, out_path, name, r))
             rows.append(r)
 
-        if pending:
-            self._run_segments(row, info, pending, seg_dir, log_dir, precision)
+        # 切段与抽帧合成一条流水线：段一切完就开始抽，不必等全部段切完
+        do_frames = bool(s.extract_frames) and self.task != "segment"
+        self._run_pipeline(row, info, rows, pending, {seg.idx: seg for seg in segs},
+                           log_dir, precision, meta_dir, frames_root, job_dir,
+                           ctx["logs"], do_frames)
 
-        # 抽帧（串行，避免与切段抢磁盘）；「仅分段」任务不抽帧
-        if s.extract_frames and self.task != "segment":
-            arg = sampling_arg(s)
-            for r in rows:
-                if self.cancelled:
-                    break
-                seg = segs[r.seg_index - 1]
-                self._extract_one(row, info, seg, r, frames_root, job_dir)
-                # 张数按「段内帧数」算，同一段在任何镜头上都应当是同一张数
-                want = sampling.expected_count(
-                    s.sampling_mode, arg, seg.dur, r.frames, info.fps_float,
-                    s.skip_first_frame)
-                if r.frames_extracted and r.frames_extracted != want:
-                    self.log_signal.emit(
-                        "warn", f"段 {r.seg_index:04d} 抽帧 {r.frames_extracted} 张，"
-                                f"按帧数应为 {want} 张（差 {r.frames_extracted - want}）")
+        if do_frames:
             done_shots = [f"段 {r.seg_index:04d} {r.frames_extracted} 张"
                           for r in sorted(rows, key=lambda x: x.seg_index)
                           if r.frames_extracted]
@@ -483,25 +569,35 @@ class JobWorker(QThread):
                     "warn", f"{len(failed)} 个段有缺帧，详见各段 _failures.csv；"
                             f"重跑只补失败的点")
 
-        write_manifest(job_dir, rows, asdict(s), info_dict, stats, kstats)
-        self._write_range_report(job_dir, rows, path, info, s)
-        self._write_frames_index_all(job_dir, rows)
+        write_manifest(meta_dir, rows, asdict(s), info_dict, stats, kstats, root=job_dir)
+        self._write_range_report(meta_dir, rows, path, info, s)
+        self._write_frames_index_all(frames_root, meta_dir, rows)
         self._record_mapping(rows, path)
         self.file_done.emit(row, True, job_dir)
         self.log_signal.emit("ok", f"完成：{job_dir}")
 
-    def _write_frames_index_all(self, job_dir: str, rows: list[SegmentRow]) -> None:
-        """把各段 _index_segNNNN.csv 合成一份全量清单（图片平铺后靠它一次看全）。"""
-        frames_dir = next((os.path.join(job_dir, d) for d in (DIR_IMAGE, DIR_FRAMES)
-                           if os.path.isdir(os.path.join(job_dir, d))), "")
-        if not frames_dir:
+    def _write_frames_index_all(self, frames_dir: str, book_dir: str,
+                                rows: list[SegmentRow]) -> None:
+        """把 _记录 里的段级清单汇总成一份 _index.csv（含段号列），与图片放一起。
+
+        失败清单同理：_failures_segNNNN.csv 汇总成动作文件夹里的 _failures.csv；
+        没有失败时清掉旧的汇总失败清单，避免残留上一次的记录。
+        """
+        if not os.path.isdir(frames_dir):
             return
         header = ["段号", "文件名", "序号", "段内偏移(s)", "绝对时间(s)", "墙钟时间",
                   "绝对时码", "画面时码", "备注"]
         merged: list[list] = []
+        merged_fail: list[list] = []
         for r in sorted(rows, key=lambda x: x.seg_index):
-            src = os.path.join(frames_dir, f"_index_seg{r.seg_index:04d}.csv")
-            if not os.path.exists(src):
+            src = os.path.join(book_dir, f"_index_seg{r.seg_index:04d}.csv")
+            if not os.path.isfile(src):
+                # 旧结构：段索引在图片目录或 segNNNN 子目录里，认一下
+                src = next((p for p in (
+                    os.path.join(frames_dir, f"_index_seg{r.seg_index:04d}.csv"),
+                    os.path.join(frames_dir, f"seg{r.seg_index:04d}", "_index.csv"))
+                    if os.path.isfile(p)), "")
+            if not src:
                 continue
             try:
                 with open(src, "r", encoding="utf-8-sig", newline="") as f:
@@ -512,21 +608,42 @@ class JobWorker(QThread):
                             merged.append([r.seg_index] + line)
             except OSError:
                 continue
-        if not merged:
-            return
-        out = os.path.join(frames_dir, "_index.csv")
-        tmp = out + ".tmp"
+            srcf = os.path.join(book_dir, f"_failures_seg{r.seg_index:04d}.csv")
+            if os.path.isfile(srcf):
+                try:
+                    with open(srcf, "r", encoding="utf-8-sig", newline="") as f:
+                        reader = csv.reader(f)
+                        next(reader, None)
+                        for line in reader:
+                            if line:
+                                merged_fail.append([r.seg_index] + line)
+                except OSError:
+                    pass
         try:
-            with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
-                w = csv.writer(f)
-                w.writerow(header)
-                w.writerows(merged)
-            os.replace(tmp, out)
+            if merged:
+                out = os.path.join(frames_dir, "_index.csv")
+                tmp = out + ".tmp"
+                with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(header)
+                    w.writerows(merged)
+                os.replace(tmp, out)
+            out = os.path.join(frames_dir, "_failures.csv")
+            if merged_fail:
+                tmp = out + ".tmp"
+                with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["段号", "序号", "段内偏移(s)", "绝对时间(s)",
+                                "画面时码", "原因"])
+                    w.writerows(merged_fail)
+                os.replace(tmp, out)
+            elif os.path.exists(out):
+                os.remove(out)
         except OSError as exc:
             self.log_signal.emit("warn", f"汇总清单写入失败：{exc}")
 
     def _record_mapping(self, rows, path: str) -> None:
-        """记一行「内置时间 → 本镜头 PTS」，批次结束后汇总成一份映射表。"""
+        """记一行「内置时间 → 本镜头 PTS」，本任务跑完汇总成一份映射表。"""
         meta = self._job_meta
         tag = camera_short(path)
         with self._lock:
@@ -840,9 +957,18 @@ class JobWorker(QThread):
         except Exception as exc:  # noqa: BLE001
             self.log_signal.emit("warn", f"时间区间记录生成失败：{exc}")
 
-    def _process_frames_only(self, row: int, path: str, info, job_dir: str) -> None:
+    def _process_frames_only(self, row: int, path: str, info, job_dir: str,
+                             ctx: dict) -> None:
         """仅抽帧：复用已有的分段结果，不重新切。"""
-        payload = load_payload(job_dir)
+        meta_dir = ctx["meta"]
+        payload = load_payload(meta_dir) or load_payload(job_dir)
+        if payload is None:
+            # 旧结构（<任务>\<任务>_<镜头>\）里清单就在镜头目录，认一下
+            legacy = os.path.join(job_dir, clean_component(
+                f"{self._task_name}_{camera_short(path)}", 60))
+            payload = load_payload(legacy)
+            if payload is not None:
+                meta_dir = legacy
         if not payload or not payload.get("segments"):
             raise RuntimeError("未找到该视频的分段结果，请先执行「开始分段」")
         segs = segments_from_payload(payload)
@@ -851,91 +977,185 @@ class JobWorker(QThread):
             raise RuntimeError("清单里没有段记录，请重新分段")
         self.plan_ready.emit(row, segs, {
             "mode": payload.get("params", {}).get("precision_mode", "copy"),
-            "job_dir": job_dir, "ext": os.path.splitext(segs[0].ext or "mp4")[1].lstrip(".") or "mp4",
+            "job_dir": job_dir, "meta_dir": meta_dir, "camera": ctx["tag"],
+            "ext": os.path.splitext(segs[0].ext or "mp4")[1].lstrip(".") or "mp4",
         })
         self.log_signal.emit("info", f"复用已有分段：{len(segs)} 段，开始抽帧")
 
-        # 旧批次是「抽帧」，新批次是「图片」：两种都认，免得只抽帧模式找不到目录
-        frames_root = next((os.path.join(job_dir, d) for d in (DIR_IMAGE, DIR_FRAMES)
-                            if os.path.isdir(os.path.join(job_dir, d))),
-                           os.path.join(job_dir, DIR_IMAGE))
+        frames_root = ctx["image"]
+        if not os.path.isdir(frames_root):
+            # 旧批次（视频/图片/清单 结构）是「图片/抽帧」目录：两种都认
+            frames_root = next((os.path.join(job_dir, d) for d in (DIR_IMAGE, DIR_FRAMES)
+                                if os.path.isdir(os.path.join(job_dir, d))), frames_root)
         os.makedirs(frames_root, exist_ok=True)
         by_idx = {s.idx: s for s in segs}
+        total_segs = max(1, len(rows))
+        done_segs = 0
+        self.seg_progress.emit(row, 0, total_segs)
         for r in rows:
             if self.cancelled:
                 break
             seg = by_idx.get(r.seg_index)
             if seg is not None:
-                self._extract_one(row, info, seg, r, frames_root, job_dir)
-        update_frames(job_dir, rows)
-        self._write_frames_index_all(job_dir, rows)
-        self._write_range_report(job_dir, rows, path, info, self.settings)
+                self._extract_one(row, info, seg, r, frames_root, job_dir,
+                                  meta_dir, ctx["logs"])
+            done_segs += 1
+            self.seg_progress.emit(row, done_segs, total_segs)
+        update_frames(meta_dir, rows)
+        self._write_frames_index_all(frames_root, meta_dir, rows)
+        self._write_range_report(meta_dir, rows, path, info, self.settings)
         self.file_done.emit(row, True, job_dir)
         self.log_signal.emit("ok", f"抽帧完成：{job_dir}")
 
-    def _run_segments(self, row: int, info, pending: list, seg_dir: str,
-                      log_dir: str, precision: str = "copy") -> None:
+    def _run_pipeline(self, row: int, info, rows: list[SegmentRow], pending: list,
+                      by_idx: dict, log_dir: str, precision: str, meta_dir: str,
+                      frames_root: str, job_dir: str, frames_log_dir: str,
+                      do_frames: bool) -> None:
+        """切段与抽帧流水线：段一切完就排队抽帧，不用等全部段切完。
+
+        以前是「全部段切完 → 再逐段抽帧」两段式：切的时候磁盘忙 CPU 闲，抽的
+        时候 CPU 忙磁盘闲，总耗时是两者相加。现在切段线程还在跑，抽帧就从已经
+        切好的段开始，总耗时接近两者中较大的那个，磁盘峰值也低得多。
+
+        两处刻意没改：
+        · 抽帧按段号顺序、单线程消费 —— 图片序号是「读目录现有最大号 +1」，
+          并发抽会撞号；单消费者既保序，又不用动编号口径。
+        · 待切段分批提交（在途不超过 workers*3+2）—— 一百段的长视频不会一次
+          性切满磁盘，除非必要不留几十 GB 的中间产物。
+
+        卡死（看门狗返回 -3/-4）在这里重试一次：多数是磁盘临时卡顿或句柄抢占，
+        重跑一遍就好，不必让整条任务失败。
+        """
         s = self.settings
         workers = max(1, min(s.concurrency, 4)) if precision == "copy" else 1
+        window = max(2, workers * 3 + 2)
+        ready: dict[int, SegmentRow] = {r.seg_index: r for r in rows
+                                        if r.status == "skipped"}
+        cv = threading.Condition()
 
-        def _one(item):
+        def _cut(item):
             seg, out_path, name, r = item
-            if not self._wait_if_paused():
-                r.status = "cancelled"
-                return r
-            self.seg_started.emit(row, seg.idx, name)
-            log_path = os.path.join(log_dir, f"seg_{seg.idx:04d}_ffmpeg.log")
-            rc, err = run_segment(
-                info, seg, out_path, os.path.splitext(out_path)[1].lstrip("."), s,
-                absolute_ts=s.keep_pts, cancel=self._cancel, log_path=log_path,
-                precision=precision,
-            )
-            if rc == -2 or self.cancelled:
-                r.status = "cancelled"
-                return r
-            if rc != 0:
-                r.status = "failed"
-                msg = tail_error(err)
-                r.error = ("磁盘已满，写入失败：请把输出目录换到空间充足的磁盘后重跑"
-                           if _is_disk_full(msg) or _is_disk_full(err) else msg)
-                return r
-            update_row_from_file(r, out_path)
-            r.status = "done"
-            # 校验首帧 PTS 要按实际写入的时间轴：keep_pts=True 时是画面时间当天秒，
-            # False 时段文件从 0 开始（兼容性最好）
-            expect_pts = (seg.ts_base if seg.ts_offset >= 0 else seg.start) \
-                if s.keep_pts else 0.0
-            check = verify_segment(out_path, expect_pts, seg.dur, info.fps_float,
-                                   absolute_ts=s.keep_pts) if s.verify_after else {
-                "ok": True, "packets": -1, "notes": ""}
-            r.packets = check.get("packets", -1)
-            r.verify_ok = int(bool(check.get("ok")))
-            if check.get("notes"):
-                r.error = check["notes"]
-            with self._lock:
-                state = RunState(os.path.dirname(os.path.dirname(out_path)))
-                state.mark_seg(seg.idx, status="done", size=r.size_bytes,
-                               duration=r.duration, packets=r.packets,
-                               verify_ok=r.verify_ok, error=r.error)
-            return r
-
-        if workers == 1:
-            for item in pending:
-                r = _one(item)
-                self._after_segment(row, r)
-                if self.cancelled:
+            try:
+                if not self._wait_if_paused():
+                    r.status = "cancelled"
+                    return r
+                self.seg_started.emit(row, seg.idx, name)
+                log_path = os.path.join(log_dir, f"seg_{seg.idx:04d}_ffmpeg.log")
+                ext = os.path.splitext(out_path)[1].lstrip(".")
+                rc, err = 0, ""
+                for attempt in (1, 2):
+                    rc, err = run_segment(
+                        info, seg, out_path, ext, s,
+                        absolute_ts=s.keep_pts, cancel=self._cancel, log_path=log_path,
+                        precision=precision, tag=f"段{seg.idx:04d}",
+                    )
+                    if rc in (-3, -4) and not self.cancelled and attempt == 1:
+                        # 看门狗判的卡死/超时：段文件已清掉，重跑一次
+                        self.log_signal.emit(
+                            "warn", f"段 {seg.idx:04d} "
+                                    f"{'卡住不动' if rc == -3 else '超时'}，"
+                                    f"看门狗已终止该进程，重试一次…")
+                        continue
                     break
+                if rc in (-3, -4):
+                    r.status = "failed"
+                    r.error = ("该段连续两次卡住/超时被看门狗终止，"
+                               "请检查源文件是否损坏、磁盘是否掉速后重跑")
+                    return r
+                if rc == -2 or self.cancelled:
+                    r.status = "cancelled"
+                    return r
+                if rc != 0:
+                    r.status = "failed"
+                    msg = tail_error(err)
+                    r.error = ("磁盘已满，写入失败：请把输出目录换到空间充足的磁盘后重跑"
+                               if _is_disk_full(msg) or _is_disk_full(err) else msg)
+                    return r
+                update_row_from_file(r, out_path)
+                r.status = "done"
+                # 校验首帧 PTS 要按实际写入的时间轴：keep_pts=True 时是画面时间当天秒，
+                # False 时段文件从 0 开始（兼容性最好）
+                expect_pts = (seg.ts_base if seg.ts_offset >= 0 else seg.start) \
+                    if s.keep_pts else 0.0
+                check = verify_segment(out_path, expect_pts, seg.dur, info.fps_float,
+                                       absolute_ts=s.keep_pts) if s.verify_after else {
+                    "ok": True, "packets": -1, "notes": ""}
+                r.packets = check.get("packets", -1)
+                r.verify_ok = int(bool(check.get("ok")))
+                if check.get("notes"):
+                    r.error = check["notes"]
+                with self._lock:
+                    state = RunState(meta_dir) if meta_dir else RunState(
+                        os.path.dirname(os.path.dirname(out_path)))
+                    state.mark_seg(seg.idx, status="done", size=r.size_bytes,
+                                   duration=r.duration, packets=r.packets,
+                                   verify_ok=r.verify_ok, error=r.error)
+                return r
+            except Exception as exc:  # noqa: BLE001
+                r.status = "failed"
+                r.error = f"{type(exc).__name__}: {exc}"
+                return r
+            finally:
+                # 无论怎么退出都要叫醒消费者，否则它会在自己那段上一直等
+                with cv:
+                    ready[seg.idx] = r
+                    cv.notify_all()
+
+        if not pending and not do_frames:
             return
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_one, item) for item in pending]
-            for fut in as_completed(futures):
-                try:
-                    r = fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    self.log_signal.emit("error", f"段任务异常：{exc}")
-                    continue
+        total_segs = max(1, len(rows))
+        done_segs = 0
+        self.seg_progress.emit(row, 0, total_segs)   # 本文件开跑：界面百分比归零
+
+        pool = ThreadPoolExecutor(max_workers=max(1, workers))
+        queue = deque(pending)
+        order = sorted(r.seg_index for r in rows)
+        arg = sampling_arg(s) if do_frames else 0.0
+
+        def _submit_more() -> None:
+            # 先把跑完的清出去再补：只增不减的话，凑满 window 之后就再也不提交，
+            # 超过 window 的段永远等不到，主线程死等在那一段上。
+            inflight[:] = [f for f in inflight if not f.done()]
+            while queue and len(inflight) < window:
+                inflight.append(pool.submit(_cut, queue.popleft()))
+
+        inflight: list = []
+        try:
+            _submit_more()
+            for seg_index in order:
+                if self.cancelled:
+                    break
+                with cv:
+                    while seg_index not in ready and not self.cancelled:
+                        cv.wait(timeout=0.3)
+                    r = ready.pop(seg_index, None)
+                if r is None:                    # 取消了，剩下的段不等了
+                    break
                 self._after_segment(row, r)
+                if (do_frames and not self.cancelled
+                        and r.status in ("done", "skipped")):
+                    seg = by_idx.get(seg_index)
+                    if seg is not None:
+                        self._extract_one(row, info, seg, r, frames_root, job_dir,
+                                          meta_dir, frames_log_dir)
+                        # 张数按「段内帧数」算，同一段在任何镜头上都应当是同一张数
+                        want = sampling.expected_count(
+                            s.sampling_mode, arg, seg.dur, r.frames, info.fps_float,
+                            s.skip_first_frame)
+                        if r.frames_extracted and r.frames_extracted != want:
+                            self.log_signal.emit(
+                                "warn", f"段 {r.seg_index:04d} 抽帧 "
+                                        f"{r.frames_extracted} 张，按帧数应为 {want} 张"
+                                        f"（差 {r.frames_extracted - want}）")
+                _submit_more()                   # 消费一段补一段（背压）
+                done_segs += 1
+                self.seg_progress.emit(row, done_segs, total_segs)
+        finally:
+            if self.cancelled:
+                for fut in inflight:
+                    fut.cancel()
+            pool.shutdown(wait=True)
 
     def _after_segment(self, row: int, r: SegmentRow) -> None:
         if r.status == "done":
@@ -979,31 +1199,75 @@ class JobWorker(QThread):
         return sorted(n for n in names
                       if n.startswith(head) and n.lower().endswith(ext))
 
+    @staticmethod
+    def _next_seq(frames_dir: str, prefix: str, ext: str) -> int:
+        """动作文件夹里本前缀已占的最大序号（没有则 0），下一段的序号接着排。"""
+        head = f"{prefix}_"
+        best = 0
+        try:
+            names = os.listdir(frames_dir)
+        except OSError:
+            return 0
+        for name in names:
+            if not (name.startswith(head) and name.lower().endswith(ext)):
+                continue
+            m = re.match(r"(\d+)_", name[len(head):])
+            if m:
+                best = max(best, int(m.group(1)))
+        return best
+
+    @staticmethod
+    def _index_names(meta_dir: str, frames_dir: str, seg_idx: int) -> list[str]:
+        """从段级清单里拿本段的图片文件名（_记录 里的新版 / 图片目录里的旧版都认）。"""
+        for base in (meta_dir, frames_dir):
+            path = os.path.join(base, f"_index_seg{seg_idx:04d}.csv")
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8-sig", newline="") as f:
+                    reader = csv.reader(f)
+                    head = next(reader, [])
+                    col = head.index("文件名") if "文件名" in head else 0
+                    names = [row[col] for row in reader if row and len(row) > col
+                             and row[col]]
+                if names:
+                    return names
+            except (OSError, IndexError):
+                continue
+        return []
+
     def _extract_one(self, row: int, info, seg, r: SegmentRow,
-                     frames_root: str, job_dir: str) -> None:
+                     frames_root: str, task_dir: str, meta_dir: str = "",
+                     log_dir: str = "") -> None:
         s = self.settings
         if r.status not in ("done", "skipped"):
             return
-        seg_path = os.path.join(job_dir, r.rel_path)
+        seg_path = os.path.join(task_dir, r.rel_path)
         if not os.path.exists(seg_path):
             return
-        frames_dir = frames_root                       # 图片平铺：<任务>_<镜头>\图片\
-        prefix = build_frame_prefix(self._cam_name or self._task_name or "任务", seg)
+        # 图片平铺在 <主目录>\<方向>\<镜头文件夹>\<动作名>\（frames_root 已含动作名）；
+        # 段级清单/失败清单藏进 _记录（meta_dir），动作文件夹里只留汇总版 _index.csv
+        frames_dir = frames_root
+        os.makedirs(frames_dir, exist_ok=True)
+        meta_dir = meta_dir or task_dir
+        frame_log_dir = log_dir or os.path.join(meta_dir, "logs")
+        os.makedirs(frame_log_dir, exist_ok=True)
+        prefix = build_frame_prefix(self._cam_name or self._task_name or "任务")
         arg = sampling_arg(s)
         ext = "." + (s.image_format or "jpg")
         # 换个模式 / 参数 / 格式就得重抽，但只认「上次也是同一套口径」的完成记录
         mode_key = f"{s.sampling_mode}:{arg:g}:{ext}"
         try:
-            prev = RunState(job_dir).data.get("frames", {}).get(str(seg.idx), {})
-            if (prev.get("status") == "done" and prev.get("mode") == mode_key
-                    and os.path.isdir(frames_dir)):
-                existing = self._list_frames(frames_dir, prefix, ext)
-                if len(existing) == prev.get("count"):
+            prev = RunState(meta_dir).data.get("frames", {}).get(str(seg.idx), {})
+            if prev.get("status") == "done" and prev.get("mode") == mode_key:
+                names = self._index_names(meta_dir, frames_dir, seg.idx)
+                if names and all(os.path.isfile(os.path.join(frames_dir, n))
+                                 for n in names):
                     self._purge_stale_frames(frames_dir, ext, prefix)
                     self.frames_done.emit(row, seg.idx,
-                                          [os.path.join(frames_dir, n) for n in existing])
-                    r.frames_extracted = len(existing)
-                    r.frames_dir = os.path.relpath(frames_dir, job_dir)
+                                          [os.path.join(frames_dir, n) for n in names])
+                    r.frames_extracted = len(names)
+                    r.frames_dir = os.path.relpath(frames_dir, task_dir)
                     self.log_signal.emit("info", f"段 {seg.idx:04d} 抽帧已存在，跳过")
                     return
 
@@ -1015,38 +1279,40 @@ class JobWorker(QThread):
                 info.width, info.height, s.scale_long, s.skip_first_frame,
                 s.base_wallclock, prefix=prefix,
                 cancel=self._cancel,
-                log_path=os.path.join(job_dir, DIR_LOGS, f"seg_{seg.idx:04d}_frames.log"),
+                log_path=os.path.join(frame_log_dir, f"seg_{seg.idx:04d}_frames.log"),
                 fps=info.fps_float, mode=s.sampling_mode, quantity=arg,
                 ext=ext, retries=s.frame_retries,
                 dense_threshold=s.dense_threshold,
                 alt_source=seg_path,
-                index_name=frame_index_name(seg),
+                index_name=f"_index_seg{seg.idx:04d}.csv",
                 failures_name=f"_failures_seg{seg.idx:04d}.csv",
+                index_dir=meta_dir,
+                seq_start=self._next_seq(frames_dir, prefix, ext),
                 on_note=lambda msg: self.log_signal.emit("info", msg),
             )
             status = "partial" if res.failures else "done"
             if res:
                 r.frames_extracted = len(res)
-                r.frames_dir = os.path.relpath(frames_dir, job_dir)
+                r.frames_dir = os.path.relpath(frames_dir, task_dir)
                 self._purge_stale_frames(frames_dir, ext, prefix)
                 self.frames_done.emit(row, seg.idx, [p for p, _ in res.items])
                 self.log_signal.emit("info", f"段 {seg.idx:04d} 抽帧 {len(res)} 张"
                                               f"{'（密集）' if res.strategy == 'dense' else ''}")
             if res.rescued:
                 self.rescued_total += len(res.rescued)
-                pts = "、".join(f"#{r['idx']}（{r['note']}）" for r in res.rescued[:6])
+                pts = "、".join(f"#{r2['idx']}（{r2['note']}）" for r2 in res.rescued[:6])
                 more = "…" if len(res.rescued) > 6 else ""
                 self.log_signal.emit(
                     "warn", f"段 {seg.idx:04d} 有 {len(res.rescued)} 张是兜底取到的："
-                            f"{pts}{more}；明细见 _index_seg{seg.idx:04d}.csv 的「备注」列")
+                            f"{pts}{more}；明细见 _记录\\_index_seg{seg.idx:04d}.csv 的「备注」列")
             if res.failures:
                 self.failed_frames += len(res.failures)
                 self.log_signal.emit(
                     "warn", f"段 {seg.idx:04d} 有 {len(res.failures)} 张没抽出来，"
-                            f"清单见 {DIR_IMAGE}\\_failures_seg{seg.idx:04d}.csv")
+                            f"汇总见 {os.path.relpath(frames_dir, task_dir)}\\_failures.csv")
             if res or res.failures:
                 with self._lock:
-                    state = RunState(job_dir)
+                    state = RunState(meta_dir)
                     state.mark_frames(seg.idx, status=status, count=len(res),
                                       dir=r.frames_dir, interval=arg, mode=mode_key,
                                       failures=len(res.failures))

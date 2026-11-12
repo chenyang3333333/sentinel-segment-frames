@@ -9,11 +9,17 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 
 from .paths import app_dir, long_path, resource_dir
+from .proc_guard import (DEFAULT_HARD_SECONDS, DEFAULT_STALL_SECONDS, GATE, STALLS,
+                         register, unregister)
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+# 子进程一律降到「低于正常」优先级：切段/抽帧都是长跑，别跟界面抢 CPU，
+# 否则多开几路时鼠标都在飘。
+_BELOW_NORMAL = 0x00004000 if os.name == "nt" else 0
 _CACHE: dict[str, str | None] = {}
 
 
@@ -65,60 +71,144 @@ def ffmpeg_version() -> str:
         return "unknown"
 
 
+def _stop(proc: subprocess.Popen, wait: float = 6.0) -> None:
+    """先好好说话（terminate），不听再动手（kill）。"""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=wait)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def supervise(proc: subprocess.Popen, beat: list[float],
+              cancel: threading.Event | None, stall: float, hard: float,
+              started: float, tag: str = "",
+              on_stall: Callable[[str], None] | None = None) -> int | None:
+    """盯着一个跑起来的进程，返回 None 表示它自己正常结束了。
+
+    判据只有两条：
+      · stall 秒内没有任何输出（beat 不刷新）→ 进程活着但不干活，掐掉，返回 -3
+      · 总耗时超过 hard 秒                    → 慢到没意义，掐掉，返回 -4
+    ffmpeg 带 -progress pipe:1 时每 0.5s 必有一行，所以 beat 停住就是真卡了。
+    """
+    while True:
+        if proc.poll() is not None:
+            return None
+        if cancel is not None and cancel.is_set():
+            _stop(proc)
+            return -2
+        now = time.monotonic()
+        idle = now - beat[0]
+        if stall and idle > stall:
+            _stop(proc)
+            STALLS.add(tag or "ffmpeg", proc.pid, idle, True)
+            if on_stall:
+                on_stall("\n[看门狗] %.0fs 无进度输出，已终止 pid=%d（%s）\n"
+                         % (idle, proc.pid, tag))
+            return -3
+        if hard and now - started > hard:
+            _stop(proc)
+            if on_stall:
+                on_stall("\n[看门狗] 超过硬上限 %.0fs，已终止 pid=%d（%s）\n"
+                         % (hard, proc.pid, tag))
+            return -4
+        time.sleep(0.2)
+
+
 def run_ffmpeg(
     args: list[str],
     on_progress: Callable[[float], None] | None = None,
     cancel: threading.Event | None = None,
     log_path: str | None = None,
+    stall_timeout: float | None = None,
+    hard_timeout: float | None = None,
+    tag: str = "",
 ) -> tuple[int, str]:
-    """执行 ffmpeg，解析 -progress 输出回报已处理秒数，返回 (退出码, stderr 全文)。"""
-    cmd = [ffmpeg_path(), "-hide_banner", "-nostdin", "-y", *args]
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        creationflags=_CREATE_NO_WINDOW,
-    )
+    """执行 ffmpeg，带看门狗，返回 (退出码, stderr 全文)。
+
+    退出码：0 成功｜-2 用户取消｜-3 卡死被看门狗掐掉｜-4 超过硬上限被掐掉。
+    调用方据此决定重试还是报错：卡死通常重跑一次就好（磁盘临时卡顿、句柄抢占）。
+
+    看门狗靠 -progress pipe:1 的心跳：ffmpeg 正常干活时每 0.5s 输出一组
+    key=value，超过 stall_timeout 一行都没有，就当它卡住了。这里没有用
+    「等 stdout 迭代结束」的写法，否则识别不出「进程活着但不干活」。
+    """
+    stall = DEFAULT_STALL_SECONDS if stall_timeout is None else stall_timeout
+    hard = DEFAULT_HARD_SECONDS if hard_timeout is None else hard_timeout
+    cmd = [ffmpeg_path(), "-hide_banner", "-nostdin", "-y",
+           "-progress", "pipe:1", "-nostats", *args]
+
+    # 全局闸门：切段与抽帧共用一套并发上限，排队时也认取消
+    if not GATE.acquire(cancel):
+        return -2, ""
+
     err_lines: list[str] = []
-
-    def _drain_stderr() -> None:
-        try:
-            for line in proc.stderr:  # type: ignore[union-attr]
-                err_lines.append(line)
-        except Exception:
-            pass
-
-    drain = threading.Thread(target=_drain_stderr, daemon=True)
-    drain.start()
-
-    cancelled = False
+    proc = None
+    code: int | None = None
     try:
-        for line in proc.stdout:  # type: ignore[union-attr]
-            if cancel is not None and cancel.is_set():
-                cancelled = True
-                proc.terminate()
-                break
-            line = line.strip()
-            if on_progress and line.startswith("out_time_us="):
-                raw = line.split("=", 1)[1]
-                try:
-                    if raw not in ("N/A", ""):
-                        on_progress(int(raw) / 1_000_000.0)
-                except ValueError:
-                    pass
-    except Exception:
-        pass
-    finally:
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=_CREATE_NO_WINDOW | _BELOW_NORMAL,
+        )
+        register(proc.pid, tag or (args[-1] if args else "ffmpeg"))
+        beat = [time.monotonic()]
+
+        def _read_progress() -> None:
+            """只做两件事：刷新心跳、把已处理秒数报给界面。"""
+            try:
+                for raw_line in proc.stdout:  # type: ignore[union-attr]
+                    beat[0] = time.monotonic()
+                    line = raw_line.strip()
+                    if on_progress and line.startswith("out_time_us="):
+                        raw = line.split("=", 1)[1]
+                        try:
+                            if raw not in ("N/A", ""):
+                                on_progress(int(raw) / 1_000_000.0)
+                        except ValueError:
+                            pass
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _drain_stderr() -> None:
+            try:
+                for line in proc.stderr:  # type: ignore[union-attr]
+                    err_lines.append(line)
+            except Exception:  # noqa: BLE001
+                pass
+
+        reader = threading.Thread(target=_read_progress, daemon=True)
+        drain = threading.Thread(target=_drain_stderr, daemon=True)
+        reader.start()
+        drain.start()
+
+        started = time.monotonic()
+        code = supervise(proc, beat, cancel, stall, hard, started, tag,
+                         on_stall=err_lines.append)
+
+        if code is None:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        reader.join(timeout=2)
         drain.join(timeout=2)
+    finally:
+        if proc is not None:
+            unregister(proc.pid)
+        GATE.release()
 
     stderr_text = "".join(err_lines)
     if log_path:
@@ -127,11 +217,11 @@ def run_ffmpeg(
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(f"\n===== {' '.join(cmd)}\n")
                 f.write(stderr_text)
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
-    if cancelled:
-        return -2, stderr_text
-    return proc.returncode, stderr_text
+    if code is not None:
+        return code, stderr_text
+    return (proc.returncode if proc is not None else -1), stderr_text
 
 
 def run_ffprobe(args: list[str], timeout: float = 120.0) -> tuple[int, str, str]:

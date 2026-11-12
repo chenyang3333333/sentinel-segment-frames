@@ -1,0 +1,213 @@
+"""切段 / 抽帧流水线。
+
+以前是「全部段切完 → 再逐段抽帧」的两段式，总耗时是两者相加。改成流水线后，
+第一段切完就该开始抽帧，不必等最后一段。这里锁死三件事：
+
+1. 抽帧确实在切段还没全部结束时就开始（真重叠，不是假的）；
+2. 段按段号顺序抽帧 —— 图片序号是「读目录现有最大号 +1」，乱序会撞号；
+3. 看门狗判定的卡死（-3 / -4）会重试一次，第二次还不行才判失败。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtCore import Qt                                     # noqa: E402
+from PyQt6.QtWidgets import QApplication                       # noqa: E402
+
+from src.config import Settings                                 # noqa: E402
+from src.manifest import SegmentRow                             # noqa: E402
+from src.planner import Segment                                 # noqa: E402
+from src.worker import JobWorker                                # noqa: E402
+
+_app = QApplication.instance() or QApplication([])
+
+LEFT = r"E:\哨兵\008左.mp4"
+
+
+def _seg(idx: int) -> Segment:
+    return Segment(idx=idx, start=float(idx), end=float(idx) + 1.0,
+                   target_start=float(idx), frames=30, ts_offset=64990.0 + idx)
+
+
+def _row(idx: int, job_dir: str) -> SegmentRow:
+    return SegmentRow(plan_id="p", source_file="008左.mp4", seg_index=idx,
+                      duration=1.0, frames=30, rel_path=f"seg{idx:04d}.mp4")
+
+
+class PipelineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pipe_")
+        self.settings = Settings()
+        self.settings.concurrency = 2
+        self.settings.verify_after = False
+        self.w = JobWorker([LEFT], self.settings, self.tmp,
+                           task="both", batch_dir=self.tmp)
+        self.w._task_name = "靠近"
+        self.w._cam_name = "靠近_左"
+        self.logs: list[str] = []
+        # 直连：测试里没有事件循环，排队投递的信号收不到
+        self.w.log_signal.connect(lambda lv, m: self.logs.append(f"[{lv}] {m}"),
+                                  Qt.ConnectionType.DirectConnection)
+
+    def test_frames_start_before_last_segment_finishes(self):
+        """第 1 段的抽帧必须早于最后一段切完 —— 这就是「分流」的意义。"""
+        n = 6
+        segs = [_seg(i) for i in range(1, n + 1)]
+        rows = [_row(i, self.tmp) for i in range(1, n + 1)]
+        pending = [(s, os.path.join(self.tmp, f"seg{s.idx:04d}.mp4"),
+                    f"seg{s.idx:04d}.mp4", r)
+                   for s, r in zip(segs, rows)]
+        events: list[tuple[str, int, float]] = []
+        lock = threading.Lock()
+
+        def _fake_seg(info, seg, out_path, ext, settings, **kw):
+            with lock:
+                events.append(("cut_start", seg.idx, time.monotonic()))
+            time.sleep(0.05)                       # 模拟搬运耗时
+            with open(out_path, "wb") as f:        # 让文件真的存在
+                f.write(b"x")
+            with lock:
+                events.append(("cut_end", seg.idx, time.monotonic()))
+            return 0, ""
+
+        def _fake_extract(row, info, seg, r, *a, **kw):
+            with lock:
+                events.append(("frames", seg.idx, time.monotonic()))
+            r.frames_extracted = 30
+
+        with mock.patch("src.worker.run_segment", _fake_seg), \
+                mock.patch.object(self.w, "_extract_one", _fake_extract):
+            self.w._run_pipeline(0, SimpleNamespace(fps_float=30.0), rows, pending,
+                                 {s.idx: s for s in segs}, self.tmp, "copy",
+                                 self.tmp, os.path.join(self.tmp, "img"),
+                                 self.tmp, self.tmp, True)
+
+        cut_ends = [t for kind, _, t in events if kind == "cut_end"]
+        frame_starts = [(idx, t) for kind, idx, t in events if kind == "frames"]
+        self.assertEqual(len(cut_ends), n, "每一段都该切一次")
+        self.assertEqual(len(frame_starts), n, "每一段都该抽一次")
+        self.assertLess(min(t for _, t in frame_starts), max(cut_ends),
+                        "抽帧没有和切段重叠，还是两段式")
+
+    def test_frames_follow_segment_order(self):
+        """抽帧顺序必须是 1、2、3…，乱序会把图片序号排乱。"""
+        n = 5
+        segs = [_seg(i) for i in range(1, n + 1)]
+        rows = [_row(i, self.tmp) for i in range(1, n + 1)]
+        # 故意让后面的段先切完，验证消费者仍然按段号取
+        pending = [(s, os.path.join(self.tmp, f"seg{s.idx:04d}.mp4"),
+                    f"seg{s.idx:04d}.mp4", r)
+                   for s, r in zip(segs, rows)]
+        order: list[int] = []
+        lock = threading.Lock()
+
+        def _fake_seg(info, seg, out_path, ext, settings, **kw):
+            time.sleep(0.01 * (n - seg.idx))       # 段号越大切得越快
+            with open(out_path, "wb") as f:
+                f.write(b"x")
+            return 0, ""
+
+        def _fake_extract(row, info, seg, r, *a, **kw):
+            with lock:
+                order.append(seg.idx)
+            r.frames_extracted = 30
+
+        with mock.patch("src.worker.run_segment", _fake_seg), \
+                mock.patch.object(self.w, "_extract_one", _fake_extract):
+            self.w._run_pipeline(0, SimpleNamespace(fps_float=30.0), rows, pending,
+                                 {s.idx: s for s in segs}, self.tmp, "copy",
+                                 self.tmp, os.path.join(self.tmp, "img"),
+                                 self.tmp, self.tmp, True)
+
+        self.assertEqual(order, list(range(1, n + 1)))
+
+    def test_more_segments_than_window(self):
+        """段数多于在途窗口时不能死等：提交窗口必须边消费边补。
+
+        真踩过的坑：inflight 只增不减，凑满窗口后再也不提交，第 9 段永远
+        等不到，主线程就卡死在那一段上。
+        """
+        n = 20                                   # window = workers*3+2 = 8
+        segs = [_seg(i) for i in range(1, n + 1)]
+        rows = [_row(i, self.tmp) for i in range(1, n + 1)]
+        pending = [(s, os.path.join(self.tmp, f"seg{s.idx:04d}.mp4"),
+                    f"seg{s.idx:04d}.mp4", r)
+                   for s, r in zip(segs, rows)]
+        done: list[int] = []
+        lock = threading.Lock()
+
+        def _fake_seg(info, seg, out_path, ext, settings, **kw):
+            with open(out_path, "wb") as f:
+                f.write(b"x")
+            return 0, ""
+
+        def _fake_extract(row, info, seg, r, *a, **kw):
+            with lock:
+                done.append(seg.idx)
+            r.frames_extracted = 30
+
+        with mock.patch("src.worker.run_segment", _fake_seg), \
+                mock.patch.object(self.w, "_extract_one", _fake_extract):
+            self.w._run_pipeline(0, SimpleNamespace(fps_float=30.0), rows, pending,
+                                 {s.idx: s for s in segs}, self.tmp, "copy",
+                                 self.tmp, os.path.join(self.tmp, "img"),
+                                 self.tmp, self.tmp, True)
+
+        self.assertEqual(done, list(range(1, n + 1)), "流水线没能把所有段跑完")
+
+    def test_stalled_segment_retried_once(self):
+        """看门狗判卡死（-3）后应当自动重跑一次，而不是直接判这段失败。"""
+        seg, row = _seg(1), _row(1, self.tmp)
+        out = os.path.join(self.tmp, "seg0001.mp4")
+        calls = []
+
+        def _flaky(info, sg, out_path, ext, settings, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                return -3, "[看门狗] 45s 无进度输出"
+            with open(out_path, "wb") as f:
+                f.write(b"x")
+            return 0, ""
+
+        with mock.patch("src.worker.run_segment", _flaky), \
+                mock.patch.object(self.w, "_extract_one", lambda *a, **k: None):
+            self.w._run_pipeline(0, SimpleNamespace(fps_float=30.0), [row],
+                                 [(seg, out, "seg0001.mp4", row)], {1: seg},
+                                 self.tmp, "copy", self.tmp,
+                                 os.path.join(self.tmp, "img"), self.tmp,
+                                 self.tmp, False)
+
+        self.assertEqual(len(calls), 2, "卡死后应当重试一次")
+        self.assertEqual(row.status, "done")
+        self.assertTrue(any("看门狗" in m for m in self.logs))
+
+    def test_double_stall_marks_failed(self):
+        """连续两次卡死才判失败，并给出人话提示。"""
+        seg, row = _seg(1), _row(1, self.tmp)
+        out = os.path.join(self.tmp, "seg0001.mp4")
+
+        with mock.patch("src.worker.run_segment",
+                        lambda *a, **k: (-3, "卡住")), \
+                mock.patch.object(self.w, "_extract_one", lambda *a, **k: None):
+            self.w._run_pipeline(0, SimpleNamespace(fps_float=30.0), [row],
+                                 [(seg, out, "seg0001.mp4", row)], {1: seg},
+                                 self.tmp, "copy", self.tmp,
+                                 os.path.join(self.tmp, "img"), self.tmp,
+                                 self.tmp, False)
+
+        self.assertEqual(row.status, "failed")
+        self.assertIn("看门狗", row.error)
+
+
+if __name__ == "__main__":
+    unittest.main()

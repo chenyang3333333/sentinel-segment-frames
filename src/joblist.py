@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 
 from .timecode import format_clock, parse_clock_ranges
 
@@ -65,9 +66,9 @@ def export_xlsx(path: str, jobs: list[dict], batch_hint: str = "", master_cn=Non
     ws.row_dimensions[1].height = 24
 
     hint = ws.cell(row=2, column=1,
-                   value=(f"批次参考：{batch_hint}｜" if batch_hint else "")
+                   value=(f"运行编号：{batch_hint}｜" if batch_hint else "")
                    + "改完存成 xlsx，回到程序点「导入名称」。编号列请勿改动，"
-                     "名称会作为输出目录名的一部分：任务01_<名称>_主自动")
+                     "名称就是输出目录名：输出根\\<名称>\\视频|图片|清单\\<镜头>")
     hint.font = Font(size=9, color="808080")
     ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=ncol)
 
@@ -205,3 +206,103 @@ def read_names(path: str) -> tuple[dict[int, str], list[str]]:
     if not names:
         notes.append("表里没有填任何名称，任务列表未改动")
     return names, notes
+
+
+# ------------------------------------------------------------------ 从拍摄表格取任务名
+_MEDIA_EXT = (".mp4", ".mov", ".mkv", ".avi", ".m4v", ".ts", ".flv", ".wmv")
+# 这些表头说明 C 列是属性、不是任务名，别硬塞进候选
+_NOT_NAME_HEAD = ("场景", "车子", "车型", "动物", "个数", "状态", "容器", "模特",
+                  "序号", "编号", "事件", "骑行", "单/双")
+
+
+# 任务名尾部的画面时间戳：_09-06-15-000 或 _09-06-15-000__09-07-15-000（程序旧版自动拼的），
+# 从表里读名字时剥掉，输出目录与文件名都用干净的任务名
+_TAIL_TIME_RE = re.compile(r"(_\d{2}-\d{2}-\d{2}-\d{3}(?:__\d{2}-\d{2}-\d{2}-\d{3})?)+$")
+
+
+def _clean_task_name(value) -> str:
+    """单元格 → 任务名：去视频扩展名、去尾部时间戳、去首尾空白、压掉换行。"""
+    if value is None or isinstance(value, (int, float, bool)):
+        return ""
+    text = " ".join(str(value).split()).strip()
+    low = text.lower()
+    for ext in _MEDIA_EXT:
+        if low.endswith(ext):
+            text = text[: -len(ext)].strip()
+            break
+    text = _TAIL_TIME_RE.sub("", text)
+    return text[:48].rstrip(" .")
+
+
+def _sheet_task_names(rows: list[tuple]) -> tuple[list[str], str]:
+    """一个 sheet 里找任务名列：优先表头「任务名称」，其次 rename 表的 C 列。"""
+    head_col = -1
+    head_line = 0
+    for line, cells in rows[:6]:
+        for i, v in enumerate(cells or ()):
+            if isinstance(v, str) and "任务名称" in v:
+                head_col, head_line = i, line
+                break
+        if head_col >= 0:
+            break
+    if head_col >= 0:
+        col, why = head_col, "按表头「任务名称」"
+    else:
+        renamed = any(isinstance((r or [None])[0], str)
+                      and (r[0] or "").strip().lower() == "rename" for _, r in rows)
+        if not renamed:
+            return [], ""
+        col, why = 2, "按 rename 表的 C 列"        # A=命令 B=源路径 C=新文件名
+        for cells in [r for _, r in rows[:6]]:
+            cell = cells[col] if cells and len(cells) > col else None
+            if isinstance(cell, str) and any(h in cell for h in _NOT_NAME_HEAD):
+                return [], ""
+    out: list[str] = []
+    for line, cells in rows:
+        if line <= head_line:                     # 表头自己不算任务名
+            continue
+        if not cells or len(cells) <= col:
+            continue
+        name = _clean_task_name(cells[col])
+        if name and not name.isdigit():
+            out.append(name)
+    return out, why
+
+
+def read_task_names(path: str) -> tuple[list[str], list[str]]:
+    """从拍摄表格里读任务名候选（去重、保持表里顺序）。
+
+    两种认法：① 表头里有「任务名称」→ 用那一列；② 该 sheet 的 A 列是 rename
+    （导出重命名脚本用的表）→ 用 C 列的新文件名，去掉 .mp4 就是任务名。
+    其余 sheet（行人/汽车/动物… 的 C 列是场景、车型）一律跳过，不当候选。
+    """
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
+    notes: list[str] = []
+    names: list[str] = []
+    if path.lower().endswith(".csv"):
+        with open(path, "r", encoding="utf-8-sig", newline="") as f:
+            books = [("CSV", list(enumerate(csv.reader(f), 1)))]
+    else:
+        from openpyxl import load_workbook
+
+        wb = load_workbook(path, read_only=True, data_only=True)
+        try:
+            books = [(ws.title, list(enumerate(ws.iter_rows(values_only=True), 1)))
+                     for ws in wb.worksheets]
+        finally:
+            wb.close()
+
+    for title, rows in books:
+        got, why = _sheet_task_names(rows)
+        if got:
+            notes.append(f"{title}：{why}，读到 {len(got)} 个任务名")
+            names += got
+    seen: set[str] = set()
+    uniq = [n for n in names if not (n in seen or seen.add(n))]
+    if not uniq:
+        notes.append("这张表里没找到任务名：需要表头「任务名称」，"
+                     "或 A 列是 rename、C 列写新文件名的重命名表")
+    elif len(uniq) < len(names):
+        notes.append(f"去掉重复后 {len(uniq)} 个")
+    return uniq, notes

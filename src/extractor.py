@@ -127,7 +127,10 @@ def grab_frame(source: str, abs_seconds: float, out_path: str, quality: int = 2,
         args = _seek_args(source, abs_seconds, out_path, quality, scale, ext, variant)
         for _ in range(tries):
             try:
-                rc, err = run_ffmpeg(args, log_path=log_path)
+                # 单帧正常几秒就完；20s 没心跳多半是句柄/解码卡死，直接掐掉重试
+                rc, err = run_ffmpeg(args, log_path=log_path, stall_timeout=20.0,
+                                     hard_timeout=120.0,
+                                     tag=os.path.basename(out_path))
             except Exception as exc:  # noqa: BLE001
                 rc, err = -1, str(exc)
             if rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
@@ -262,7 +265,8 @@ def extract_segment_dense(source: str, seg: Segment, frames_dir: str,
         args += ["-q:v", str(quality), "-pix_fmt", "yuvj420p"]
     args.append(pattern)
     try:
-        rc, err = run_ffmpeg(args, log_path=log_path, cancel=cancel)
+        rc, err = run_ffmpeg(args, log_path=log_path, cancel=cancel,
+                             stall_timeout=30.0, tag="dense")
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "files": [], "pts": [], "error": str(exc)}
     if rc != 0:
@@ -377,21 +381,34 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
                     alt_source: str = "",
                     index_name: str = "_index.csv",
                     failures_name: str = "_failures.csv",
+                    index_dir: str = "",
+                    seq_start: int = 0,
                     on_note=None) -> ExtractResult:
     """抽一段的帧，返回 ExtractResult（含失败清单），并写 _index.csv。
 
     alt_source 传本段已切好的段文件路径：源视频某张抽不出来时，退回段文件取，
     保证张数与画面都不缺（备注列会标明这一张来自段文件）。
+    seq_start 是动作文件夹里已占的序号数（本段从 seq_start+1 接着排），
+    让同一动作文件夹里的序号连续；缺省 0 = 从 0001 数起。
+    index_dir 是清单/失败清单的落盘目录（缺省与图片同目录）；主目录版把段级
+    清单藏进 _记录，动作文件夹里只留汇总后的 _index.csv / _failures.csv。
     """
     value = float(interval if quantity is None else quantity)
     ext = ext if ext.startswith(".") else f".{ext}"
     if value <= 0 and mode != "count":
         return ExtractResult()
     os.makedirs(frames_dir, exist_ok=True)
+    idx_dir = index_dir or frames_dir
+    if os.path.normcase(idx_dir) != os.path.normcase(frames_dir):
+        os.makedirs(idx_dir, exist_ok=True)
     prefix = prefix or f"seg_{seg.idx:04d}"
     scale = _scale_filter(width, height, long_edge)
 
     pairs = _offsets(mode, value, seg, fps, skip_first)
+    if seq_start and pairs:
+        # 让本段第一张正好落在 seq_start+1：跳过首帧时段内起号是 2，也要接得上
+        offset = int(seq_start) - (pairs[0][0] - 1)
+        pairs = [(seq + offset, off) for seq, off in pairs]
     # 张数很多时一次解码；先写 _dense_*，三道闸门全过才改名，否则回退逐张 seek
     if (dense_threshold > 0 and fps > 0 and len(pairs) > 1
             and sampling.strategy(mode, value, seg.dur, seg.frames, fps,
@@ -406,7 +423,7 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
             if on_note:
                 on_note(f"段 {seg.idx:04d} 用密集采样一次解码，{len(items)} 张")
             rows = _rows_for(items, seqs, seg, base_wallclock)
-            _write_index(os.path.join(frames_dir, index_name), rows)
+            _write_index(os.path.join(idx_dir, index_name), rows)
             return ExtractResult(items, [], "dense")
         if on_note:
             on_note(f"段 {seg.idx:04d} 密集采样未通过自证，已回退逐张抽取（{note}）")
@@ -473,7 +490,7 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
                      f"{abs_sec:.3f}", _wallclock(base_wallclock, abs_sec),
                      format_tc(abs_sec), format_tc(seg.ts_base + offset),
                      note_by_path.get(path, "")])
-    _write_index(os.path.join(frames_dir, index_name), rows)
+    _write_index(os.path.join(idx_dir, index_name), rows)
     if failures:
-        _write_failures(os.path.join(frames_dir, failures_name), failures)
+        _write_failures(os.path.join(idx_dir, failures_name), failures)
     return ExtractResult(results, failures, "sparse", rescued)

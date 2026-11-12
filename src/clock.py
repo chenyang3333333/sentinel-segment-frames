@@ -201,6 +201,9 @@ class ClockAnchor:
 
 # ---------------------------------------------------------------- OCR 引擎
 _ocr_lock = threading.Lock()
+# 推理锁：四条轨道并发扫描时共用同一个 RapidOCR 实例，
+# 识别这一步串起来做（每次十几毫秒），抽帧/解码仍然并行，互不打架
+_infer_lock = threading.Lock()
 _ocr_engine = None
 _ocr_failed = False
 
@@ -317,7 +320,8 @@ class _Ocr:
             probe = (cv2.resize(top, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
                      if scale < 1.0 else top)
             try:
-                result, _ = self.engine(probe)
+                with _infer_lock:
+                    result, _ = self.engine(probe)
             except Exception:  # noqa: BLE001
                 continue
             for item in result or []:
@@ -340,7 +344,8 @@ class _Ocr:
         scale = 48.0 / max(1, sub.shape[0])
         sub = cv2.resize(sub, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         try:
-            result, _ = self.engine(sub, use_det=False, use_cls=False, use_rec=True)
+            with _infer_lock:
+                result, _ = self.engine(sub, use_det=False, use_cls=False, use_rec=True)
         except Exception:  # noqa: BLE001
             return ""
         return self._first_text(result)
@@ -561,22 +566,28 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
         except RuntimeError:
             return [], []
 
-    # 每 ~200 秒一个采样点，6~30 个：长片不漏远处的跳变，短片不浪费时间
-    n = steps or max(6, min(30, int(duration // 200) + 1))
+    # 每 ~90 秒一个采样点，6~90 个：长片不漏远处的跳变，短片不浪费时间。
+    # 200 秒一档太稀：两次对时靠得近时，小跳变会被漂移吸收掉（实测漏检后加密）
+    n = steps or max(6, min(90, int(duration // 90) + 1))
     frame = 1.0 / 30.0
 
     def read_at(t: float):
-        try:
-            p, png = grab_frame_at(path, t)
-        except Exception:  # noqa: BLE001
-            return None
-        value = reader.read(png) if png else None
-        return None if value is None else (p, value.timestamp())
+        # OCR 偶尔认空一帧（运动模糊/遮挡），±0.5s 各补一次，别让整个采样点空过
+        for tt in (t, t - 0.5, t + 0.5):
+            try:
+                p, png = grab_frame_at(path, tt)
+            except Exception:  # noqa: BLE001
+                continue
+            value = reader.read(png) if png else None
+            if value is not None:
+                return p, value.timestamp()
+        return None
 
     jumps: list = []
     samples: list = []
     off = anchor.offset
     last_pts = 0.0
+    prev_residual = 0.0                       # 上个采样点处的未解释差异
     for i in range(1, n + 1):
         t = min(max(1.0, duration - 0.3), duration * i / n)
         if t <= last_pts + 0.5:
@@ -592,6 +603,31 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
         p, ep = got
         anchor_pts, big = p, 0
         pre_off = off                           # 跳变前偏移量，界面要显示「跳了多少秒」
+        residual = ep - (off + p)
+        # 2.5~5s 的差异：可能是小幅度对时（真跳变），也可能是时钟漂移。
+        # 区间中点补采一点区分：漂移是渐变（中点差异约为端点一半），
+        # 突变则中点差异要么还接近 0、要么已经拉满——都能定位出该二分哪半段。
+        if (tol <= abs(residual) < jump_min and abs(prev_residual) < tol
+                and p - last_pts > 2.0):
+            mid = read_at((last_pts + p) / 2.0)
+            if mid is not None:
+                mp, mep = mid
+                mres = mep - (off + mp)
+                if abs(residual) - abs(mres) > tol:
+                    # 中点还没跳 → 突变在中点之后，从中点开始二分
+                    found = _bisect_jump(path, reader, mp, p, off + mres,
+                                         residual - mres, frame)
+                elif abs(mres) >= tol:
+                    # 中点已经跳了 → 突变在中点之前
+                    found = _bisect_jump(path, reader, last_pts, mp, off,
+                                         mres, frame)
+                else:
+                    found = None
+                if found:
+                    anchor_pts, off = found
+                    big = 1
+                    residual = ep - (off + p)
+        prev_residual = residual
         for _attempt in range(3):
             residual = ep - (off + p)
             if abs(residual) < jump_min:
@@ -714,7 +750,9 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
             if diff > 1.01:
                 anchor.message += f"｜注意：{predicted} 处画面显示 {real.strftime('%H:%M:%S')}，时钟可能有跳变"
 
-    if use_cache and anchor.ok and not any(x[3] == 0 for x in anchor.samples):
+    # 有对不上的采样点也照常缓存：这些恰恰是带跳变的片子，最需要缓存——
+    # 不然每次点它都要全片重扫一遍（采样对不上只是提示「可能有跳变」，不是读失败）
+    if use_cache and anchor.ok:
         _save_cache(key, anchor)
     _say("读取完成")
     return anchor

@@ -9,7 +9,7 @@ import os
 import sys
 
 APP_NAME = "哨兵分段抽帧"
-TOOL_VERSION = "1.0.6"
+TOOL_VERSION = "1.0.15"
 
 _ALLOWED: set[str] = set()
 

@@ -1,0 +1,83 @@
+"""任务快照：程序意外崩溃后恢复任务列表、首尾标记与文件队列。
+
+保存什么：任务列表（编号/名称/时间段/主镜头/标签/段数）、未排任务的首尾标记、
+输入队列文件路径。存 config_dir() 下 tasks_snapshot.json。
+
+什么时候存：任务或标记一变就防抖落盘（主窗口控制节奏）、任务开跑前立刻存、
+退出前立刻存。崩溃丢的最多是最近 1 秒内的编辑。
+
+怎么存：先写 .tmp 再 os.replace 原子替换（进程中途被杀也不会留下半个文件）；
+替换前把上一份好快照复制成 .bak。读取时主文件坏了自动退到 .bak，两边都坏
+返回 None（启动时走设置里的旧恢复路径，不至于什么都丢）。
+
+所有 IO 都吞异常并返回 (成功?, 消息)：快照只是保险，绝不能因为它把程序弄崩。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import time
+
+from .paths import config_dir
+
+_NAME = "tasks_snapshot.json"
+_BAK = "tasks_snapshot.bak"
+_VERSION = 1
+
+
+def _path(bak: bool = False) -> str:
+    return os.path.join(config_dir(), _BAK if bak else _NAME)
+
+
+def save_session_snapshot(jobs: list[dict], marks: dict,
+                          files: list[str], clean: bool = False) -> tuple[bool, str]:
+    """原子写入任务快照。jobs/marks/files 由主窗口整理好传入。
+
+    clean=True 表示正常退出：下次启动不再恢复（任务列表从空开始）；
+    False 表示会话仍在进行（编辑中/开跑前）：异常退出后启动会恢复。
+    返回 (成功?, 失败原因)；失败时主文件保持上一次的完整内容，不受影响。
+    """
+    data = {
+        "version": _VERSION,
+        "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "clean": bool(clean),
+        "jobs": jobs,
+        "marks": marks,
+        "files": files,
+    }
+    tmp = _path() + ".tmp"
+    try:
+        os.makedirs(config_dir(), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, _path())
+        # 新快照落定后同步一份到 .bak：主文件下次写坏时兜底
+        # （尽力而为，失败不影响主流程；坏在这一步时 .bak 还是上一版，也安全）
+        try:
+            shutil.copy2(_path(), _path(bak=True))
+        except OSError:
+            pass
+        return True, ""
+    except OSError as exc:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False, str(exc)
+
+
+def load_session_snapshot() -> dict | None:
+    """读快照：主文件坏了退 .bak，版本不认也当没有。读不到返回 None。"""
+    for path in (_path(), _path(bak=True)):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            continue                     # 半个文件/坏 JSON → 试下一份
+        if isinstance(data, dict) and data.get("version") == _VERSION:
+            return data
+    return None

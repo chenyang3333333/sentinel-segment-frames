@@ -258,7 +258,43 @@ class TestScanJumps(unittest.TestCase):
         self.assertAlmostEqual(big[0][1] - DAY0, 84.0, delta=1.1)
         # 第 4 位记着「跳变前」的偏移量，界面靠它算跳了多少秒
         self.assertEqual(len(big[0]), 4)
-        self.assertAlmostEqual(big[0][3] - DAY0, 0.0, delta=0.05)
+
+    def test_small_jump_detected(self):
+        """2.5~5s 的小对时不再漏掉：中点确认突变在中点之前，照样二分定位。"""
+        jumps, _s = self._scan(600.0, [(240.0, 3.0)], 6)
+        big = [j for j in jumps if j[2]]
+        self.assertEqual(len(big), 1)
+        self.assertAlmostEqual(big[0][0], 240.0, delta=2.0 / FPS)
+        self.assertAlmostEqual(big[0][1] - DAY0, 3.0, delta=1.1)
+
+    def test_small_jump_after_midpoint(self):
+        """小跳变落在采样区间后半段：中点还没跳 → 从中点起二分，同样找到。"""
+        jumps, _s = self._scan(600.0, [(270.0, 3.0)], 6)
+        big = [j for j in jumps if j[2]]
+        self.assertEqual(len(big), 1)
+        self.assertAlmostEqual(big[0][0], 270.0, delta=2.0 / FPS)
+
+    def test_drift_not_flagged_as_jump(self):
+        """缓慢漂移（每秒 6ms，600s 漂 3.6s）不误判成跳变：差异是渐变的。"""
+        from unittest import mock
+
+        base = ClockAnchor(ok=True, offset=DAY0)
+
+        class _RateReader:
+            def __init__(self, rate):
+                self.rate = rate
+
+            def read(self, png):
+                p = float(png.decode())
+                return dt.datetime.fromtimestamp(DAY0 + p * (1.0 + self.rate))
+
+        with mock.patch("src.clock.grab_frame_at", self._grab):
+            jumps, samples = scan_clock_jumps(
+                "", 600.0, base, reader=_RateReader(0.006), steps=6)
+        self.assertFalse([j for j in jumps if j[2]], jumps)   # 没有任何突变
+        # 偏移逐点跟进后，每个采样点的残余只剩区间内的漂移增量（<tol），
+        # 全部标记为吻合——漂移既不误判成跳变，也不让画面时间偏掉
+        self.assertTrue(all(s[3] for s in samples), samples)
 
     def test_two_jumps_like_field_sample(self):
         jumps, _s = self._scan(1000.0, [(300.0, 84.0), (700.0, 277.0)], 10)

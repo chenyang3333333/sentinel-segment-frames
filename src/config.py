@@ -51,8 +51,10 @@ class Settings:
     dark: bool = True
     window_w: int = 1440
     window_h: int = 900
+    preview_quality: int = 0             # 预览代理短边高度：0 原画 / 1080 / 720 / 540
     last_input_dir: str = ""
     last_output_dir: str = ""
+    ui_split: str = ""                   # 四处分栏的尺寸 JSON：下次启动照原样恢复
 
 
 def config_path() -> str:

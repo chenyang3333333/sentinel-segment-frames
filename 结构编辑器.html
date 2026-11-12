@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>输出目录结构编辑器</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+    background: #f4f6f8; color: #24313f;
+    padding: 24px; max-width: 1100px; margin: 0 auto;
+  }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  .tip { font-size: 13px; color: #6b7a89; margin-bottom: 16px; line-height: 1.7; }
+  .tip b { color: #24313f; }
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+  button {
+    border: 1px solid #c8d2dc; background: #fff; color: #24313f;
+    padding: 7px 14px; border-radius: 6px; font-size: 13px; cursor: pointer;
+  }
+  button:hover { background: #eef3f8; border-color: #9fb3c6; }
+  button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  button.primary:hover { background: #1d4fd7; }
+  button.danger { color: #c02626; }
+  .wrap { display: flex; gap: 20px; align-items: flex-start; }
+  .tree-panel {
+    flex: 1.2; background: #fff; border: 1px solid #dde4ea; border-radius: 10px;
+    padding: 18px; min-height: 480px;
+  }
+  .preview-panel {
+    flex: 1; background: #1e2530; color: #d7e2ee; border-radius: 10px;
+    padding: 18px; font-family: Consolas, "Courier New", monospace;
+    font-size: 12.5px; line-height: 1.75; white-space: pre-wrap;
+    word-break: break-all; min-height: 480px;
+  }
+  .preview-panel h3 { font-size: 13px; color: #8fa4ba; font-family: inherit; margin-bottom: 8px; }
+  ul.tree { list-style: none; }
+  ul.tree ul { list-style: none; padding-left: 22px; border-left: 1px dashed #ccd6df; margin-left: 8px; }
+  .node { display: flex; align-items: center; gap: 4px; padding: 3px 4px; border-radius: 6px; }
+  .node:hover { background: #eef3f8; }
+  .node.dragover-inside { outline: 2px solid #2563eb; outline-offset: -2px; background: #e8f0fe; }
+  .node.dragover-before { box-shadow: 0 -2px 0 #2563eb; }
+  .node.dragover-after { box-shadow: 0 2px 0 #2563eb; }
+  .icon { width: 18px; text-align: center; flex-shrink: 0; }
+  .name { font-size: 14px; padding: 1px 4px; border-radius: 4px; cursor: text; }
+  .name:hover { background: #e2eaf2; }
+  .name input {
+    font: inherit; border: 1px solid #2563eb; border-radius: 4px; padding: 1px 4px; outline: none; width: 240px;
+  }
+  .ftype { font-size: 12.5px; color: #0f766e; }
+  .ftype.folder { color: #b45309; }
+  .btns { display: none; gap: 2px; margin-left: 6px; }
+  .node:hover .btns { display: flex; }
+  .btns button {
+    border: none; background: transparent; padding: 2px 5px; font-size: 12px; border-radius: 4px;
+  }
+  .btns button:hover { background: #dbe5ef; }
+  .badge {
+    display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 10px;
+    margin-left: 8px; vertical-align: 1px;
+  }
+  .badge.master { background: #dbeafe; color: #1d4fd7; }
+  .saved-hint { font-size: 12px; color: #16a34a; margin-left: auto; align-self: center; opacity: 0; transition: opacity .3s; }
+  .saved-hint.show { opacity: 1; }
+</style>
+</head>
+<body>
+  <h1>输出目录结构编辑器</h1>
+  <div class="tip">
+    <b>双击名字</b>可以改名；<b>拖动</b>任意一行可以移动位置（拖到文件夹上=放进去，拖到行的上/下边缘=排在它前/后面）；
+    鼠标悬停行会出现小按钮：<b>＋文件夹 ＋文件 ↑ ↓ ✕</b>。
+    右侧实时显示最终结构文本，改好后点「复制结构文本」粘贴给我，或「下载TXT」。
+  </div>
+  <div class="toolbar">
+    <button class="primary" id="btnCopy">复制结构文本</button>
+    <button id="btnDownload">下载TXT</button>
+    <button id="btnReset">恢复预填方案</button>
+    <button id="btnClear">清空</button>
+    <button id="btnAddRoot">+ 主目录下加一项</button>
+    <span class="saved-hint" id="savedHint">已复制 ✓</span>
+  </div>
+  <div class="wrap">
+    <div class="tree-panel"><ul class="tree" id="tree"></ul></div>
+    <div class="preview-panel"><h3>结构预览（实时）</h3><div id="preview"></div></div>
+  </div>
+
+<script>
+let uid = 1;
+function N(name, type, children) {
+  return { id: uid++, name: name, type: type || "folder",
+           children: type === "file" ? null : (children || []) };
+}
+function folderByPath(root, path) {
+  // path like "左/左镜头" — find or create nested folders
+  let cur = root;
+  for (const seg of path.split("/")) {
+    let nxt = cur.children.find(c => c.name === seg && c.type === "folder");
+    if (!nxt) { nxt = N(seg); cur.children.push(nxt); }
+    cur = nxt;
+  }
+  return cur;
+}
+function defaultData() {
+  uid = 1;
+  const root = N("主目录（示例名：008_11月11日）");
+  const demoVid = "靠近_18-03-30-000__18-03-40-000.mp4";
+  const demoImg = "靠近_左_0001_18-03-30-000.jpg";
+  const setups = [
+    ["左", "左镜头", "主镜头"], ["右", "右对应", ""],
+    ["前", "前对应", ""], ["后", "后对应", ""]
+  ];
+  for (const [dir, lens, badge] of setups) {
+    const d = N(dir); root.children.push(d);
+    const L = N(lens); d.children.push(L);
+    if (badge === "主镜头") {
+      L.children.push(N("靠近"));
+      L.children[0].children.push(N(demoImg, "file"));
+      L.children.push(N(demoVid, "file"));
+    } else {
+      L.children.push(N("靠近"));
+    }
+  }
+  root.children.push(N("_记录"));
+  return root;
+}
+let data;
+try {
+  const saved = localStorage.getItem("sentinel_tree");
+  data = saved ? JSON.parse(saved) : defaultData();
+} catch (e) { data = defaultData(); }
+function save() { localStorage.setItem("sentinel_tree", JSON.stringify(data)); }
+
+const treeEl = document.getElementById("tree");
+let dragNode = null;
+
+function render() {
+  treeEl.innerHTML = "";
+  treeEl.appendChild(renderNode(data, 0, null));
+  document.getElementById("preview").textContent = buildText();
+  save();
+}
+function renderNode(node, depth, parent) {
+  const li = document.createElement("li");
+  const row = document.createElement("div");
+  row.className = "node";
+  row.draggable = true;
+  row.dataset.id = node.id;
+
+  const icon = document.createElement("span");
+  icon.className = "icon";
+  icon.textContent = node.type === "file" ? "📄" : "📁";
+  row.appendChild(icon);
+
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = node.name;
+  name.title = "双击改名";
+  name.ondblclick = () => startRename(node, name);
+  row.appendChild(name);
+
+  if (node.type === "file") {
+    const tag = document.createElement("span");
+    tag.className = "ftype";
+    tag.textContent = "文件";
+    row.appendChild(tag);
+  } else if (node.name.includes("镜头") && !node.name.includes("记录")
+             && node.name !== data.name) {
+    // mark master lens: name ends with 镜头 and sibling of 对应
+  }
+
+  const btns = document.createElement("span");
+  btns.className = "btns";
+  const mk = (label, title, fn, cls) => {
+    const b = document.createElement("button");
+    b.textContent = label; b.title = title;
+    if (cls) b.className = cls;
+    b.onclick = (e) => { e.stopPropagation(); fn(); };
+    btns.appendChild(b);
+  };
+  if (node.type === "folder") {
+    mk("＋📁", "加子文件夹", () => {
+      node.children.push(N("新文件夹"));
+      render(); expandTo(node);
+    });
+    mk("＋📄", "加子文件", () => {
+      node.children.push(N("新文件.mp4", "file"));
+      render();
+    });
+  }
+  mk("↑", "上移", () => move(node, -1));
+  mk("↓", "下移", () => move(node, 1));
+  mk("✕", "删除", () => {
+    if (node === data) { alert("主目录不能删除，可改名"); return; }
+    if (confirm("删除「" + node.name + "」" + (node.children && node.children.length ? "及其所有内容？" : "？"))) {
+      removeFrom(parent, node); render();
+    }
+  }, "danger");
+  row.appendChild(btns);
+
+  // drag events
+  row.ondragstart = (e) => { dragNode = node; e.dataTransfer.effectAllowed = "move"; };
+  row.ondragend = () => {
+    dragNode = null;
+    document.querySelectorAll(".node").forEach(n =>
+      n.classList.remove("dragover-inside", "dragover-before", "dragover-after"));
+  };
+  row.ondragover = (e) => {
+    if (!dragNode || dragNode === node) return;
+    if (isDescendant(node, dragNode)) return;
+    e.preventDefault();
+    const r = row.getBoundingClientRect();
+    const pos = e.clientY < r.top + r.height * 0.3 ? "before"
+              : e.clientY > r.bottom - r.height * 0.3 ? "after" : "inside";
+    row.classList.remove("dragover-inside", "dragover-before", "dragover-after");
+    row.classList.add("dragover-" + (node.type === "file" && pos === "inside" ? "after" : pos));
+    row._dropPos = node.type === "file" && pos === "inside" ? "after" : pos;
+  };
+  row.ondragleave = () => row.classList.remove("dragover-inside", "dragover-before", "dragover-after");
+  row.ondrop = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (!dragNode || dragNode === node) return;
+    if (isDescendant(node, dragNode)) return;
+    const pos = row._dropPos || "inside";
+    removeFrom(parentOf(dragNode), dragNode);
+    if (pos === "inside") {
+      node.children.push(dragNode);
+    } else {
+      const p = parentOf(node);
+      const idx = p.children.indexOf(node);
+      p.children.splice(pos === "before" ? idx : idx + 1, 0, dragNode);
+    }
+    dragNode = null; render();
+  };
+
+  li.appendChild(row);
+  if (node.type === "folder" && node.children.length) {
+    const ul = document.createElement("ul");
+    for (const c of node.children) ul.appendChild(renderNode(c, depth + 1, node));
+    li.appendChild(ul);
+  }
+  return li;
+}
+function startRename(node, span) {
+  const input = document.createElement("input");
+  input.value = node.name;
+  span.textContent = "";
+  span.appendChild(input);
+  input.focus(); input.select();
+  const done = (ok) => {
+    if (ok && input.value.trim()) node.name = input.value.trim();
+    render();
+  };
+  input.onblur = () => done(true);
+  input.onkeydown = (e) => {
+    if (e.key === "Enter") done(true);
+    if (e.key === "Escape") done(false);
+    e.stopPropagation();
+  };
+  input.onclick = (e) => e.stopPropagation();
+}
+function findNode(id, node = data) {
+  if (node.id === id) return node;
+  if (node.children) for (const c of node.children) {
+    const r = findNode(id, c); if (r) return r;
+  }
+  return null;
+}
+function parentOf(target, node = data) {
+  if (node.children) for (const c of node.children) {
+    if (c === target) return node;
+    const r = parentOf(target, c); if (r) return r;
+  }
+  return null;
+}
+function removeFrom(parent, node) {
+  const i = parent.children.indexOf(node);
+  if (i >= 0) parent.children.splice(i, 1);
+}
+function isDescendant(maybeParent, node) {
+  if (!maybeParent.children) return false;
+  for (const c of maybeParent.children) {
+    if (c === node || isDescendant(c, node)) return true;
+  }
+  return false;
+}
+function move(node, dir) {
+  const p = parentOf(node);
+  if (!p) return;
+  const i = p.children.indexOf(node);
+  const j = i + dir;
+  if (j < 0 || j >= p.children.length) return;
+  p.children.splice(i, 1);
+  p.children.splice(j, 0, node);
+  render();
+}
+function buildText() {
+  const lines = [];
+  function walk(node, depth) {
+    const prefix = node === data ? "" : "  ".repeat(depth);
+    const tag = node.type === "file" ? "  [文件]" : "";
+    lines.push(prefix + node.name + tag);
+    if (node.children) for (const c of node.children) walk(c, depth + 1);
+  }
+  walk(data, 0);
+  return lines.join("\n");
+}
+function expandTo(target) { /* folders are always expanded; nothing needed */ }
+
+document.getElementById("btnCopy").onclick = () => {
+  const text = buildText();
+  navigator.clipboard.writeText(text).then(() => {
+    const h = document.getElementById("savedHint");
+    h.classList.add("show");
+    setTimeout(() => h.classList.remove("show"), 1600);
+  }).catch(() => {
+    // fallback
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta);
+    ta.select(); document.execCommand("copy");
+    document.body.removeChild(ta);
+    const h = document.getElementById("savedHint");
+    h.textContent = "已复制 ✓"; h.classList.add("show");
+    setTimeout(() => h.classList.remove("show"), 1600);
+  });
+};
+document.getElementById("btnDownload").onclick = () => {
+  const blob = new Blob([buildText()], { type: "text/plain;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "输出结构方案.txt";
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+document.getElementById("btnReset").onclick = () => {
+  if (confirm("恢复成预填的方案？当前改动会丢失。")) { data = defaultData(); render(); }
+};
+document.getElementById("btnClear").onclick = () => {
+  if (confirm("清空成只剩一个空主目录？")) {
+    uid = 1; data = N("主目录"); render();
+  }
+};
+document.getElementById("btnAddRoot").onclick = () => {
+  data.children.push(N("新文件夹")); render();
+};
+render();
+</script>
+</body>
+</html>

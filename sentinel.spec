@@ -1,9 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller 打包配置：onedir 模式，内置 ffmpeg 全套运行库与 OCR 模型。
 
-两个入口共用同一份 _internal：
-    哨兵分段抽帧.exe         双击开窗（console=False）
-    哨兵分段抽帧命令行.exe   带参数批量处理（console=True）
+仅打包客户端（双击开窗，console=False），无命令行入口。
 """
 import os
 
@@ -72,21 +70,8 @@ gui = EXE(
     disable_windowed_traceback=False,
 )
 
-cli = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name="哨兵分段抽帧命令行",
-    debug=False,
-    strip=False,
-    upx=False,
-    console=True,
-)
-
 coll = COLLECT(
     gui,
-    cli,
     a.binaries,
     a.datas,
     strip=False,

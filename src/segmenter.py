@@ -110,20 +110,28 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
                 settings: Settings, absolute_ts: bool = True,
                 cancel: threading.Event | None = None,
                 on_progress=None, log_path: str | None = None,
-                precision: str | None = None) -> tuple[int, str]:
+                precision: str | None = None,
+                tag: str = "") -> tuple[int, str]:
+    """切一段。返回码 0 成功 / -2 取消 / -3 卡死 / -4 超时（后两个由看门狗判）。"""
     part = out_path + ".part"
     if os.path.exists(part):
         try:
             os.remove(part)
         except OSError:
             pass
-    if (precision or settings.precision_mode) == "encode":
+    mode = precision or settings.precision_mode
+    if mode == "encode":
         args = build_encode_cmd(info, seg, part, ext, settings, absolute_ts)
     else:
         args = build_copy_cmd(info, seg, part, ext, absolute_ts)
 
-    rc, err = run_ffmpeg(args, on_progress=on_progress, cancel=cancel, log_path=log_path)
-    if rc == 0 and os.path.exists(part) and os.path.getsize(part) > 0:
+    # 硬上限按「段时长」估：copy 只是搬运，给 3 倍余量；encode 要算，给 20 倍。
+    # 都加个固定底数，免得极短的段被 1~2 秒就判超时。
+    hard = seg.dur * (20.0 if mode == "encode" else 3.0) + (300.0 if mode == "encode" else 120.0)
+    rc, err = run_ffmpeg(args, on_progress=on_progress, cancel=cancel, log_path=log_path,
+                         hard_timeout=hard, tag=tag or os.path.basename(out_path))
+    ok = rc == 0 and os.path.exists(part) and os.path.getsize(part) > 0
+    if ok:
         os.replace(part, out_path)
     else:
         try:

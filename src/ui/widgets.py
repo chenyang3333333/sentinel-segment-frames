@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QLabel,
                              QVBoxLayout, QWidget)
 
 from ..paths import long_path
+from ..preview_proxy import QUALITY_CHOICES, ready as proxy_ready
 from ..timecode import format_tc, format_tc_short, parse_timecode
 
 try:
@@ -134,7 +135,7 @@ class TimelineTrack:
     """一条轨道 = 一路镜头。四路并排时每条轨道各自带段块、跳变与丢帧标记。"""
 
     __slots__ = ("key", "label", "sub", "duration", "keyframes", "segments",
-                 "jumps", "defects", "marks", "state")
+                 "jumps", "defects", "marks", "badges", "master", "state")
 
     def __init__(self, key: str = "", label: str = "主镜头",
                  duration: float = 0.0):
@@ -147,21 +148,25 @@ class TimelineTrack:
         self.jumps: list[dict] = []
         self.defects: list[dict] = []
         self.marks: list[dict] = []
+        # 每个段块左上角的小牌子（主镜头这路写任务列编号），与 segments 一一对应
+        self.badges: list[str] = []
+        self.master = False    # 这一路是不是主镜头：名字旁加「主」，段块上写编号
         self.state = ""        # "" 未读 / "loading" / "ok" / "bad"
 
 
 class TimelineWidget(QWidget):
     """整片时间轴：单路时和原来一样，多路时纵向叠成多条轨道共用一把横轴刻度。
 
-    set_tracks() 传入两条以上时自动切成多轨：左侧一列镜头名（当前镜头高亮、
-    可点选切换），右侧每条轨道各画自己的段块、时钟跳变与码流丢帧；
+    set_tracks() 传入两条以上时自动切成多轨：左侧一列镜头名（当前镜头高亮，
+    双击切换——单点不换，免得四条轨道挨太近点偏就换片），右侧每条轨道各画自己的段块、时钟跳变与码流丢帧；
     播放头与起止标记贯穿全部轨道，方便看四路画面在同一时刻对不对得上。
     """
 
     seekRequested = pyqtSignal(float)
     markMoved = pyqtSignal(str, float)      # "in"/"out", 视频内秒数（拖动中）
     markReleased = pyqtSignal(str, float)   # 松手时再发一次，用于提交区间
-    trackActivated = pyqtSignal(str)        # 点了另一条轨道（传该轨道的 key）
+    trackActivated = pyqtSignal(str)        # 双击另一条轨道（传该轨道的 key）
+    trackHintRequested = pyqtSignal(str)    # 单点了别的轨道：提示要双击，接日志用
     segmentClicked = pyqtSignal(int)        # 点了某一段（段序号，0 基）
     segmentDeleteRequested = pyqtSignal(int)  # 选中段落后按 Delete
     segmentMenuRequested = pyqtSignal(int)  # 右键某一段（主窗口弹菜单）
@@ -172,6 +177,7 @@ class TimelineWidget(QWidget):
     JUMP_FORWARD = QColor("#ff6b5a")        # 画面时钟前跳：那段时间的画面不存在
     JUMP_BACKWARD = QColor("#ffb020")       # 画面时钟回退：那段时间的画面会重复
     DEFECT = QColor("#c07bff")              # 码流丢帧：这几帧真的没录上
+    SEL_TINT = "#4a7fb5"                    # 选中片段：四轨统一的一档小亮度
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -192,6 +198,7 @@ class TimelineWidget(QWidget):
         self._scrub = False                    # 按住空白拖动 = 拖着播放头走
         self._last_scrub_ms = 0.0              # 上次真正向播放器发 seek 的时刻（限流）
         self._tip = ""                         # 上次 setToolTip 的内容，变了才调（拖动卡顿主因）
+        self._switch_hint_done = False         # 「双击才切轨道」的提示只弹一次
         self._cur()                          # 至少留一条轨道
         self.setMinimumHeight(96)
         self.setMouseTracking(True)
@@ -684,6 +691,20 @@ class TimelineWidget(QWidget):
         p.drawText(QRect(cx + 7, cy - 8, self.LEFT - 20, 16),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    track.label)
+        if track.master:
+            # 主镜头标记：段块上的任务编号只写在这一路，名字旁挂个「主」字眼
+            tw = p.fontMetrics().horizontalAdvance(track.label)
+            bx = cx + 7 + tw + 4
+            if bx + 15 <= self.LEFT:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#ffb020"))
+                p.drawRoundedRect(QRectF(bx, cy - 6, 15, 12), 3, 3)
+                p.setPen(QColor("#14171a"))
+                fm = QFont()
+                fm.setPointSize(6)
+                p.setFont(fm)
+                p.drawText(QRectF(bx, cy - 6, 15, 12),
+                           Qt.AlignmentFlag.AlignCenter, "主")
 
         if track.sub:
             p.setPen(QColor("#6b737b"))
@@ -702,13 +723,13 @@ class TimelineWidget(QWidget):
 
     def _paint_track_body(self, p: QPainter, track: TimelineTrack,
                           top: int, bottom: int, active: bool) -> None:
-        # 轨道底条：还没切段时也有个"载体"，四条轨道看起来才像四条轨道
-        if not track.segments:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#2b333d") if active else QColor("#242c35"))
-            p.drawRoundedRect(QRectF(self._left() + self.PAD, top + 1,
-                                     max(1, self.width() - self._left() - 2 * self.PAD),
-                                     bottom - top - 2), 3, 3)
+        # 轨道底条：不管有没有段都画一条，四条轨道才看得出是四条轨道
+        # （之前只在没段时画，排了任务轨道就黑成一片，看不出这路在哪）
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#2e3946") if active else QColor("#262f3a"))
+        p.drawRoundedRect(QRectF(self._left() + self.PAD, top + 1,
+                                 max(1, self.width() - self._left() - 2 * self.PAD),
+                                 bottom - top - 2), 3, 3)
         # 段块：选中的一段描白边、序号写中间，撤之前能确认删的是哪一段
         if track.segments:
             for i, seg in enumerate(track.segments):
@@ -719,26 +740,38 @@ class TimelineWidget(QWidget):
                 x1, x2 = self._x(s), max(self._x(e), self._x(s) + 1)
                 x1c = max(x1, self._left() - 8)
                 x2c = min(x2, self.width() + 8)
-                chosen = active and i == self.sel_segment
+                # 选中的段：四条轨道同一位置一起亮起（四路切的是同一段时间），
+                # 选中期间颜色恒定——不随播放头走、不加描边或别的装饰，只提一档亮度
+                chosen = i == self.sel_segment
                 if active:
                     color = QColor("#2c4a6e") if i % 2 == 0 else QColor("#273f5c")
                     if seg.start <= self.playhead < seg.end:
                         color = QColor("#3a6a99")
-                    if chosen:
-                        color = QColor("#4f8ecb")
                 else:
-                    color = QColor("#22303f") if i % 2 == 0 else QColor("#1e2a37")
-                p.setPen(QPen(QColor("#eaf3ff"), 1) if chosen else Qt.PenStyle.NoPen)
+                    color = QColor("#31465e") if i % 2 == 0 else QColor("#2a3d52")
+                p.setPen(Qt.PenStyle.NoPen)
+                if chosen:
+                    color = QColor(self.SEL_TINT)
                 p.setBrush(color)
                 p.drawRoundedRect(QRectF(x1c, top + 1, max(1, x2c - x1c - 1),
                                          bottom - top - 2), 3, 3)
-                if chosen and x2c - x1c >= 16:
-                    p.setPen(QColor("#dce9f7"))
-                    f3 = QFont("Consolas", 7)
-                    p.setFont(f3)
-                    mid = (max(x1c, self._left()) + min(x2c, self.width())) // 2
-                    p.drawText(QRect(mid - 14, top + 1, 28, bottom - top - 2),
-                               Qt.AlignmentFlag.AlignCenter, str(i + 1))
+                # 任务列编号：只写在主镜头这路的段块上，左上角一个小牌子，
+                # 牌子里只放任务序列号（两位数），选中与否同色，不做额外强调
+                badge = track.badges[i] if (track.master and i < len(track.badges)) else ""
+                if badge:
+                    fb = QFont("Consolas", 7)
+                    fb.setBold(True)
+                    p.setFont(fb)
+                    tw = p.fontMetrics().horizontalAdvance(badge) + 7
+                    if x2c - x1c >= tw + 4:
+                        bh = min(12, max(9, bottom - top - 6))
+                        by = top + 2
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(QColor("#dbe7f5"))
+                        p.drawRoundedRect(QRectF(x1c + 2, by, tw, bh), 3, 3)
+                        p.setPen(QColor("#12161b"))
+                        p.drawText(QRectF(x1c + 2, by, tw, bh),
+                                   Qt.AlignmentFlag.AlignCenter, badge)
 
         # 码流丢帧：大缺口铺紫区，零散的一两帧只在轨道下缘点一道刻度。
         if track.marks:
@@ -769,7 +802,7 @@ class TimelineWidget(QWidget):
                         runs.append([cx, cx])
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(self.DEFECT))
-                p.setOpacity(0.42 if active else 0.28)
+                p.setOpacity(0.42 if active else 0.34)
                 for a, b in runs:
                     p.drawRect(QRect(a, top + 1, b - a + 1, max(1, bottom - top - 1)))
                 p.setOpacity(1.0)
@@ -779,7 +812,7 @@ class TimelineWidget(QWidget):
                     p.drawLine(b, top + 1, b, bottom)
             if ticks:
                 tail = bottom - max(7, (bottom - top) // 3)
-                p.setPen(QPen(QColor(192, 123, 255, 165 if active else 110), 1))
+                p.setPen(QPen(QColor(192, 123, 255, 165 if active else 150), 1))
                 for x in ticks:
                     p.drawLine(x, tail, x, bottom)
 
@@ -808,7 +841,7 @@ class TimelineWidget(QWidget):
                     rect = QRectF(left, top + inset, max(1.0, right - left),
                                   max(2.0, bottom - top - 2 * inset))
                     fill = QColor(m["color"])
-                    fill.setAlpha(m["alpha"] if active else 40)
+                    fill.setAlpha(m["alpha"] if active else 85)
                     p.setBrush(fill)
                     p.setPen(QPen(QColor(m["color"]), 1) if multi
                              else Qt.PenStyle.NoPen)
@@ -867,7 +900,7 @@ class TimelineWidget(QWidget):
             self._paint_marks(p, top, bottom)
         elif self.mark_in is not None or self.mark_out is not None:
             # 其他轨道上也打两条淡竖线，方便看同一区间在四路上的位置
-            p.setPen(QPen(QColor(255, 176, 32, 90), 1, Qt.PenStyle.DashLine))
+            p.setPen(QPen(QColor(255, 176, 32, 130), 1, Qt.PenStyle.DashLine))
             for v in (self.mark_in, self.mark_out):
                 if v is not None:
                     p.drawLine(self._x(v), top + 1, self._x(v), bottom)
@@ -992,12 +1025,16 @@ class TimelineWidget(QWidget):
         event.ignore()                       # 整片视野下普通滚轮不动，别误触发缩放
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
-        """双击段块＝放大到这一段；双击空白＝回到整片视野。"""
+        """双击别的轨道＝切到那一路；双击段块＝放大到这一段；双击空白＝回到整片视野。"""
         if event.button() != Qt.MouseButton.LeftButton or self.duration <= 0:
             return
         x = int(event.position().x())
         row = self._row_at(int(event.position().y()))
         if len(self.tracks) > 1 and row is not None and row != self.active:
+            key = self.tracks[row].key
+            if key:
+                self.trackActivated.emit(key)
+            event.accept()
             return
         seg = self.segment_at(x, row)
         if seg is not None:
@@ -1033,9 +1070,14 @@ class TimelineWidget(QWidget):
             return
 
         if len(self.tracks) > 1 and row is not None and row != self.active:
-            key = self.tracks[row].key
-            if key:
-                self.trackActivated.emit(key)
+            # 单点不切换：四条轨道上下紧挨着，一下点偏就把播放器换走了。
+            # 改成双击才切（见 mouseDoubleClickEvent），第一次点偏时给一句提示。
+            if not self._switch_hint_done:
+                self._switch_hint_done = True
+                name = getattr(self.tracks[row], "label", "") or ""
+                self.trackHintRequested.emit(
+                    f"双击「{name}」这条轨道才会切过去，单点不换片（防误触）")
+            event.accept()
             return
         if x < self._left() or self.duration <= 0:
             return
@@ -1364,18 +1406,28 @@ class VideoPlayer(QWidget):
     positionChanged = pyqtSignal(float)
     durationChanged = pyqtSignal(float)
     backendFailed = pyqtSignal(str)
+    proxyRequested = pyqtSignal(str, int)     # 源路径, 目标高度：主窗口后台转代理
+    qualityChanged = pyqtSignal(int)          # 预览画质档位变了（0 原画）
 
     SPEEDS = (("0.5×", 0.5), ("1×", 1.0), ("1.5×", 1.5), ("2×", 2.0), ("4×", 4.0))
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.path = ""
+        self.play_path = ""                   # 实际播的文件：选了低画质时是代理
         self.rotation = 0
         self.clock = None                     # ClockAnchor：进度条悬停时显示内置时间
         self._dragging = False
         self._want_first = False
         self._degraded = False
         self._start_at = 0.0                  # 打开后要落到的位置（切轨道时保持进度）
+        # seek 合并：110ms 内的连续 seek（快进键连点）只解最后一次，
+        # 长视频每次 seek 都要从关键帧解到目标帧，连点会叠加成解码风暴
+        self._pending_seek: float | None = None
+        self._seek_timer = QTimer(self)
+        self._seek_timer.setSingleShot(True)
+        self._seek_timer.setInterval(110)
+        self._seek_timer.timeout.connect(self._flush_seek)
 
         self.fallback = PreviewPane(self)
         self.stack = QStackedWidget(self)
@@ -1416,6 +1468,20 @@ class VideoPlayer(QWidget):
             self.cmb_speed.addItem(text, val)
         self.cmb_speed.setCurrentIndex(1)
         self.cmb_speed.setFixedWidth(66)
+        self.cmb_speed.setToolTip(
+            "播放倍速。超过 1× 自动静音（音频变调费 CPU，是卡顿源之一）。\n"
+            "倍速仍卡时优先用快进键分段跳着看：长视频每 5 秒一跳，"
+            "比连续 4× 播放流畅得多。")
+        # 预览画质：低画质 = 播一份低分辨率代理，解码压力小很多；切段/抽帧仍用原片
+        self.cmb_quality = QComboBox()
+        for text, h in QUALITY_CHOICES:
+            self.cmb_quality.addItem(text, h)
+        self.cmb_quality.setFixedWidth(140)
+        self.cmb_quality.setToolTip(
+            "预览画质。选低画质时，程序会在后台按目标高度转一份小文件用来播放，"
+            "4K 素材的 seek 与倍速会明显更顺。\n"
+            "代理只在预览里用：切段、抽帧、导出、读画面时钟一律用原片，产物不受影响。\n"
+            "首次切换需要转码（几分钟素材约十几秒），转好会缓存，下次直接秒开。")
         self.sld_vol = QSlider(Qt.Orientation.Horizontal)
         self.sld_vol.setRange(0, 100)
         self.sld_vol.setValue(80)
@@ -1427,6 +1493,8 @@ class VideoPlayer(QWidget):
         bar.addWidget(self.slider, 1)
         bar.addWidget(self.lbl_time)
         bar.addWidget(self.cmb_speed)
+        bar.addWidget(QLabel("画质"))
+        bar.addWidget(self.cmb_quality)
         bar.addWidget(QLabel("音量"))
         bar.addWidget(self.sld_vol)
 
@@ -1444,6 +1512,7 @@ class VideoPlayer(QWidget):
         self.slider.sliderReleased.connect(self._on_release)
         self.slider.hoverMoved.connect(self._on_hover)
         self.cmb_speed.currentIndexChanged.connect(self._on_speed)
+        self.cmb_quality.currentIndexChanged.connect(self._on_quality)
         self.sld_vol.valueChanged.connect(self._on_volume)
 
         if HAS_MM:
@@ -1468,24 +1537,55 @@ class VideoPlayer(QWidget):
         """传入 ClockAnchor：进度条悬停/拖动的时间标签才带上画面内置时间。"""
         self.clock = anchor
 
+    # ------------------------------------------------------------ 预览画质
+    def quality_height(self) -> int:
+        """当前预览画质（短边高度）；0 表示原画。"""
+        return int(self.cmb_quality.currentData() or 0)
+
+    def set_quality(self, height: int) -> None:
+        """外部设置画质（启动恢复设置用），不触发 proxyRequested。"""
+        i = self.cmb_quality.findData(int(height or 0))
+        if i < 0:
+            i = 0
+        self.cmb_quality.blockSignals(True)
+        self.cmb_quality.setCurrentIndex(i)
+        self.cmb_quality.blockSignals(False)
+
+    def _on_quality(self, _index: int) -> None:
+        self.qualityChanged.emit(self.quality_height())
+
     def open(self, path: str, fps: float = 25.0, rotation: int = 0,
-             start: float = 0.0) -> None:
-        """打开视频。start：切到另一路轨道时保持当前进度，别退回片头。"""
+             start: float = 0.0, src_height: int = 0) -> None:
+        """打开视频。start：切到另一路轨道时保持当前进度，别退回片头。
+
+        src_height：源画面上限高度。选了低画质且源比目标高时，改为播代理；
+        代理还没转好就先播原片，同时请主窗口后台转，转好再无缝切过去。
+        """
         self.stop()
         self.path = path
         self.rotation = rotation
         self._start_at = max(0.0, float(start or 0.0))
         self.fallback.open(path, fps, rotation, start=self._start_at)
+        self.play_path = path
+        want = self.quality_height()
+        if want and (src_height <= 0 or src_height > want):
+            cached = proxy_ready(path, want)
+            if cached:
+                self.play_path = cached
+            else:
+                self.proxyRequested.emit(path, want)
         if self.player is None:
             self.lbl_time.setText(f"{format_tc(self._start_at)} / 00:00:00")
             return
         self._want_first = True
         self.stack.setCurrentWidget(self.video)
-        self.player.setSource(QUrl.fromLocalFile(os.path.abspath(path)))
+        self.player.setSource(QUrl.fromLocalFile(os.path.abspath(self.play_path)))
         self.player.setPosition(int(self._start_at * 1000))
         self.lbl_time.setText("加载中…")
 
     def stop(self) -> None:
+        self._pending_seek = None
+        self._seek_timer.stop()
         if self.player is not None:
             self.player.stop()
             self.player.setSource(QUrl())
@@ -1501,6 +1601,15 @@ class VideoPlayer(QWidget):
         else:
             self.player.play()
 
+    def play(self) -> None:
+        """继续播放（切代理后保持原播放状态用）。"""
+        if self.player is not None:
+            self.player.play()
+
+    def is_playing(self) -> bool:
+        return (self.player is not None and self.player.playbackState()
+                == QMediaPlayer.PlaybackState.PlayingState)
+
     def seek(self, seconds: float) -> None:
         if not self.path:
             return
@@ -1508,12 +1617,23 @@ class VideoPlayer(QWidget):
             self.fallback.seek(seconds)
             self.lbl_time.setText(format_tc(seconds))
             return
-        self.player.setPosition(int(max(0.0, seconds) * 1000))
+        self._pending_seek = max(0.0, float(seconds))
+        self._seek_timer.start()
+
+    def _flush_seek(self) -> None:
+        """把合并后的最终 seek 位置交给播放器。"""
+        if self._pending_seek is None or self.player is None:
+            return
+        target, self._pending_seek = self._pending_seek, None
+        self.player.setPosition(int(target * 1000))
 
     def step(self, delta: float) -> None:
         if self.player is None:
             return
-        pos = self.player.position() / 1000.0 + delta
+        # 连点快进键时以已累计的待跳位置为基准，别从原地反复 +5s
+        base = (self._pending_seek if self._pending_seek is not None
+                else self.player.position() / 1000.0)
+        pos = base + delta
         self.seek(max(0.0, min(pos, self.player.duration() / 1000.0)))
 
     def current_seconds(self) -> float:
@@ -1607,7 +1727,12 @@ class VideoPlayer(QWidget):
 
     def _on_speed(self) -> None:
         if self.player is not None:
-            self.player.setPlaybackRate(float(self.cmb_speed.currentData()))
+            rate = float(self.cmb_speed.currentData())
+            self.player.setPlaybackRate(rate)
+            # 倍速播放自动静音：音频变调处理又费 CPU 又是噪声，
+            # 回到 1× 恢复（音量滑块原值不变）
+            if self.audio is not None:
+                self.audio.setMuted(rate > 1.0)
 
     def _on_volume(self, value: int) -> None:
         if self.audio is not None:

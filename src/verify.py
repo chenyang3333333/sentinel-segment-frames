@@ -11,6 +11,7 @@ import os
 import sys
 from fractions import Fraction
 
+from .manifest import DIR_META, DIR_RECORD
 from .paths import long_path
 from .probe import count_packets, first_last_pts, probe_media
 
@@ -29,6 +30,8 @@ def verify_job(job_dir: str, tol_frames: float = 1.5) -> dict:
         raise FileNotFoundError(f"找不到 {manifest_path}")
     with open(manifest_path, "r", encoding="utf-8") as f:
         payload = json.load(f)
+    # 清单可以放在 <任务>\清单\<镜头>\ 里，段文件的相对路径仍以任务目录为基准
+    base_dir = payload.get("root") or job_dir
 
     segs = payload.get("segments") or []
     contiguous = (payload.get("params") or {}).get("segment_mode") != "ranges"
@@ -42,7 +45,7 @@ def verify_job(job_dir: str, tol_frames: float = 1.5) -> dict:
 
     for seg in segs:
         idx = int(seg.get("seg_index", 0))
-        path = os.path.join(job_dir, seg.get("rel_path", ""))
+        path = os.path.join(base_dir, seg.get("rel_path", ""))
         if not os.path.exists(path):
             rows.append([idx, "文件存在", "是", "否", "不通过", path])
             issues.append(f"段 {idx} 文件缺失")
@@ -122,11 +125,74 @@ def verify_job(job_dir: str, tol_frames: float = 1.5) -> dict:
     }
 
 
+def manifest_dirs(task_dir: str) -> list[str]:
+    """目录下所有镜头的清单目录。
+
+    主目录版：_记录\\<镜头文件夹>\\<动作>\\manifest.json（四路镜头各一份）；
+    旧任务版：清单\\<镜头>\\manifest.json；清单直接躺在目录根上的也认。
+    """
+    out: list[str] = []
+    if os.path.isfile(os.path.join(task_dir, "manifest.json")):
+        out.append(task_dir)
+    for root_name in (DIR_RECORD, DIR_META):
+        meta_root = os.path.join(task_dir, root_name)
+        if not os.path.isdir(meta_root):
+            continue
+        for name in sorted(os.listdir(meta_root)):
+            folder = os.path.join(meta_root, name)
+            if os.path.isfile(os.path.join(folder, "manifest.json")):
+                out.append(folder)
+            if not os.path.isdir(folder):
+                continue
+            # 主目录版再往下一层是动作文件夹
+            for sub in sorted(os.listdir(folder)):
+                sub_folder = os.path.join(folder, sub)
+                if os.path.isfile(os.path.join(sub_folder, "manifest.json")):
+                    out.append(sub_folder)
+    return out
+
+def verify_task(task_dir: str, tol_frames: float = 1.5) -> dict:
+    """校验一个**任务目录**（下面可能有四个镜头的清单），汇总结果。
+
+    传进来的若是输出根目录（下面一层才是任务），就把每个任务都查一遍。
+    """
+    dirs = manifest_dirs(task_dir)
+    if not dirs:
+        subs = [os.path.join(task_dir, n) for n in sorted(os.listdir(task_dir))
+                if os.path.isdir(os.path.join(task_dir, n))
+                and manifest_dirs(os.path.join(task_dir, n))]
+        if not subs:
+            raise FileNotFoundError(
+                f"{task_dir} 下没有 manifest.json（新结构在「{DIR_META}\\<镜头>」里）")
+        ok, segments, issues, reports = True, 0, [], []
+        for sub in subs:
+            one = verify_task(sub, tol_frames)
+            name = os.path.basename(sub)
+            reports += one.get("reports") or [one["report"]]
+            segments += int(one.get("segments", 0))
+            ok = ok and bool(one.get("ok"))
+            issues += [f"[{name}] {s}" for s in one.get("issues", [])]
+        return {"ok": ok, "segments": segments, "issues": issues,
+                "report": reports[0], "reports": reports}
+    if len(dirs) == 1:
+        return verify_job(dirs[0], tol_frames)
+    ok, segments, issues, reports = True, 0, [], []
+    for d in dirs:
+        one = verify_job(d, tol_frames)
+        cam = os.path.basename(d)
+        reports.append(one["report"])
+        segments += int(one.get("segments", 0))
+        ok = ok and bool(one.get("ok"))
+        issues += [f"[{cam}] {s}" for s in one.get("issues", [])]
+    return {"ok": ok, "segments": segments, "issues": issues,
+            "report": reports[0], "reports": reports}
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         print("用法：python -m src.verify <任务输出目录>")
         return 2
-    result = verify_job(argv[1])
+    result = verify_task(argv[1])
     print(f"段数 {result['segments']}｜{'全部通过' if result['ok'] else '发现问题'}")
     for issue in result["issues"]:
         print("  -", issue)

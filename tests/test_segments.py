@@ -50,6 +50,8 @@ class SegmentSelectionTest(unittest.TestCase):
             os.unlink(cls.backup)
 
     def setUp(self):
+        from tests._isolate_session import isolate
+        isolate(self)
         self.w = MainWindow()
         w = self.w
         w.cur_path = os.path.join(tempfile.gettempdir(), "fake.mp4")
@@ -153,7 +155,7 @@ class SegmentSelectionTest(unittest.TestCase):
             it = QTableWidgetItem(os.path.basename(p))
             it.setData(Qt.ItemDataRole.UserRole, p)
             w.table.setItem(i, 0, it)
-            for c in (1, 2, 3):
+            for c in (1, 2):
                 w.table.setItem(i, c, QTableWidgetItem(""))
         w.rows = {A: 0, B: 1, C: 2}
         for p in (A, B, C):

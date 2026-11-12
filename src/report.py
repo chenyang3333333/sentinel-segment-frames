@@ -308,8 +308,8 @@ def _write_map_xlsx(path: str, rows: list[list], meta: list[tuple[str, str]]) ->
     return True
 
 
-def write_mapping_report(batch_dir: str, items: list[dict]) -> list[str]:
-    """批次根目录写一份总映射表：每条任务、每个镜头、每段的内置时间与本镜头 PTS。"""
+def write_mapping_report(task_dir: str, items: list[dict]) -> list[str]:
+    """任务文件夹里写一份映射表：本任务每个镜头、每段的内置时间与镜头 PTS。"""
     if not items:
         return []
     import time as _time
@@ -318,22 +318,20 @@ def write_mapping_report(batch_dir: str, items: list[dict]) -> list[str]:
                                             str(it.get("camera", "")),
                                             int(it.get("idx", 0))))
     rows = [_map_cells(it) for it in ordered]
-    tasks = sorted({int(it.get("task", 0)) for it in ordered})
     cams = sorted({str(it.get("camera", "")) for it in ordered})
     meta = [
-        ("批次", os.path.basename(os.path.abspath(batch_dir))),
-        ("任务数", f"{len(tasks)} 个"),
+        ("任务", os.path.basename(os.path.abspath(task_dir))),
         ("镜头", "、".join(cams)),
         ("记录条数", f"{len(rows)} 条"),
         ("生成时间", _time.strftime("%Y-%m-%d %H:%M:%S")),
     ]
 
-    os.makedirs(batch_dir, exist_ok=True)
+    os.makedirs(task_dir, exist_ok=True)
     written: list[str] = []
-    xlsx_path = os.path.join(batch_dir, MAP_XLSX)
+    xlsx_path = os.path.join(task_dir, MAP_XLSX)
     if _write_map_xlsx(xlsx_path, rows, meta):
         written.append(xlsx_path)
-    csv_path = os.path.join(batch_dir, MAP_CSV)
+    csv_path = os.path.join(task_dir, MAP_CSV)
     tmp = csv_path + ".tmp"
     with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
