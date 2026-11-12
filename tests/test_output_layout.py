@@ -235,6 +235,16 @@ class DirLayoutTest(unittest.TestCase):
         self.assertEqual(self.w._next_seq(frames, "靠近_左", ".jpg"), 4)
         self.assertEqual(self.w._next_seq(frames, "敲打_左", ".jpg"), 0)
 
+    def test_next_seq_reads_short_names(self):
+        """新命名「前缀_0001.jpg」（不带时间尾缀）也要认得序号，重跑才能接着排。"""
+        cam = self.w._camera_dirs(LEFT, self.dir, lens_master=LEFT)
+        frames = cam["image"]
+        os.makedirs(frames, exist_ok=True)
+        for seq in (1, 2, 7):
+            open(os.path.join(frames, f"靠近_左_{seq:04d}.jpg"), "wb").close()
+        self.assertEqual(self.w._next_seq(frames, "靠近_左", ".jpg"), 7)
+        self.assertEqual(len(self.w._list_frames(frames, "靠近_左", ".jpg")), 3)
+
     def test_frames_index_merged_with_seg_column(self):
         """段级清单在 _记录 里，动作文件夹里汇总成带段号列的 _index.csv。"""
         cam = self.w._camera_dirs(LEFT, self.dir, lens_master=LEFT)

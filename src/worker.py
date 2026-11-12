@@ -1211,7 +1211,8 @@ class JobWorker(QThread):
         for name in names:
             if not (name.startswith(head) and name.lower().endswith(ext)):
                 continue
-            m = re.match(r"(\d+)_", name[len(head):])
+            # 兼容两种命名：新名「前缀_0001.jpg」、旧名「前缀_0001_18-03-10-000.jpg」
+            m = re.match(r"(\d+)(?:_|\.[A-Za-z0-9]+$)", name[len(head):])
             if m:
                 best = max(best, int(m.group(1)))
         return best

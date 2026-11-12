@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from . import sampling
 from .ffmpeg_bin import run_ffmpeg
 from .planner import Segment
-from .timecode import format_tc, format_tc_file
+from .timecode import format_tc
 
 _MAX_WORKERS = 4
 
@@ -333,7 +333,7 @@ def _gate_dense(dense: dict, seqs: list[int], offs: list[float], source: str,
     items: list[tuple[str, float]] = []
     for k, (path, seq) in enumerate(zip(files, seqs)):
         abs_sec = seg.start + pts[k]
-        name = f"{prefix}_{seq:04d}_{format_tc_file(seg.ts_base + pts[k])}{ext}"
+        name = f"{prefix}_{seq:04d}{ext}"
         final = os.path.join(frames_dir, name)
         try:
             os.replace(path, final)
@@ -433,7 +433,7 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
         abs_sec = seg.start + offset
         # 文件名用「画面时间」（按画面时间切分时 ts_base 就是画面时间当天秒），
         # 这样打开图片就能和监控画面上的时间直接对照
-        name = f"{prefix}_{seq:04d}_{format_tc_file(seg.ts_base + offset)}{ext}"
+        name = f"{prefix}_{seq:04d}{ext}"
         jobs.append((seq, abs_sec, os.path.join(frames_dir, name)))
 
     done = 0
