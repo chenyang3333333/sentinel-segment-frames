@@ -9,6 +9,15 @@
 
 ## 另一台 Windows 电脑接手
 
+### 已验证的环境
+
+- Windows x64，验证系统构建号为 26300。Python 3.11.9 x64 安装到 `D:\开发环境\Python311`，pip 为 24.0。Git for Windows 2.56.0.windows.4 和 GitHub CLI 2.103.3 分别位于 `D:\开发环境\Git`、`D:\开发环境\GitHubCLI`。[Python 发布页](https://www.python.org/downloads/release/python-3119/) · [Git for Windows](https://gitforwindows.org/) · [GitHub CLI](https://cli.github.com/)
+- [requirements.txt](requirements.txt) 记录运行依赖下限，[requirements-windows-x64.lock.txt](requirements-windows-x64.lock.txt) 记录本机实际版本，覆盖运行、测试、构建和打包依赖。PyQt6 6.12.1、PyInstaller 6.22.3、Pillow 13.0.0 均由 pip 安装。OCR 模型由 rapidocr-onnxruntime 提供，打包由 `sentinel.spec` 收集。
+- FFmpeg 和 FFprobe 均为 `N-126497-g5b614efc7e-20260911`。复现时从原电脑复制 `third_party\ffmpeg` 整个目录。
+- 程序默认设置 `QT_MEDIA_BACKEND=ffmpeg`。启动脚本设置 `PYTHONUTF8=1` 和 `PYTHONIOENCODING=utf-8`。无界面测试可在当前 PowerShell 设置 `$env:QT_QPA_PLATFORM='offscreen'`。可选的 `SENTINEL_PREVIEW_CACHE_GB` 与 `SENTINEL_X264_THREADS` 分别控制预览缓存上限和编码线程数，默认无需设置。
+
+### 配置与启动
+
 1. 准备 Git、GitHub CLI 和 Python 3.11。启动和打包脚本使用 `D:\开发环境\Python311`，建议沿用这个位置。使用有仓库访问权的 GitHub 账号登录，然后在 PowerShell 克隆源码。
 
    ```powershell
@@ -16,7 +25,9 @@
    gh auth setup-git --hostname github.com
    gh repo clone chenyang3333333/sentinel-segment-frames 'D:\工具\哨兵分段抽帧'
    Set-Location -LiteralPath 'D:\工具\哨兵分段抽帧'
-   & 'D:\开发环境\Python311\python.exe' -m pip install --no-cache-dir -r requirements.txt
+   & 'D:\开发环境\Python311\python.exe' -m pip install --no-cache-dir pip==24.0
+   & 'D:\开发环境\Python311\python.exe' -m pip install --no-cache-dir -r requirements-windows-x64.lock.txt
+   & 'D:\开发环境\Python311\python.exe' -m pip check
    ```
 
 2. 从原电脑复制整个 `third_party\ffmpeg` 到新项目的相同位置，保留 `ffmpeg.exe`、`ffprobe.exe` 和同版本 DLL。也可从 FFmpeg 下载页选带 `libx264` 的 Windows 构建，按同样布局放置。[FFmpeg 下载页](https://ffmpeg.org/download.html#build-windows)
@@ -29,6 +40,15 @@
 
 4. 需要接续旧任务时，另行迁移素材，并把原程序的 `config\settings.json`、`config\tasks_snapshot.json` 复制到新程序的 `config` 目录。任务快照记录素材的绝对路径，盘符或目录改变时，在新电脑重新选取素材并核对主轨和已标区间。
 5. 跑逐帧回归时额外安装 `Pillow`。需要重新打包时安装 `PyInstaller`，使用项目的 `sentinel.spec`，并保留 `dist\哨兵分段抽帧` 整个程序目录。新包先运行 `哨兵分段抽帧.exe --selftest` 再替换旧包。
+
+   按锁定清单安装时已经包含上述工具。在项目根目录运行以下命令验证和打包。
+
+   ```powershell
+   $env:QT_QPA_PLATFORM = 'offscreen'
+   & 'D:\开发环境\Python311\python.exe' -B -m unittest tests.test_preview_frames
+   Remove-Item Env:QT_QPA_PLATFORM
+   & 'D:\开发环境\Python311\python.exe' -m PyInstaller --clean sentinel.spec
+   ```
 
 ## 2026-12-03 原片逐帧预览与方向键快览
 
