@@ -1,5 +1,35 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 当前交接（2026-12-03）
+
+- **最近一次源码提交**为 `87562ea`，包含多区间独立输出、单段补抽和原片逐帧预览。私有仓库的主分支为 `main`，仓库简介为「哨兵分段抽帧」。[GitHub 仓库](https://github.com/chenyang3333333/sentinel-segment-frames)
+- **当前本地打包版**为 2026-11-25 的 1.0.41，位于 `dist/哨兵分段抽帧/`。12 月 3 日的功能已进入源码，待下一次重新打包。打包时先自检，再用通过自检的产物替换旧目录，最终只保留一份可运行程序目录。
+- **后续验收**。有真实四路素材后复核多区间端点 OCR、单段补抽回填和跟随镜头对齐。有低配电脑时检查首次逐帧响应、长按松键停帧，以及后台生成代理期间的播放流畅度。
+- **开发环境**。Python、Git、GitHub CLI 位于 `D:\开发环境`。本机首次 Git 推送遇到 Windows TLS 握手失败，已验证可为单次命令改用 OpenSSL，并用 Git 自带 CA 文件在 `_tmp` 下的相对路径副本保留证书校验。副本用完自动清理。
+
+## 另一台 Windows 电脑接手
+
+1. 准备 Git、GitHub CLI 和 Python 3.11。启动和打包脚本使用 `D:\开发环境\Python311`，建议沿用这个位置。使用有仓库访问权的 GitHub 账号登录，然后在 PowerShell 克隆源码。
+
+   ```powershell
+   gh auth login --hostname github.com --git-protocol https --web
+   gh auth setup-git --hostname github.com
+   gh repo clone chenyang3333333/sentinel-segment-frames 'D:\工具\哨兵分段抽帧'
+   Set-Location -LiteralPath 'D:\工具\哨兵分段抽帧'
+   & 'D:\开发环境\Python311\python.exe' -m pip install --no-cache-dir -r requirements.txt
+   ```
+
+2. 从原电脑复制整个 `third_party\ffmpeg` 到新项目的相同位置，保留 `ffmpeg.exe`、`ffprobe.exe` 和同版本 DLL。也可从 FFmpeg 下载页选带 `libx264` 的 Windows 构建，按同样布局放置。[FFmpeg 下载页](https://ffmpeg.org/download.html#build-windows)
+3. 在项目根目录运行自检。预期退出码为 `0`，日志 `logs\selftest.txt` 末行显示 `selftest=OK`。然后双击 `启动.bat` 打开界面，也可以直接运行下面的第二条命令。
+
+   ```powershell
+   & 'D:\开发环境\Python311\python.exe' -B main.py --selftest
+   & 'D:\开发环境\Python311\python.exe' -B main.py
+   ```
+
+4. 需要接续旧任务时，另行迁移素材，并把原程序的 `config\settings.json`、`config\tasks_snapshot.json` 复制到新程序的 `config` 目录。任务快照记录素材的绝对路径，盘符或目录改变时，在新电脑重新选取素材并核对主轨和已标区间。
+5. 跑逐帧回归时额外安装 `Pillow`。需要重新打包时安装 `PyInstaller`，使用项目的 `sentinel.spec`，并保留 `dist\哨兵分段抽帧` 整个程序目录。新包先运行 `哨兵分段抽帧.exe --selftest` 再替换旧包。
+
 ## 2026-12-03 原片逐帧预览与方向键快览
 
 - `←` / `→` 短按切换原片相邻帧，画面显示后使用帧的实际时间戳更新播放头和打点。支持可变帧率，连续播放仍可使用代理。
