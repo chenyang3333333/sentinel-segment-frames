@@ -217,14 +217,14 @@ class TimelineZoomTest(unittest.TestCase):
 
     # ---------------------------------------------- 悬停时间徽标 + 拖动跟手
     def test_badge_text_video_and_osd(self):
-        """徽标文本：视频时间 0.1s 一位小数，有画面时钟时多一行内置时间到秒。"""
+        """徽标文本：主轨 PTS 0.1s 一位小数，有主镜头时钟时多一行内置时间到秒。"""
         from src.clock import ClockAnchor
         import datetime
         day0 = datetime.datetime(2026, 11, 8, 18, 3, 18).timestamp()
         anchor = ClockAnchor(ok=True, offset=day0, scanned=True)
         self.w.set_clock(anchor)
         line1, line2 = self.w._badge_text(125.4)
-        self.assertEqual(line1, "视频 00:02:05.4")
+        self.assertEqual(line1, "主轨 00:02:05.4")
         self.assertEqual(line2, "画面 18:05:23")
         # 没有时钟（或未读成功）就不该胡编内置时间
         self.w.set_clock(None)

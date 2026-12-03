@@ -11,13 +11,15 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from src.ffmpeg_bin import ffmpeg_path, ffprobe_path   # noqa: E402
-from src.preview_proxy import QUALITY_CHOICES, build, proxy_path, ready  # noqa: E402
+from src.preview_proxy import (QUALITY_CHOICES, build, cache_dir, proxy_path,
+                               ready)  # noqa: E402
 
 
 def _make_video(path: str, seconds: int = 2, width: int = 640, height: int = 360) -> bool:
@@ -44,11 +46,12 @@ def _video_height(path: str) -> int:
 
 
 class _CacheIsolated(unittest.TestCase):
-    """代理缓存目录指到临时目录：别把测试产物写进真实 config。"""
+    """代理缓存目录指到临时目录：别把测试产物写进真实 cache。"""
 
     def setUp(self):
-        self.cache_tmp = tempfile.mkdtemp(prefix="proxy_cache_")
-        patcher = patch("src.preview_proxy.config_dir", lambda: self.cache_tmp)
+        self.tmp_root = tempfile.mkdtemp(prefix="proxy_cache_")
+        self.cache_tmp = os.path.join(self.tmp_root, "cache")
+        patcher = patch("src.preview_proxy.app_cache_dir", lambda: self.cache_tmp)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -67,6 +70,19 @@ class ProxyPathTest(_CacheIsolated):
         self.assertEqual(a, b)
         self.assertTrue(a.endswith(".mp4"))
         self.assertIn("720p", os.path.basename(a))
+        self.assertTrue(a.startswith(os.path.join(self.cache_tmp, "preview")))
+
+    def test_旧版配置目录代理自动迁到独立缓存(self):
+        old = os.path.join(self.tmp_root, "config", "preview_cache")
+        os.makedirs(old, exist_ok=True)
+        name = "008左_540p_old.mp4"
+        with open(os.path.join(old, name), "wb") as f:
+            f.write(b"proxy")
+
+        target = cache_dir()
+
+        self.assertTrue(os.path.isfile(os.path.join(target, name)))
+        self.assertFalse(os.path.exists(old))
 
     def test_档位不同路径不同(self):
         self.assertNotEqual(proxy_path(self.src, 720), proxy_path(self.src, 540))
@@ -106,7 +122,12 @@ class ProxyBuildTest(_CacheIsolated):
             self.skipTest("没有可用的 ffmpeg/ffprobe")
 
     def test_生成的低画质代理确实更低(self):
-        out = build(self.src, 240)
+        with patch("src.preview_proxy.subprocess.run", wraps=subprocess.run) as run:
+            out = build(self.src, 240, low_spec=True)
+            cmd = run.call_args.args[0]
+            self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-threads"],
+                             ["2", "2"])
+            self.assertEqual(cmd[cmd.index("-filter_threads") + 1], "1")
         self.assertTrue(out and os.path.isfile(out), "代理没有生成")
         self.assertLess(_video_height(out), _video_height(self.src))
         self.assertEqual(ready(self.src, 240), out)      # 第二次直接复用
@@ -174,8 +195,14 @@ class VideoPlayerQualityTest(_CacheIsolated):
         src = self._src("play2.mp4")
         p = self._player()
         p.set_quality(720)
-        p.open(src, 25.0, 0, start=0.0, src_height=180)
-        self.assertEqual(p.play_path, src)
+        with patch.object(p.fallback, "open", wraps=p.fallback.open) as fallback_open:
+            p.open(src, 25.0, 0, start=0.0, src_height=180)
+            self.assertEqual(p.play_path, src)
+            if p.player is not None:
+                fallback_open.assert_not_called()
+                p._degrade("模拟无法播放")
+                fallback_open.assert_called_once()
+        p.stop()
 
     def test_原画档位播原片(self):
         src = self._src("play3.mp4")
@@ -183,6 +210,83 @@ class VideoPlayerQualityTest(_CacheIsolated):
         p.set_quality(0)
         p.open(src, 25.0, 0, start=0.0, src_height=2160)
         self.assertEqual(p.play_path, src)
+
+    def test_切轨加载期间忽略归零位置直到目标点(self):
+        p = self._player()
+        real_player = p.player
+        if real_player is None:
+            p.deleteLater()
+            self.skipTest("没有 Qt 多媒体播放器")
+        p.player = SimpleNamespace(duration=lambda: 600000)
+        p._fps = 30.0
+        p._start_at = 180.2
+        p._ignore_positions = True
+        emitted = []
+        p.positionChanged.connect(emitted.append)
+        try:
+            p._on_pos(0)
+            self.assertEqual(emitted, [])
+            p._on_pos(180170)
+            self.assertEqual(len(emitted), 1)
+            self.assertAlmostEqual(emitted[0], 180.17, places=3)
+            self.assertFalse(p._ignore_positions)
+        finally:
+            p.player = real_player
+            p.deleteLater()
+
+    def test_切轨目标按帧率容差对齐(self):
+        p = self._player()
+        real_player = p.player
+        if real_player is None:
+            p.deleteLater()
+            self.skipTest("没有 Qt 多媒体播放器")
+        p.player = SimpleNamespace(duration=lambda: 600000)
+        p._fps = 29.0
+        p._start_at = 240.0
+        p._ignore_positions = True
+        emitted = []
+        p.positionChanged.connect(emitted.append)
+        try:
+            p._on_pos(239966)          # 29fps 前后一帧的落点差
+            self.assertEqual(len(emitted), 1)
+            self.assertFalse(p._ignore_positions)
+        finally:
+            p.player = real_player
+            p.deleteLater()
+
+    def test_拖动进度条期间持续提交真实预览位置(self):
+        p = self._player()
+        real_player = p.player
+        calls = []
+        p.player = SimpleNamespace(
+            setPosition=calls.append,
+            pause=lambda: calls.append("pause"),
+            play=lambda: calls.append("play"),
+            playbackState=lambda: "playing",
+        )
+        try:
+            p._dragging = True
+            p._drag_target_ms = 12_500
+            p._flush_drag_seek()
+            self.assertIn(12_500, calls)
+        finally:
+            p._dragging = False
+            p.player = real_player
+            p.deleteLater()
+
+    def test_逐帧跳转使用立即定位(self):
+        p = self._player()
+        real_player = p.player
+        calls = []
+        p.path = "source.mp4"
+        p.player = SimpleNamespace(setPosition=calls.append)
+        try:
+            p.seek(12.0, immediate=True)
+            self.assertEqual(calls, [12_000])
+            self.assertFalse(p._seek_timer.isActive())
+        finally:
+            p.player = real_player
+            p.deleteLater()
 
 
 if __name__ == "__main__":

@@ -59,16 +59,33 @@ def ffprobe_path() -> str:
     return p
 
 
-def ffmpeg_version() -> str:
+def _tool_version(path: str) -> str:
+    name = os.path.basename(path)
+    timeout_seconds = 15
     try:
-        out = subprocess.run(
-            [ffmpeg_path(), "-hide_banner", "-version"],
+        result = subprocess.run(
+            [path, "-hide_banner", "-version"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            creationflags=_CREATE_NO_WINDOW,
-        ).stdout
-        return out.splitlines()[0].strip() if out else "unknown"
-    except Exception:
-        return "unknown"
+            creationflags=_CREATE_NO_WINDOW | _BELOW_NORMAL,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{name} 版本探测超过 {timeout_seconds} 秒") from exc
+    if result.returncode:
+        detail = result.stderr.strip()[:200]
+        raise RuntimeError(f"{name} 版本探测退出码 {result.returncode} {detail}".rstrip())
+    lines = result.stdout.strip().splitlines()
+    if not lines:
+        raise RuntimeError(f"{name} 未返回版本信息")
+    return lines[0]
+
+
+def ffmpeg_version() -> str:
+    return _tool_version(ffmpeg_path())
+
+
+def ffprobe_version() -> str:
+    return _tool_version(ffprobe_path())
 
 
 def _stop(proc: subprocess.Popen, wait: float = 6.0) -> None:
@@ -234,7 +251,7 @@ def run_ffprobe(args: list[str], timeout: float = 120.0) -> tuple[int, str, str]
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            creationflags=_CREATE_NO_WINDOW,
+            creationflags=_CREATE_NO_WINDOW | _BELOW_NORMAL,
         )
         return cp.returncode, cp.stdout, cp.stderr
     except subprocess.TimeoutExpired:

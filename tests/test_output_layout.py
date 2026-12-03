@@ -123,7 +123,7 @@ class FileNameTest(unittest.TestCase):
 
 
 class SegNameDedupeTest(unittest.TestCase):
-    """一次运行内同名动作的段名去重：干净名优先，撞名才 _2、_3。"""
+    """输出名称完全按任务名使用，不再自动追加 _2、_3。"""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="segname_")
@@ -137,7 +137,7 @@ class SegNameDedupeTest(unittest.TestCase):
         a = self.w._seg_name_for(os.path.join(self.dir, "前"), "靠近", "mp4")
         b = self.w._seg_name_for(os.path.join(self.dir, "前"), "靠近", "mp4")
         self.assertEqual(a, "靠近.mp4")
-        self.assertEqual(b, "靠近_2.mp4")
+        self.assertEqual(b, "靠近.mp4")
 
     def test_不同镜头目录同名不编号(self):
         a = self.w._seg_name_for(os.path.join(self.dir, "前"), "靠近", "mp4")
@@ -151,7 +151,7 @@ class SegNameDedupeTest(unittest.TestCase):
         self.w._used_seg_names.clear()
         again = [self.w._seg_name_for(d, "靠近", "mp4") for d in dirs]
         self.assertEqual(first, again)
-        self.assertEqual(first, ["靠近.mp4", "靠近_2.mp4", "靠近_3.mp4"])
+        self.assertEqual(first, ["靠近.mp4", "靠近.mp4", "靠近.mp4"])
 
 
 class DirLayoutTest(unittest.TestCase):
@@ -201,12 +201,12 @@ class DirLayoutTest(unittest.TestCase):
         self.assertEqual(ctx["logs"], os.path.join(ctx["meta"], "logs"))
 
     def test_same_camera_from_different_files_gets_suffix(self):
-        """同机位出现两个源：主镜头叫「左置主镜头」，另一个源按陪衬命名并加 _2，不互覆。"""
+        """同机位出现两个源时也按当前任务名命名，不自动追加 _2。"""
         a = self.w._camera_dirs(LEFT, self.dir, lens_master=LEFT)
         b = self.w._camera_dirs(r"E:\B\008左.mp4", self.dir, lens_master=LEFT)
         self.assertEqual(a["tag"], "左置主镜头")
-        self.assertEqual(b["tag"], "左置左对应_2")
-        self.assertEqual(b["name"], "靠近_左_2")
+        self.assertEqual(b["tag"], "左置左对应")
+        self.assertEqual(b["name"], "靠近_左")
         self.assertNotEqual(a["video"], b["video"])
 
     def test_frame_list_filters_by_prefix(self):

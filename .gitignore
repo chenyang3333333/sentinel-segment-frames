@@ -13,8 +13,10 @@ _probe/
 # 运行时状态与输出
 output/
 logs/
+cache/
 config/settings.json
 config/_ui/
+config/preview_cache/
 
 # 二进制依赖（ffmpeg/ffprobe 及运行库，随目录拷贝，不入库）
 third_party/

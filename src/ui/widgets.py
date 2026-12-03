@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+import datetime as _dt
 
 from PyQt6.QtCore import (QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt,
                           QThreadPool, QTimer, QUrl, QRunnable, pyqtSignal)
@@ -14,6 +15,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QLabel,
                              QVBoxLayout, QWidget)
 
 from ..paths import long_path
+from ..preview_frames import FrameWindow, load_frame_window
 from ..preview_proxy import QUALITY_CHOICES, ready as proxy_ready
 from ..timecode import format_tc, format_tc_short, parse_timecode
 
@@ -135,7 +137,9 @@ class TimelineTrack:
     """一条轨道 = 一路镜头。四路并排时每条轨道各自带段块、跳变与丢帧标记。"""
 
     __slots__ = ("key", "label", "sub", "duration", "keyframes", "segments",
-                 "jumps", "defects", "marks", "badges", "master", "state")
+                 "segment_indices",
+                 "jumps", "drift", "defects", "clock_errors", "marks", "badges",
+                 "master", "state")
 
     def __init__(self, key: str = "", label: str = "主镜头",
                  duration: float = 0.0):
@@ -145,8 +149,11 @@ class TimelineTrack:
         self.duration = float(duration or 0.0)
         self.keyframes: list[float] = []
         self.segments: list = []
+        self.segment_indices: list[int] = []
         self.jumps: list[dict] = []
+        self.drift: list[dict] = []
         self.defects: list[dict] = []
+        self.clock_errors: list[dict] = []
         self.marks: list[dict] = []
         # 每个段块左上角的小牌子（主镜头这路写任务列编号），与 segments 一一对应
         self.badges: list[str] = []
@@ -186,6 +193,7 @@ class TimelineWidget(QWidget):
         self.playhead = 0.0
         self.view_start = 0.0                 # 缩放视窗：0 + view_span=0 表示看整片
         self.view_span = 0.0
+        self._axis_duration = 0.0             # 主镜头 PTS 轴；0 = 沿用当前轨时长
         self.mark_in: float | None = None
         self.mark_out: float | None = None
         self._drag: str | None = None
@@ -194,6 +202,8 @@ class TimelineWidget(QWidget):
         self._follow = True                   # 播放头跑出视野要不要跟过去；手动缩放/平移后就别再抢视野
         self._pan_drag: tuple[int, float] | None = None   # 中键拖平移：(按下时的 x, 当时的视野起点)
         self._clock = None                     # ClockAnchor：算画面内置时间用
+        self._axis_epoch: float | None = None   # 无主镜头时钟时的线性轴 OSD 起点
+        self._axis_clock = None                 # 主镜头锚点：横轴是主镜头真实 PTS
         self._mouse: tuple[int, int] | None = None        # 光标位置：画时间徽标用
         self._scrub = False                    # 按住空白拖动 = 拖着播放头走
         self._last_scrub_ms = 0.0              # 上次真正向播放器发 seek 的时刻（限流）
@@ -213,7 +223,7 @@ class TimelineWidget(QWidget):
 
     @property
     def duration(self) -> float:
-        return self._cur().duration
+        return self._axis_duration or self._cur().duration
 
     @duration.setter
     def duration(self, value) -> None:
@@ -252,6 +262,14 @@ class TimelineWidget(QWidget):
         self._cur().defects = list(value or [])
 
     @property
+    def clock_errors(self) -> list:
+        return self._cur().clock_errors
+
+    @clock_errors.setter
+    def clock_errors(self, value) -> None:
+        self._cur().clock_errors = list(value or [])
+
+    @property
     def _marks(self) -> list:
         return self._cur().marks
 
@@ -260,6 +278,24 @@ class TimelineWidget(QWidget):
         self._cur().marks = value
 
     # -------------------------------------------------- 对外接口
+    def set_axis_duration(self, duration: float) -> None:
+        """设置四轨共用的主镜头 PTS 轴长度。"""
+        self._axis_duration = max(0.0, float(duration or 0.0))
+        if self._axis_duration:
+            self.playhead = min(self.playhead, self._axis_duration)
+            start, span = self._view()
+            if span >= self._axis_duration - 1e-6:
+                self._set_view(0.0, 0.0)
+            else:
+                self._set_view(start, min(span, self._axis_duration))
+        self.update()
+
+    def clear_axis(self) -> None:
+        self._axis_duration = 0.0
+        self._axis_epoch = None
+        self._axis_clock = None
+        self.update()
+
     def set_tracks(self, tracks: list | None) -> None:
         """整体替换轨道表；key 不变则保持当前选中的那条。"""
         keep = self._cur().key
@@ -300,6 +336,10 @@ class TimelineWidget(QWidget):
         t.jumps = []
         t.defects = []
         t.marks = []
+        if duration <= 0 and not keep_position:
+            self._axis_duration = 0.0
+            self._axis_epoch = None
+            self._axis_clock = None
         if keep_position:
             if self.duration > 0:
                 self.playhead = min(self.playhead, self.duration)
@@ -311,17 +351,25 @@ class TimelineWidget(QWidget):
 
     def set_segments(self, segments: list) -> None:
         self._cur().segments = list(segments or [])
-        if self.sel_segment is not None and self.sel_segment >= len(self.segments):
+        self._cur().segment_indices = list(range(len(self.segments)))
+        if (self.sel_segment is not None
+                and not (0 <= self.sel_segment < len(self.segments))):
             self.sel_segment = None
         self.update()
 
     def set_selected_segment(self, index: int | None) -> None:
-        """外部指定选中的段（-1 / None = 取消选中）。"""
-        if index is None or index < 0 or index >= len(self.segments):
+        """外部指定选中的段（全局段索引；-1 / None = 取消选中）。"""
+        if index is None or index < 0:
             self.sel_segment = None
         else:
             self.sel_segment = int(index)
         self.update()
+
+    def _global_segment_index(self, local_index: int) -> int:
+        track = self._cur()
+        if 0 <= local_index < len(track.segment_indices):
+            return int(track.segment_indices[local_index])
+        return int(local_index)
 
     def segment_at(self, x: int, row: int | None = None) -> int | None:
         """点击位置落在哪一段上（只在当前轨道上认）。"""
@@ -357,10 +405,24 @@ class TimelineWidget(QWidget):
         self.mark_out = None if end is None else float(end)
         self.update()
 
-    def set_clock(self, anchor) -> None:
-        """传入 ClockAnchor，悬停/拖动时的时间徽标才多一行画面内置时间。"""
+    def set_clock(self, anchor, axis_epoch: float | None = None) -> None:
+        """传入主镜头 ClockAnchor；横轴坐标是主镜头真实 PTS，刻度显示其 OSD。"""
         self._clock = anchor
+        self._axis_epoch = axis_epoch
+        self._axis_clock = anchor if (anchor is not None
+                                     and getattr(anchor, "ok", False)) else None
         self.update()
+
+    def _axis_osd_epoch(self, seconds: float) -> float | None:
+        """横轴秒数 → 主镜头画面 epoch；没有主镜头锚点时退回线性轴。"""
+        try:
+            if self._axis_clock is not None:
+                return float(self._axis_clock.osd_epoch_at(seconds))
+            if self._axis_epoch is not None:
+                return float(self._axis_epoch) + float(seconds)
+        except (OverflowError, OSError, TypeError, ValueError):
+            return None
+        return None
 
     def set_playhead(self, seconds: float, follow: bool | None = None) -> None:
         """移动播放头。
@@ -379,12 +441,12 @@ class TimelineWidget(QWidget):
                 self._set_view(self.playhead - span * 0.85, span)
         self.update()
 
-    ROW_GAP = 7                              # 多轨时轨道之间的空隙：留够才不会看成一整条
+    ROW_GAP = 5                              # 多轨时轨道之间的空隙：留够才不会看成一整条
     ZOOM_MIN_SPAN = 1.0                      # 最多放大到 1 秒一屏（30fps 也有 30 帧可看）
 
     def _want_height(self) -> int:
         n = len(self.tracks)
-        return 96 if n <= 1 else 26 + 46 * n
+        return 96 if n <= 1 else 20 + 34 * n
 
     # -------------------------------------------------- 缩放视窗
     def _view(self) -> tuple[float, float]:
@@ -523,6 +585,41 @@ class TimelineWidget(QWidget):
                 "color": self.JUMP_FORWARD if delta >= 0 else self.JUMP_BACKWARD,
                 "text": ("+" if delta >= 0 else "-") + f"{abs(delta):.0f}s",
                 "tip": self._jump_tip(ev), "rank": 1e9, "kind": "jump",
+            })
+
+        for ev in track.drift:
+            try:
+                pts = float(ev.get("pts") or 0.0)
+                delta = float(ev.get("delta") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            realign = bool(ev.get("realign"))
+            marks.append({
+                "pts": pts, "span": 0.0, "anchor": "center",
+                "width": 9 if realign else 7,
+                "alpha": 78 if realign else 66, "dash": True,
+                "color": QColor("#19d7ff"),
+                "text": "重对齐" if realign else f"漂移{delta:+.1f}s",
+                "rank": 1.5e9, "kind": "jump",
+                "tip": (("四条轨道从此处开始按慢轨内置时间重新对齐\n"
+                         if realign else
+                         f"本轨道累计时间漂移 {delta:+.2f} 秒\n")
+                        + f"码流位置 {format_tc(pts)}\n"
+                        + "建议从该标记附近避开或重新对齐时间"),
+            })
+
+        for ev in track.clock_errors:
+            try:
+                pts = float(ev.get("start") or 0.0)
+                span = max(0.0, float(ev.get("end") or pts) - pts)
+            except (TypeError, ValueError):
+                continue
+            reason = str(ev.get("reason") or "曝光过重，画面时间不可读")
+            marks.append({
+                "pts": pts, "span": span, "anchor": "start", "width": 4,
+                "alpha": 72, "dash": True, "color": QColor("#ff4fa3"),
+                "text": "OSD不可读", "tip": reason + "\n该段已跳过，其他段继续",
+                "rank": 2e9, "kind": "jump",
             })
 
         for ev in track.defects:
@@ -740,9 +837,14 @@ class TimelineWidget(QWidget):
                 x1, x2 = self._x(s), max(self._x(e), self._x(s) + 1)
                 x1c = max(x1, self._left() - 8)
                 x2c = min(x2, self.width() + 8)
+                # 十几秒任务在整片视图里往往只有 2~6 像素，至少保留一块
+                # 可辨认的颜色；真实端点仍由起止线和清单记录。
+                x2c = max(x2c, min(self.width() + 8, x1c + 12))
                 # 选中的段：四条轨道同一位置一起亮起（四路切的是同一段时间），
                 # 选中期间颜色恒定——不随播放头走、不加描边或别的装饰，只提一档亮度
-                chosen = i == self.sel_segment
+                global_i = (track.segment_indices[i]
+                            if i < len(track.segment_indices) else i)
+                chosen = global_i == self.sel_segment
                 if active:
                     color = QColor("#2c4a6e") if i % 2 == 0 else QColor("#273f5c")
                     if seg.start <= self.playhead < seg.end:
@@ -755,24 +857,6 @@ class TimelineWidget(QWidget):
                 p.setBrush(color)
                 p.drawRoundedRect(QRectF(x1c, top + 1, max(1, x2c - x1c - 1),
                                          bottom - top - 2), 3, 3)
-                # 任务列编号：只写在主镜头这路的段块上，左上角一个小牌子，
-                # 牌子里只放任务序列号（两位数），选中与否同色，不做额外强调
-                badge = track.badges[i] if (track.master and i < len(track.badges)) else ""
-                if badge:
-                    fb = QFont("Consolas", 7)
-                    fb.setBold(True)
-                    p.setFont(fb)
-                    tw = p.fontMetrics().horizontalAdvance(badge) + 7
-                    if x2c - x1c >= tw + 4:
-                        bh = min(12, max(9, bottom - top - 6))
-                        by = top + 2
-                        p.setPen(Qt.PenStyle.NoPen)
-                        p.setBrush(QColor("#dbe7f5"))
-                        p.drawRoundedRect(QRectF(x1c + 2, by, tw, bh), 3, 3)
-                        p.setPen(QColor("#12161b"))
-                        p.drawText(QRectF(x1c + 2, by, tw, bh),
-                                   Qt.AlignmentFlag.AlignCenter, badge)
-
         # 码流丢帧：大缺口铺紫区，零散的一两帧只在轨道下缘点一道刻度。
         if track.marks:
             cols: dict[int, int] = {}
@@ -898,12 +982,36 @@ class TimelineWidget(QWidget):
 
         if active:
             self._paint_marks(p, top, bottom)
-        elif self.mark_in is not None or self.mark_out is not None:
-            # 其他轨道上也打两条淡竖线，方便看同一区间在四路上的位置
-            p.setPen(QPen(QColor(255, 176, 32, 130), 1, Qt.PenStyle.DashLine))
-            for v in (self.mark_in, self.mark_out):
-                if v is not None:
-                    p.drawLine(self._x(v), top + 1, self._x(v), bottom)
+        self._paint_task_badges(p, track, top, bottom)
+
+    def _paint_task_badges(self, p: QPainter, track: TimelineTrack,
+                           top: int, bottom: int) -> None:
+        """编号最后绘制，保证窄段和跳变标签重叠时仍能看清。"""
+        if not track.segments or not track.badges:
+            return
+        old_font = p.font()
+        font = QFont("Consolas", 7)
+        font.setBold(True)
+        p.setFont(font)
+        for i, seg in enumerate(track.segments):
+            badge = track.badges[i] if i < len(track.badges) else ""
+            if not badge or not self._in_view(seg.start, seg.end):
+                continue
+            width = p.fontMetrics().horizontalAdvance(badge) + 8
+            x = self._x(seg.start)
+            lx = min(max(self._left() + self.PAD, x),
+                     max(self._left() + self.PAD, self.width() - self.PAD - width))
+            lane = i % max(1, int((bottom - top - 2) // 12))
+            ly = top + 2 + lane * 11
+            if ly + 11 > bottom:
+                ly = top + 2
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#f0f5fb"))
+            p.drawRoundedRect(QRectF(lx, ly, width, 11), 3, 3)
+            p.setPen(QColor("#12161b"))
+            p.drawText(QRectF(lx, ly, width, 11),
+                       Qt.AlignmentFlag.AlignCenter, badge)
+        p.setFont(old_font)
 
     def _paint_marks(self, p: QPainter, top: int, bottom: int) -> None:
         """当前轨道的起止标记：区间淡黄底 + 两条实线 + 「起」「止」方块。"""
@@ -949,6 +1057,15 @@ class TimelineWidget(QWidget):
 
     def _tick_label(self, t: float, span: float) -> str:
         """放大到几十秒时 mm:ss 会重复，改用带小数的秒。"""
+        epoch = self._axis_osd_epoch(t)
+        if epoch is not None:
+            try:
+                moment = _dt.datetime.fromtimestamp(epoch)
+                if span < 20:
+                    return moment.strftime("%H:%M:%S.%f")[:-4]
+                return moment.strftime("%H:%M:%S")
+            except (OverflowError, OSError, ValueError):
+                pass
         if span < 20:
             return f"{t:.1f}s"
         return format_tc_short(t) if span >= 60 else f"{t:.1f}s"
@@ -983,7 +1100,14 @@ class TimelineWidget(QWidget):
         px = self._x(self.playhead)
         p.setPen(QPen(QColor("#3d8bfd"), 2))
         p.drawLine(px, top - 8, px, bottom + 2)
-        label = format_tc(self.playhead)
+        epoch = self._axis_osd_epoch(self.playhead)
+        if epoch is not None:
+            try:
+                label = _dt.datetime.fromtimestamp(epoch).strftime("%H:%M:%S")
+            except (OverflowError, OSError, ValueError):
+                label = format_tc(self.playhead)
+        else:
+            label = format_tc(self.playhead)
         p.setFont(QFont("Consolas", 8))
         tw = p.fontMetrics().horizontalAdvance(label) + 10
         lx = min(max(self._left() + self.PAD, px - tw // 2), w - tw - self.PAD)
@@ -1039,9 +1163,10 @@ class TimelineWidget(QWidget):
         seg = self.segment_at(x, row)
         if seg is not None:
             item = self.segments[seg]
-            self.set_selected_segment(seg)
+            global_seg = self._global_segment_index(seg)
+            self.set_selected_segment(global_seg)
             self.zoom_to(item.start, item.end)
-            self.segmentClicked.emit(seg)
+            self.segmentClicked.emit(global_seg)
             event.accept()
             return
         if self.zoomed():
@@ -1063,8 +1188,9 @@ class TimelineWidget(QWidget):
         if event.button() == Qt.MouseButton.RightButton:
             seg = self.segment_at(x, row)
             if seg is not None:
-                self.set_selected_segment(seg)
-                self.segmentMenuRequested.emit(seg)
+                global_seg = self._global_segment_index(seg)
+                self.set_selected_segment(global_seg)
+                self.segmentMenuRequested.emit(global_seg)
             return
         if event.button() != Qt.MouseButton.LeftButton:
             return
@@ -1085,8 +1211,9 @@ class TimelineWidget(QWidget):
         # 点段块＝选中这一段（不移动播放头，免得一跳就把标好的位置冲掉）
         seg = self.segment_at(x, row)
         if seg is not None:
-            self.set_selected_segment(seg)
-            self.segmentClicked.emit(seg)
+            global_seg = self._global_segment_index(seg)
+            self.set_selected_segment(global_seg)
+            self.segmentClicked.emit(global_seg)
             return
         self.sel_segment = None
         self.update()
@@ -1139,11 +1266,11 @@ class TimelineWidget(QWidget):
             self.markMoved.emit(self._drag, t)
             return
         if self._scrub:
-            # 拖着播放头走：播放头和徽标立刻动（不卡），真正 seek 限流 160ms 一条
+            # 拖着播放头走：播放头和徽标立刻动，真正 seek 限流 90ms 一条
             t = self._t(x)
             self.playhead = t
             now = time.monotonic() * 1000.0
-            if now - self._last_scrub_ms >= 160.0:
+            if now - self._last_scrub_ms >= 90.0:
                 self._last_scrub_ms = now
                 self.seekRequested.emit(t)
             self.update()
@@ -1175,8 +1302,9 @@ class TimelineWidget(QWidget):
         seg = self.segment_at(x, row)
         if seg is not None and row in (None, self.active):
             item = self.segments[seg]
+            global_seg = self._global_segment_index(seg)
             self._set_tip(
-                f"{prefix}第 {seg + 1} 段　{format_tc(item.start)} → {format_tc(item.end)}"
+                f"{prefix}第 {global_seg + 1} 段　{format_tc(item.start)} → {format_tc(item.end)}"
                 f"（{item.dur:.2f}s）\n点击选中这一段，按 Delete 从任务里撤掉；右键也有菜单")
             return
         self._set_tip("")                      # 悬停位置：时间直接画在徽标里，不再弹 tooltip
@@ -1190,6 +1318,14 @@ class TimelineWidget(QWidget):
 
     def _badge_text(self, t: float) -> tuple[str, str]:
         """悬停/拖动位置的两行时间：视频时间精确到 0.1s，画面内置时间到秒。"""
+        epoch = self._axis_osd_epoch(t)
+        if epoch is not None:
+            line1 = f"主轨 {format_tc_short(t)}.{int(t * 10) % 10}"
+            try:
+                line2 = _dt.datetime.fromtimestamp(epoch).strftime("画面 %H:%M:%S")
+            except (OverflowError, OSError, ValueError):
+                line2 = ""
+            return line1, line2
         line1 = f"视频 {format_tc_short(t)}.{int(t * 10) % 10}"
         line2 = ""
         if self._clock is not None and getattr(self._clock, "ok", False):
@@ -1333,6 +1469,12 @@ class PreviewPane(QWidget):
                     pass
                 self.cap = None
 
+    def stop(self) -> None:
+        self._timer.stop()
+        self._pending = None
+        self.path = ""
+        self.close_capture()
+
     def seek(self, seconds: float) -> None:
         if not self.path:
             return
@@ -1399,6 +1541,27 @@ class PreviewPane(QWidget):
         self.image_label.setText(f"无法预览 {format_tc(seconds)}")
 
 
+class _FrameStepTask(QRunnable):
+    def __init__(self, token: int, path: str, pos: float, steps: int, fps: float,
+                 height: int, cancel: threading.Event):
+        super().__init__()
+        self.token = token
+        self.args = (path, pos, steps, fps, height, cancel)
+        self.steps = steps
+        self.signals = _FrameStepSignals()
+
+    def run(self) -> None:
+        try:
+            window = load_frame_window(*self.args)
+        except Exception:
+            window = None
+        self.signals.ready.emit(self.token, self.steps, window)
+
+
+class _FrameStepSignals(QObject):
+    ready = pyqtSignal(int, int, object)
+
+
 class VideoPlayer(QWidget):
     """真播放器：QMediaPlayer + QVideoWidget，带进度、倍速、音量。
     无可用多媒体后端时自动降级为 cv2 静帧预览，界面不崩。"""
@@ -1418,9 +1581,24 @@ class VideoPlayer(QWidget):
         self.rotation = 0
         self.clock = None                     # ClockAnchor：进度条悬停时显示内置时间
         self._dragging = False
+        self._resume_after_drag = False
+        self._drag_target_ms = 0
         self._want_first = False
         self._degraded = False
+        self._ignore_positions = False         # 换片/seek 时屏蔽中间的 0 位置回调
+        self._fps = 25.0
         self._start_at = 0.0                  # 打开后要落到的位置（切轨道时保持进度）
+        self._frame_mode = False
+        self._frame_pos = 0.0
+        self._rendered_pos: float | None = None
+        self._frame_window: FrameWindow | None = None
+        self._frame_shown = False
+        self._frame_pending = 0
+        self._frame_token = 0
+        self._frame_cancel: threading.Event | None = None
+        self._frame_repeat = False
+        self._deferred_proxy = ""
+        self._play_when_loaded = False
         # seek 合并：110ms 内的连续 seek（快进键连点）只解最后一次，
         # 长视频每次 seek 都要从关键帧解到目标帧，连点会叠加成解码风暴
         self._pending_seek: float | None = None
@@ -1428,6 +1606,16 @@ class VideoPlayer(QWidget):
         self._seek_timer.setSingleShot(True)
         self._seek_timer.setInterval(110)
         self._seek_timer.timeout.connect(self._flush_seek)
+        self._drag_seek_timer = QTimer(self)
+        self._drag_seek_timer.setSingleShot(True)
+        self._drag_seek_timer.setInterval(45)
+        self._drag_seek_timer.timeout.connect(self._flush_drag_seek)
+        self._seek_inflight = False
+        self._seek_inflight_target = 0
+        self._seek_ack_timer = QTimer(self)
+        self._seek_ack_timer.setSingleShot(True)
+        self._seek_ack_timer.setInterval(220)
+        self._seek_ack_timer.timeout.connect(self._seek_ack_timeout)
 
         self.fallback = PreviewPane(self)
         self.stack = QStackedWidget(self)
@@ -1442,6 +1630,11 @@ class VideoPlayer(QWidget):
         else:
             self.video = None
         self.stack.addWidget(self.fallback)
+        self._frame_view = QLabel()
+        self._frame_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._frame_view.setStyleSheet("background:#000000")
+        self._frame_view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.stack.addWidget(self._frame_view)
         self.stack.setCurrentWidget(self.fallback if not HAS_MM else self.video)
 
         # ---- 控制条
@@ -1521,6 +1714,7 @@ class VideoPlayer(QWidget):
             self.audio.setVolume(0.8)
             self.player.setAudioOutput(self.audio)
             self.player.setVideoOutput(self.video)
+            self.video.videoSink().videoFrameChanged.connect(self._on_rendered_frame)
             self.player.positionChanged.connect(self._on_pos)
             self.player.durationChanged.connect(self._on_dur)
             self.player.playbackStateChanged.connect(self._on_state)
@@ -1561,11 +1755,15 @@ class VideoPlayer(QWidget):
         src_height：源画面上限高度。选了低画质且源比目标高时，改为播代理；
         代理还没转好就先播原片，同时请主窗口后台转，转好再无缝切过去。
         """
+        # stop() 可能先回调 position=0；从这一刻起屏蔽中间位置，
+        # 等新视频真正到 start 后再让时间轴跟随，避免切轨时来回跳。
+        self._ignore_positions = True
         self.stop()
         self.path = path
         self.rotation = rotation
+        self._fps = max(1.0, float(fps or 25.0))
         self._start_at = max(0.0, float(start or 0.0))
-        self.fallback.open(path, fps, rotation, start=self._start_at)
+        self._degraded = self.player is None
         self.play_path = path
         want = self.quality_height()
         if want and (src_height <= 0 or src_height > want):
@@ -1575,8 +1773,10 @@ class VideoPlayer(QWidget):
             else:
                 self.proxyRequested.emit(path, want)
         if self.player is None:
+            self.fallback.open(path, self._fps, rotation, start=self._start_at)
             self.lbl_time.setText(f"{format_tc(self._start_at)} / 00:00:00")
             return
+        self._set_transport_enabled(True)
         self._want_first = True
         self.stack.setCurrentWidget(self.video)
         self.player.setSource(QUrl.fromLocalFile(os.path.abspath(self.play_path)))
@@ -1584,6 +1784,13 @@ class VideoPlayer(QWidget):
         self.lbl_time.setText("加载中…")
 
     def stop(self) -> None:
+        self._leave_frame_mode()
+        self._frame_window = None
+        self._deferred_proxy = ""
+        self._want_first = False
+        self._play_when_loaded = False
+        self._rendered_pos = None
+        self.fallback.stop()
         self._pending_seek = None
         self._seek_timer.stop()
         if self.player is not None:
@@ -1599,26 +1806,64 @@ class VideoPlayer(QWidget):
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
         else:
-            self.player.play()
+            self.play()
 
     def play(self) -> None:
         """继续播放（切代理后保持原播放状态用）。"""
-        if self.player is not None:
+        if self.player is None or self._degraded:
+            return
+        was_stepping = self._frame_mode
+        pos = self.current_seconds()
+        self._leave_frame_mode()
+        if self._deferred_proxy:
+            self.play_path, self._deferred_proxy = self._deferred_proxy, ""
+            self._start_at = pos
+            self._ignore_positions = True
+            self._want_first = True
+            self._play_when_loaded = True
+            self.player.setSource(QUrl.fromLocalFile(os.path.abspath(self.play_path)))
+            return
+        if was_stepping:
+            self.seek(pos, immediate=True)
+        if self._want_first:
+            self._play_when_loaded = True
+        else:
             self.player.play()
+
+    def defer_proxy(self, path: str) -> bool:
+        """逐帧时推迟切换代理，恢复播放时再使用。"""
+        if not self._frame_mode:
+            return False
+        self._deferred_proxy = path
+        return True
 
     def is_playing(self) -> bool:
         return (self.player is not None and self.player.playbackState()
                 == QMediaPlayer.PlaybackState.PlayingState)
 
-    def seek(self, seconds: float) -> None:
+    def seek(self, seconds: float, immediate: bool = False) -> None:
         if not self.path:
             return
+        self._leave_frame_mode()
+        self._rendered_pos = None
         if self._degraded:
-            self.fallback.seek(seconds)
+            self._start_at = max(0.0, float(seconds))
+            if self.fallback.path:
+                self.fallback.seek(seconds)
+            else:
+                self.fallback.open(self.path, self._fps, self.rotation, start=self._start_at)
             self.lbl_time.setText(format_tc(seconds))
             return
-        self._pending_seek = max(0.0, float(seconds))
-        self._seek_timer.start()
+        self._start_at = max(0.0, float(seconds))
+        self._ignore_positions = True
+        if immediate:
+            self._pending_seek = None
+            self._seek_timer.stop()
+            if self.player is not None:
+                self.player.setPosition(int(self._start_at * 1000))
+        else:
+            self._pending_seek = self._start_at
+            self._seek_timer.start()
 
     def _flush_seek(self) -> None:
         """把合并后的最终 seek 位置交给播放器。"""
@@ -1632,30 +1877,142 @@ class VideoPlayer(QWidget):
             return
         # 连点快进键时以已累计的待跳位置为基准，别从原地反复 +5s
         base = (self._pending_seek if self._pending_seek is not None
-                else self.player.position() / 1000.0)
+                else self.current_seconds())
         pos = base + delta
         self.seek(max(0.0, min(pos, self.player.duration() / 1000.0)))
 
     def current_seconds(self) -> float:
-        if self.player is None:
-            return 0.0
+        if self._frame_mode:
+            return self._frame_pos
+        if self._degraded or self.player is None:
+            return self._start_at
         return self.player.position() / 1000.0
+
+    def _on_rendered_frame(self, frame) -> None:
+        if frame.isValid() and frame.startTime() >= 0:
+            self._rendered_pos = frame.startTime() / 1_000_000.0
+
+    def step_frame(self, steps: int, *, repeat: bool = False) -> None:
+        if not self.path or not steps:
+            return
+        if not self._frame_mode:
+            pos = self._pending_seek if self._pending_seek is not None else self.current_seconds()
+            if self._want_first:
+                pos = self._start_at
+            rendered = self._rendered_pos
+            if not self._ignore_positions and rendered is not None and abs(rendered - pos) <= 0.25:
+                pos = rendered
+            self._frame_pos = max(0.0, pos)
+            self._frame_mode = True
+            self._frame_shown = False
+            self._pending_seek = None
+            self._seek_timer.stop()
+            self._play_when_loaded = False
+            if self.player is not None:
+                self.player.pause()
+        if repeat and self._frame_cancel is not None:
+            return
+        self._frame_pending += steps
+        self._dispatch_frame_step(repeat=repeat)
+
+    def _dispatch_frame_step(self, *, repeat: bool = False) -> None:
+        if not self._frame_mode or not self._frame_pending or self._frame_cancel is not None:
+            return
+        steps, self._frame_pending = self._frame_pending, 0
+        window = self._frame_window
+        if window is not None:
+            idx = window.target(self._frame_pos, steps)
+            if idx is not None:
+                self._show_frame(window, idx)
+                return
+        self._frame_cancel = threading.Event()
+        self._frame_repeat = repeat
+        height = 360 if 0 < self.quality_height() <= 540 else 540
+        task = _FrameStepTask(self._frame_token, self.path, self._frame_pos, steps,
+                              self._fps, height, self._frame_cancel)
+        task.signals.ready.connect(self._on_frame_step)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_frame_step(self, token: int, steps: int, window: FrameWindow | None) -> None:
+        self._frame_cancel = None
+        self._frame_repeat = False
+        if self._frame_mode and token == self._frame_token:
+            idx = window.target(self._frame_pos, steps) if window is not None else None
+            if idx is not None:
+                self._frame_window = window
+                self._show_frame(window, idx)
+            else:
+                self.lbl_time.setText(f"无法定位原片帧 · {format_tc(self._frame_pos)}")
+        self._dispatch_frame_step()
+
+    def _show_frame(self, window: FrameWindow, idx: int) -> None:
+        pos = window.pts[idx]
+        if self._frame_shown and pos == self._frame_pos:
+            return
+        img = QImage.fromData(window.images[idx], "PNG")
+        if img.isNull():
+            return
+        self.stack.setCurrentWidget(self._frame_view)
+        self._frame_view.setPixmap(QPixmap.fromImage(img).scaled(
+            self._frame_view.size(), Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation))
+        self._frame_pos = pos
+        self._frame_shown = True
+        self.slider.setValue(round(pos * 1000))
+        self.lbl_time.setText(self._hover_text(pos, precise=True))
+        self.positionChanged.emit(pos)
+
+    def stop_frame_repeat(self) -> None:
+        if self._frame_repeat and self._frame_cancel is not None:
+            self._frame_token += 1
+            self._frame_cancel.set()
+
+    def _leave_frame_mode(self) -> None:
+        if not self._frame_mode:
+            return
+        self._frame_mode = False
+        self._frame_pending = 0
+        self._frame_token += 1
+        if self._frame_cancel is not None:
+            self._frame_cancel.set()
+        self._frame_view.clear()
+        self.stack.setCurrentWidget(self.fallback if self._degraded else self.video)
 
     # ------------------------------------------------------------ 播放器回调
     def _on_pos(self, ms: int) -> None:
+        if self._frame_mode:
+            return
+        seconds = ms / 1000.0
+        if self._seek_inflight:
+            tolerance = max(0.15, 2.5 / self._fps)
+            if abs(ms - self._seek_inflight_target) / 1000.0 <= tolerance:
+                self._seek_inflight = False
+                self._seek_ack_timer.stop()
+                if (self._dragging
+                        and self._drag_target_ms != self._seek_inflight_target):
+                    self._drag_seek_timer.start()
+        if self._ignore_positions:
+            tolerance = max(0.15, 2.5 / self._fps)
+            if abs(seconds - self._start_at) > tolerance:
+                total = self.player.duration() or 0
+                self.lbl_time.setText(
+                    f"{format_tc(seconds)} / {format_tc(total / 1000.0)}")
+                return
+            self._ignore_positions = False
         if not self._dragging:
             self.slider.setValue(ms)
-            self.positionChanged.emit(ms / 1000.0)
+            self.positionChanged.emit(seconds)
         total = self.player.duration() or 0
-        self.lbl_time.setText(f"{format_tc(ms / 1000.0)} / {format_tc(total / 1000.0)}")
+        self.lbl_time.setText(f"{format_tc(seconds)} / {format_tc(total / 1000.0)}")
 
     def _on_dur(self, ms: int) -> None:
         self.slider.setRange(0, max(0, ms))
         self.slider.set_duration(ms / 1000.0)
         if ms > 0:
             self.durationChanged.emit(ms / 1000.0)
-            self.lbl_time.setText(
-                f"{format_tc(self.player.position() / 1000.0)} / {format_tc(ms / 1000.0)}")
+            if not self._frame_mode:
+                self.lbl_time.setText(
+                    f"{format_tc(self.player.position() / 1000.0)} / {format_tc(ms / 1000.0)}")
 
     def _on_state(self, state) -> None:
         playing = state == QMediaPlayer.PlaybackState.PlayingState
@@ -1671,7 +2028,11 @@ class VideoPlayer(QWidget):
             self._want_first = False
             # 解出目标位置那一帧用于显示（切轨道时停在原进度，不退回片头），不自动播放
             self.player.setPosition(int(self._start_at * 1000))
-            self.player.pause()
+            if self._play_when_loaded:
+                self._play_when_loaded = False
+                self.player.play()
+            else:
+                self.player.pause()
 
     def _on_error(self, error, message: str) -> None:
         if error == QMediaPlayer.Error.NoError:
@@ -1679,23 +2040,56 @@ class VideoPlayer(QWidget):
         self._degrade(message or "播放器不可用，已切换静帧预览")
 
     def _degrade(self, message: str) -> None:
+        if self._degraded:
+            return
+        self._start_at = self.current_seconds() or self._start_at
         self._degraded = True
-        self.stack.setCurrentWidget(self.fallback)
-        # 刚打开就降级时播放器还没给过位置，退回 _start_at（切轨道保持进度）
-        self.fallback.seek(self.current_seconds() or self._start_at)
+        if not self._frame_mode:
+            self.stack.setCurrentWidget(self.fallback)
+            if self.path:
+                self.fallback.open(self.path, self._fps, self.rotation, start=self._start_at)
         self.backendFailed.emit(message)
         self._disable_transport()
 
     def _disable_transport(self) -> None:
+        self._set_transport_enabled(False)
+
+    def _set_transport_enabled(self, enabled: bool) -> None:
         for w in (self.btn_play, self.btn_back, self.btn_fwd,
                   self.cmb_speed, self.sld_vol, self.slider):
-            w.setEnabled(False)
+            w.setEnabled(enabled)
 
     def _on_press(self) -> None:
+        self._leave_frame_mode()
+        self._rendered_pos = None
         self._dragging = True
+        self._resume_after_drag = self.is_playing()
+        if self._resume_after_drag and self.player is not None:
+            self.player.pause()
 
     def _on_move(self, value: int) -> None:
         self.lbl_time.setText(self._hover_text(value / 1000.0))
+        self._drag_target_ms = int(value)
+        if not self._drag_seek_timer.isActive():
+            self._drag_seek_timer.start()
+
+    def _flush_drag_seek(self) -> None:
+        """拖动期间以约 20fps 的节流频率更新真实画面，而不是等松手才跳。"""
+        if not self._dragging or self.player is None:
+            return
+        if self._seek_inflight:
+            return
+        self._start_at = max(0.0, self._drag_target_ms / 1000.0)
+        self._ignore_positions = True
+        self._seek_inflight = True
+        self._seek_inflight_target = self._drag_target_ms
+        self._seek_ack_timer.start()
+        self.player.setPosition(self._drag_target_ms)
+
+    def _seek_ack_timeout(self) -> None:
+        self._seek_inflight = False
+        if self._dragging and self._drag_target_ms != self._seek_inflight_target:
+            self._drag_seek_timer.start()
 
     def _on_hover(self, seconds) -> None:
         """悬停/拖动进度条：时间标签直接报出落点（视频时间 0.1s + 内置时间到秒）。"""
@@ -1705,13 +2099,19 @@ class VideoPlayer(QWidget):
             return
         self.lbl_time.setText(self._hover_text(seconds))
 
-    def _hover_text(self, seconds: float) -> str:
-        text = f"视频 {format_tc_short(max(0.0, seconds))}.{int(max(0.0, seconds) * 10) % 10}"
+    def _hover_text(self, seconds: float, *, precise: bool = False) -> str:
+        seconds = max(0.0, seconds)
+        time_text = (format_tc(seconds) if precise
+                     else f"{format_tc_short(seconds)}.{int(seconds * 10) % 10}")
+        text = f"视频 {time_text}"
         if self.clock is not None and getattr(self.clock, "ok", False):
             text += f"｜画面 {self.clock.osd_text_at(seconds, with_date=False)}"
         return text
 
     def _reset_time_label(self) -> None:
+        if self._frame_mode and self._frame_shown:
+            self.lbl_time.setText(self._hover_text(self._frame_pos, precise=True))
+            return
         if self.player is None:
             self.lbl_time.setText("00:00:00 / 00:00:00")
             return
@@ -1721,8 +2121,16 @@ class VideoPlayer(QWidget):
 
     def _on_release(self) -> None:
         self._dragging = False
+        self._drag_seek_timer.stop()
+        self._seek_ack_timer.stop()
+        self._seek_inflight = False
         if self.player is not None:
+            self._start_at = max(0.0, self.slider.value() / 1000.0)
+            self._ignore_positions = True
             self.player.setPosition(self.slider.value())
+            if self._resume_after_drag:
+                self.player.play()
+        self._resume_after_drag = False
         self._reset_time_label()
 
     def _on_speed(self) -> None:

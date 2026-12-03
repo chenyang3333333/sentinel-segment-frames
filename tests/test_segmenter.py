@@ -1,0 +1,125 @@
+"""中间分段不重复执行 faststart 写入的回归。"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from fractions import Fraction
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from src.config import Settings                                  # noqa: E402
+from src.planner import Segment                                  # noqa: E402
+from src.probe import MediaInfo                                  # noqa: E402
+from src.segmenter import (benchmark_auto_encoder, build_copy_cmd,  # noqa: E402
+                           build_encode_cmd, run_segment)
+from unittest import mock  # noqa: E402
+
+
+class SegmentCommandTest(unittest.TestCase):
+    def setUp(self):
+        self.info = MediaInfo(
+            path="input.mp4", duration=60.0, start_time=0.0,
+            fps=Fraction(25, 1), width=1920, height=1080,
+            vcodec="h264", acodec="aac", pix_fmt="yuv420p",
+            time_base=Fraction(1, 25), nb_frames=1500, rotation=0,
+            has_audio=True, format_name="mov,mp4", size=1)
+        self.seg = Segment(
+            idx=1, start=10.0, end=20.0, target_start=10.0,
+            target_end=20.0, frames=250, ts_offset=10.0, ts_end=20.0)
+
+    def test_intermediate_segments_skip_faststart(self):
+        for cmd in (
+                build_copy_cmd(self.info, self.seg, "out.mp4", "mp4"),
+                build_encode_cmd(self.info, self.seg, "out.mp4", "mp4", Settings())):
+            self.assertNotIn("+faststart", cmd)
+
+    def test_mp4_output_uses_fixed_90khz_timescale(self):
+        cmd = build_encode_cmd(
+            self.info, self.seg, "out.mp4", "mp4", Settings())
+        self.assertEqual(cmd[cmd.index("-video_track_timescale") + 1], "90000")
+
+    def test_hardware_encoder_is_optional_and_keeps_frame_limit(self):
+        settings = replace(Settings(), hardware_encoder="h264_nvenc", crf=21)
+        cmd = build_encode_cmd(
+            self.info, self.seg, "out.mp4", "mp4", settings)
+        self.assertEqual(cmd[cmd.index("-c:v") + 1], "h264_nvenc")
+        self.assertEqual(cmd[cmd.index("-frames:v") + 1], "250")
+        self.assertEqual(cmd[cmd.index("-t") + 1], "10.000000")
+        self.assertIn("-cq", cmd)
+        self.assertNotIn("libx264", cmd)
+
+    def test_encode_rewrites_frame_order_timestamps_without_cfr_resampling(self):
+        info = replace(self.info, fps=Fraction(48645000, 1622389))
+        cmd = build_encode_cmd(
+            info, self.seg, "out.mp4", "mp4",
+            replace(Settings(), hardware_encoder="h264_mf"))
+        self.assertEqual(
+            cmd[cmd.index("-vf") + 1],
+            "settb=AVTB,setpts=N*1622389/(48645000*TB)")
+        self.assertEqual(cmd[cmd.index("-fps_mode") + 1], "passthrough")
+        self.assertNotIn("-r", cmd)
+
+    def test_hardware_failure_falls_back_to_cpu(self):
+        settings = replace(
+            Settings(), hardware_encoder="h264_mf", precision_mode="encode")
+        calls = []
+
+        def fake_ffmpeg(args, **_kwargs):
+            codec = args[args.index("-c:v") + 1]
+            calls.append(codec)
+            if codec != "libx264":
+                return 1, "hardware unavailable"
+            with open(args[-1], "wb") as f:
+                f.write(b"ok")
+            return 0, ""
+
+        with mock.patch("src.segmenter.run_ffmpeg", fake_ffmpeg):
+            rc, _err = run_segment(
+                self.info, self.seg, os.path.join(
+                    tempfile.gettempdir(), "sentinel_seg_test.mp4"),
+                "mp4", settings)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["h264_mf", "libx264"])
+
+    def test_auto_encoder_benchmarks_once_and_persists_fastest(self):
+        settings = replace(
+            Settings(), hardware_encoder="auto", auto_encoder_choice="")
+        clocks = iter([0.0, 3.0, 3.0, 3.5, 3.5, 4.2,
+                       4.2, 4.8, 4.8, 5.0])
+
+        def fake_ffmpeg(args, **_kwargs):
+            with open(args[-1], "wb") as f:
+                f.write(b"video")
+            return 0, ""
+
+        with mock.patch("src.segmenter.run_ffmpeg", side_effect=fake_ffmpeg), \
+                mock.patch("src.segmenter.probe_media",
+                           return_value=SimpleNamespace(duration=2.0)), \
+                mock.patch("src.segmenter.time.monotonic",
+                           side_effect=lambda: next(clocks)), \
+                mock.patch("src.segmenter._encoder_signature",
+                           return_value="sig"), \
+                mock.patch("src.segmenter._quality_ssim",
+                           return_value=0.99), \
+                mock.patch("src.segmenter.save_settings"):
+            choice = benchmark_auto_encoder(settings)
+        self.assertEqual(choice, "h264_mf")
+        self.assertEqual(settings.auto_encoder_choice, "h264_mf")
+
+    def test_saved_auto_encoder_is_reused_without_rebenchmark(self):
+        settings = replace(
+            Settings(), hardware_encoder="auto",
+            auto_encoder_choice="h264_mf", auto_encoder_signature="sig")
+        with mock.patch("src.segmenter._encoder_signature",
+                        return_value="sig"), \
+                mock.patch("src.segmenter.run_ffmpeg") as ffmpeg:
+            self.assertEqual(benchmark_auto_encoder(settings), "h264_mf")
+        ffmpeg.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

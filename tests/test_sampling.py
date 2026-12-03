@@ -9,8 +9,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import unittest  # noqa: E402
 
 from src import sampling  # noqa: E402
+from src.config import Settings  # noqa: E402
 
 FPS = 25.0
+
+
+class DefaultsTest(unittest.TestCase):
+    def test_frames_default_to_one_second_and_keep_first(self):
+        s = Settings()
+        self.assertEqual(s.frame_interval, 1.0)
+        self.assertFalse(s.skip_first_frame)
 
 
 def old_interval_count(frames: int, interval: float, fps: float) -> int:

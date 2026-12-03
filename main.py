@@ -13,14 +13,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # 必须在 QApplication 创建前设置。
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
-from PyQt6.QtCore import QSharedMemory, Qt  # noqa: E402
-from PyQt6.QtGui import QFont  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
-
-from src.paths import APP_NAME, TOOL_VERSION, allow_run, logs_dir  # noqa: E402
+from src.paths import APP_NAME, TOOL_VERSION, allow_run, app_dir, logs_dir, resource_dir  # noqa: E402
 
 
 def _install_excepthook() -> None:
+    from PyQt6.QtWidgets import QMessageBox
+
     def hook(exc_type, exc, tb):
         text = "".join(traceback.format_exception(exc_type, exc, tb))
         try:
@@ -38,8 +36,18 @@ def _install_excepthook() -> None:
 
 
 def _selftest() -> int:
-    """--selftest：把运行环境写进 logs\\selftest.txt，用于分发版排障。"""
-    lines = [f"{APP_NAME} {TOOL_VERSION}", f"frozen={getattr(sys, 'frozen', False)}",
+    """--selftest：写入自检日志，存在失败项或无法写入时返回 1。"""
+    def emit_console(text: str) -> None:
+        if sys.stdout is None:
+            return
+        try:
+            print(text)
+        except Exception:  # noqa: BLE001
+            pass
+
+    frozen = getattr(sys, "frozen", False)
+    failed = False
+    lines = [f"{APP_NAME} {TOOL_VERSION}", f"frozen={frozen}",
              f"python={sys.version.split()[0]}", f"executable={sys.executable}"]
     for mod in ("PyQt6.QtCore", "PyQt6.QtMultimedia", "PyQt6.QtMultimediaWidgets",
                 "cv2", "numpy", "openpyxl", "rapidocr_onnxruntime", "onnxruntime"):
@@ -48,6 +56,7 @@ def _selftest() -> int:
             lines.append(f"{mod}=OK {getattr(m, '__version__', '')}")
         except Exception as exc:  # noqa: BLE001
             lines.append(f"{mod}=FAIL {exc}")
+            failed = True
     # 引擎初始化会加载三个 onnx 模型，能验证 models 是否被正确打进包
     try:
         from rapidocr_onnxruntime import RapidOCR
@@ -55,32 +64,43 @@ def _selftest() -> int:
         lines.append("rapidocr_engine=OK")
     except Exception as exc:  # noqa: BLE001
         lines.append(f"rapidocr_engine=FAIL {exc}")
+        failed = True
     try:
         from PyQt6.QtMultimedia import QMediaDevices
         names = [d.description() for d in QMediaDevices.audioOutputs()]
         lines.append("audio_outputs=" + (",".join(names) or "none"))
     except Exception as exc:  # noqa: BLE001
         lines.append(f"audio_devices=FAIL {exc}")
-    try:
-        from src.ffmpeg_bin import ffmpeg_path, ffmpeg_version, ffprobe_path
-        lines.append(f"ffmpeg={ffmpeg_path()}")
-        lines.append(f"ffprobe={ffprobe_path()}")
-        lines.append(f"version={ffmpeg_version()}")
-    except Exception as exc:  # noqa: BLE001
-        lines.append(f"ffmpeg=FAIL {exc}")
-    from src.paths import app_dir
+        failed = True
+    from src.ffmpeg_bin import ffmpeg_path, ffmpeg_version, ffprobe_path, ffprobe_version
+    bundled_dir = os.path.normcase(os.path.join(resource_dir(), "third_party", "ffmpeg"))
+    for name, locate, version, version_key in (
+            ("ffmpeg", ffmpeg_path, ffmpeg_version, "version"),
+            ("ffprobe", ffprobe_path, ffprobe_version, "ffprobe_version")):
+        try:
+            path = locate()
+            if frozen and os.path.normcase(os.path.dirname(path)) != bundled_dir:
+                raise FileNotFoundError(f"打包目录缺少 {name}，找到的外部路径为 {path}")
+            version_text = version()
+            lines.append(f"{name}={path}")
+            lines.append(f"{version_key}={version_text}")
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"{name}=FAIL {exc}")
+            failed = True
     lines.append(f"app_dir={app_dir()}")
+    lines.append(f"selftest={'FAIL' if failed else 'OK'}")
     text = "\n".join(lines)
     try:
         path = os.path.join(logs_dir(), "selftest.txt")
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
-        print(text)
-        print("written:", path)
+        emit_console(text)
+        emit_console(f"written: {path}")
     except Exception as exc:  # noqa: BLE001
-        print(text)
-        print("write failed:", exc)
-    return 0
+        emit_console(text)
+        emit_console(f"write failed: {exc}")
+        return 1
+    return int(failed)
 
 
 def main() -> int:
@@ -93,10 +113,13 @@ def main() -> int:
         from src.cli import main as cli_main
         return cli_main(sys.argv[1:])
 
-    _install_excepthook()
     # 界面模块按需导入：命令行模式下不加载 QtWidgets
-    from src.ui.main_window import MainWindow
+    from PyQt6.QtCore import QSharedMemory, Qt
+    from PyQt6.QtGui import QFont
+    from PyQt6.QtWidgets import QApplication, QMessageBox
 
+    _install_excepthook()
+    from src.ui.main_window import MainWindow
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)

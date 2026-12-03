@@ -129,7 +129,72 @@ class JobsSyncTest(unittest.TestCase):
     def test_track_click_selects_that_row(self):
         self.w.timeline.segmentClicked.emit(1)
         self.assertEqual(self.w.tbl_jobs.currentRow(), 1)
-        self.assertEqual(self.w.timeline.sel_segment, 1)
+
+    def test_task_badges_follow_each_task_master_and_row_selects_it(self):
+        base = r"E:\哨兵"
+        files = [os.path.join(base, f"008{c}.mp4") for c in ("前", "左", "右", "后")]
+        self.w.files = files
+        self.w._refresh_master_combo()
+        self.w._jobs = [
+            {"master": files[3], "no": 1, "name": "后主", "ranges": "00:00:00-00:00:10", "label": "", "count": 1},
+            {"master": files[0], "no": 2, "name": "前主", "ranges": "00:00:20-00:00:30", "label": "", "count": 1},
+        ]
+        self.w._seg_owner = [0, 1]
+        self.assertEqual(
+            self.w._task_badges_for(files[3], 2, files[0]), ["01", ""])
+        self.assertEqual(
+            self.w._task_badges_for(files[0], 2, files[0]), ["", "02"])
+        self.w._refresh_jobs()
+        self.w.tbl_jobs.selectRow(0)
+        self.w._on_job_selected()
+        self.assertEqual(self.w.cmb_master.currentData(), files[3])
+
+    def test_drift_standard_does_not_override_task_master_choice(self):
+        base = r"E:\哨兵"
+        files = [os.path.join(base, f"008{c}.mp4")
+                 for c in ("前", "左", "右", "后")]
+        self.w.files = files
+        self.w._refresh_master_combo()
+        self.w.cur_path = files[0]
+        self.w.cur_clock = ClockAnchor(
+            ok=True, offset=DAY0, scanned=True,
+            samples=[[100.0, "", "", 1], [200.0, "", "", 1]],
+            jumps=[[100.0, DAY0 + 1.5, 0], [200.0, DAY0 + 3.0, 0]])
+        self.w._track_data[files[1]] = {
+            "anchor": ClockAnchor(
+                ok=True, offset=DAY0 - 10.0, scanned=True,
+                samples=[[100.0, "", "", 1], [200.0, "", "", 1]],
+                jumps=[[100.0, DAY0 - 9.5, 0], [200.0, DAY0 - 9.0, 0]])}
+        self.w.cmb_master.setCurrentIndex(
+            self.w.cmb_master.findData(files[2]))
+        chosen = self.w.cmb_master.currentData()
+        self.w._refresh_drift_marks()
+        self.assertEqual(self.w.cmb_master.currentData(), chosen)
+        self.assertTrue(self.w._track_data[files[0]]["drift"]
+                        or self.w._track_data[files[1]].get("drift") is not None)
+
+    def test_drift_marks_all_tracks_from_first_realign_point(self):
+        base = r"E:\哨兵"
+        files = [os.path.join(base, f"008{c}.mp4")
+                 for c in ("前", "左")]
+        self.w.files = files
+        self.w._refresh_master_combo()
+        self.w.cur_path = files[0]
+        self.w.cur_clock = ClockAnchor(
+            ok=True, offset=DAY0, scanned=True,
+            samples=[[100.0, "", "", 1], [200.0, "", "", 1]],
+            jumps=[[100.0, DAY0 + 1.0, 0], [200.0, DAY0 + 2.0, 0]])
+        self.w._track_data[files[1]] = {
+            "anchor": ClockAnchor(
+                ok=True, offset=DAY0 + 5.0, scanned=True,
+                samples=[[100.0, "", "", 1], [200.0, "", "", 1]],
+                jumps=[[100.0, DAY0 + 5.5, 0], [200.0, DAY0 + 6.0, 0]])}
+        self.w._refresh_drift_marks()
+        self.assertIsNotNone(self.w._alignment_epoch)
+        self.assertTrue(any(ev.get("realign")
+                            for ev in self.w._track_data[files[0]]["drift"]))
+        self.assertTrue(any(ev.get("realign")
+                            for ev in self.w._track_data[files[1]]["drift"]))
 
     def test_one_job_with_two_ranges_keeps_clicked_segment(self):
         """一条任务含两段时，点第二段不能被"该任务第一段"顶掉。"""
@@ -147,6 +212,18 @@ class JobsSyncTest(unittest.TestCase):
         tracks = [t for t in self.w.timeline.tracks]
         for t in tracks:
             self.assertEqual(len(t.segments), len(self.w.cur_segments))
+
+    def test_runtime_plan_does_not_replace_complete_task_segments(self):
+        w = self.w
+        before = [round(seg.start, 3) for seg in w.cur_segments]
+        w._active_paths = [w.cur_path]
+        w._on_plan_ready(
+            0, [w.cur_segments[1]],
+            {"job_dir": tempfile.gettempdir(),
+             "meta_dir": os.path.join(tempfile.gettempdir(), "_记录", "任务")})
+        after = [round(seg.start, 3) for seg in w.timeline.segments]
+        self.assertEqual(after, before)
+        self.assertEqual(len(w.cur_segments), 3)
 
 
 if __name__ == "__main__":

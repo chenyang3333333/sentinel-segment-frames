@@ -9,7 +9,7 @@ import os
 import sys
 
 APP_NAME = "哨兵分段抽帧"
-TOOL_VERSION = "1.0.16"
+TOOL_VERSION = "1.0.41"
 
 _ALLOWED: set[str] = set()
 
@@ -33,6 +33,11 @@ def _ensure(path: str) -> str:
 
 def config_dir() -> str:
     return _ensure(os.path.join(app_dir(), "config"))
+
+
+def cache_dir() -> str:
+    """可再生成的缓存目录，不混入任务配置。"""
+    return _ensure(os.path.join(app_dir(), "cache"))
 
 
 def logs_dir() -> str:

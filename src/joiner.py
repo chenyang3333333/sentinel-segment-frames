@@ -1,0 +1,471 @@
+"""按画面内置时间排序并拼接多个视频片段。"""
+from __future__ import annotations
+
+import csv
+import os
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from typing import Callable
+
+from .clock import read_clock, read_clock_boundaries
+from .config import Settings, save_settings
+from .ffmpeg_bin import run_ffmpeg
+from .probe import MediaInfo, probe_media
+from .segmenter import encoder_candidates, encoder_codec_args
+
+
+@dataclass
+class JoinClip:
+    path: str
+    info: MediaInfo
+    start: float
+    end: float
+    trim: float = 0.0
+    duration: float = 0.0
+    gap_before: float = 0.0
+
+    @property
+    def usable(self) -> float:
+        return max(0.0, self.duration - self.trim)
+
+
+@dataclass
+class JoinPlan:
+    clips: list[JoinClip]
+    gaps: list[float]
+    width: int
+    height: int
+    fps: float
+    with_audio: bool
+
+    @property
+    def duration(self) -> float:
+        return sum(c.usable for c in self.clips)
+
+
+def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None,
+              probe: Callable[[str], MediaInfo] = probe_media,
+              clock: Callable | None = None,
+              boundaries: Callable | None = None,
+              max_workers: int = 4) -> JoinPlan:
+    """读取首尾 OSD，按起点排序；后段与前一时刻重叠的头部按主时间线裁掉。"""
+    clips: list[JoinClip] = []
+    total = max(1, len(paths))
+    infos: list[MediaInfo] = []
+    for i, path in enumerate(paths, 1):
+        if on_progress:
+            on_progress(f"读取视频信息 {i}/{total}：{os.path.basename(path)}")
+        info = probe(path)
+        infos.append(info)
+
+    if clock is not None:
+        # 单元测试和旧调用可注入完整 anchor 读取函数。
+        for i, info in enumerate(infos, 1):
+            if on_progress:
+                on_progress(
+                    f"读取内置时间 {i}/{total}：{os.path.basename(info.path)}")
+            anchor = clock(info.path, info.duration)
+            if not getattr(anchor, "ok", False):
+                raise RuntimeError(
+                    f"{os.path.basename(info.path)} 读不到画面内置时间："
+                    f"{getattr(anchor, 'message', '')}")
+            start = anchor.osd_epoch_at(0.0)
+            end = anchor.osd_epoch_at(max(0.0, info.duration))
+            clips.append(JoinClip(
+                info.path, info, start, max(start, end), duration=info.duration))
+    else:
+        boundary_reader = boundaries or read_clock_boundaries
+
+        def _one(info: MediaInfo) -> JoinClip:
+            start, end, error = boundary_reader(info.path, info.duration)
+            if error:
+                # 只有首尾读取异常的单条素材才回退完整时钟扫描。
+                anchor = read_clock(info.path, info.duration)
+                if not getattr(anchor, "ok", False):
+                    raise RuntimeError(
+                        f"{os.path.basename(info.path)} 读不到画面内置时间："
+                        f"{error}；完整扫描：{getattr(anchor, 'message', '')}")
+                start = anchor.osd_epoch_at(0.0)
+                end = anchor.osd_epoch_at(max(0.0, info.duration))
+            return JoinClip(
+                info.path, info, start, max(start, end), duration=info.duration)
+
+        workers = max(1, min(int(max_workers), len(infos)))
+        if workers == 1:
+            for i, info in enumerate(infos, 1):
+                clips.append(_one(info))
+                if on_progress:
+                    on_progress(f"读取首尾内置时间 {i}/{total}")
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(_one, info): info for info in infos}
+                done = 0
+                for future in as_completed(futures):
+                    clips.append(future.result())
+                    done += 1
+                    if on_progress:
+                        on_progress(f"读取首尾内置时间 {done}/{total}")
+
+    clips.sort(key=lambda c: (c.start, c.path))
+    if not clips:
+        raise RuntimeError("没有可拼接的视频")
+
+    base = clips[0].info
+    width, height = base.width, base.height
+    fps = base.fps_float or 25.0
+    cursor: float | None = None
+    gaps: list[float] = []
+    rounded: list[JoinClip] = []
+    frame = 1.0 / fps
+    for clip in clips:
+        if cursor is not None:
+            if clip.start > cursor + frame:
+                clip.gap_before = clip.start - cursor
+                gaps.append(clip.gap_before)
+            elif clip.start < cursor:
+                clip.trim = min(clip.duration, cursor - clip.start)
+        if clip.usable <= frame:
+            continue
+        rounded.append(clip)
+        cursor = max(cursor or clip.end, clip.end)
+    if not rounded:
+        raise RuntimeError("按内置时间裁掉重叠后没有可拼接内容")
+    with_audio = all(c.info.has_audio for c in rounded)
+    return JoinPlan(rounded, gaps, width, height, fps, with_audio)
+
+
+def build_join_cmd(plan: JoinPlan, out_path: str, *, preset: str = "medium",
+                   crf: int = 20, threads: int = 0,
+                   settings: Settings | None = None,
+                   encoder: str = "cpu") -> list[str]:
+    args: list[str] = []
+    for clip in plan.clips:
+        if clip.trim > 1e-6:
+            args += ["-ss", f"{clip.trim:.6f}"]
+        args += ["-t", f"{clip.usable:.6f}", "-i", clip.path]
+
+    parts: list[str] = []
+    labels: list[str] = []
+    for i, _clip in enumerate(plan.clips):
+        parts.append(
+            f"[{i}:v:0]fps={plan.fps:.6f},"
+            f"scale={plan.width}:{plan.height}:force_original_aspect_ratio=decrease,"
+            f"pad={plan.width}:{plan.height}:(ow-iw)/2:(oh-ih)/2,"
+            f"setsar=1,format=yuv420p[v{i}]")
+        labels.append(f"[v{i}]")
+        if plan.with_audio:
+            parts.append(
+                f"[{i}:a:0]aresample=44100,"
+                f"aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]")
+    if plan.with_audio:
+        pairs = "".join(f"[v{i}][a{i}]" for i in range(len(plan.clips)))
+        parts.append(pairs
+                     + f"concat=n={len(plan.clips)}:v=1:a=1[outv][outa]")
+        audio_args = ["-map", "[outa]", "-c:a", "aac", "-b:a", "128k"]
+    else:
+        parts.append("".join(labels) + f"concat=n={len(plan.clips)}:v=1:a=0[outv]")
+        audio_args = ["-an"]
+
+    codec_settings = settings or Settings(preset=preset, crf=crf)
+    args_out = [
+        *args, "-filter_complex", ";".join(parts),
+        "-map", "[outv]", *encoder_codec_args(encoder, codec_settings),
+    ]
+    if threads > 0 and encoder == "cpu":
+        args_out += ["-threads", str(threads)]
+    return [*args_out, "-pix_fmt", "yuv420p", *audio_args,
+            "-movflags", "+faststart", out_path]
+
+
+def _can_stream_copy(plan: JoinPlan, out_path: str) -> bool:
+    """仅在容器和视频流参数完全一致、且无需裁头时走快速拼接。"""
+    if not plan.clips or not out_path.lower().endswith(".mp4"):
+        return False
+    if any(c.trim > 1e-6 for c in plan.clips):
+        return False
+    first = plan.clips[0].info
+    fields = (
+        "format_name", "vcodec", "pix_fmt", "width", "height",
+        "fps", "time_base", "rotation",
+    )
+    if any(not hasattr(first, name) for name in fields):
+        return False
+    expected = (
+        first.format_name, first.vcodec, first.pix_fmt, first.width,
+        first.height, first.fps, first.time_base, first.rotation,
+    )
+    for clip in plan.clips[1:]:
+        info = clip.info
+        if any(not hasattr(info, name) for name in fields):
+            return False
+        actual = (
+            info.format_name, info.vcodec, info.pix_fmt, info.width,
+            info.height, info.fps, info.time_base, info.rotation,
+        )
+        if actual != expected:
+            return False
+    return True
+
+
+def _write_concat_list(plan: JoinPlan, path: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("ffconcat version 1.0\n")
+        for clip in plan.clips:
+            filename = os.path.abspath(clip.path).replace("\\", "/").replace("'", r"'\''")
+            f.write(f"file '{filename}'\n")
+            f.write(f"duration {clip.usable:.6f}\n")
+
+
+def build_streamcopy_join_cmd(plan: JoinPlan, list_path: str,
+                              out_path: str) -> list[str]:
+    """同参数片段只复制视频流，音频统一转 AAC 后封装为最终 MP4。"""
+    args = [
+        "-f", "concat", "-safe", "0", "-i", list_path,
+        "-map", "0:v:0",
+    ]
+    if plan.with_audio:
+        args += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k",
+                 "-ar", "44100", "-ac", "2"]
+    else:
+        args += ["-an"]
+    return [*args, "-c:v", "copy", "-movflags", "+faststart", out_path]
+
+
+def _same_video_params(plan: JoinPlan) -> bool:
+    if not plan.clips:
+        return False
+    first = plan.clips[0].info
+    # concat demuxer 能处理时间基/帧率差异，之后由统一 fps 滤镜归一化；
+    # 这里只要求解码参数一致，避免把 173 个输入重新塞回超长命令行。
+    fields = ("vcodec", "pix_fmt", "width", "height", "rotation")
+    if any(not hasattr(first, name) for name in fields):
+        return False
+    expected = tuple(getattr(first, name) for name in fields)
+    return all(
+        all(hasattr(clip.info, name) for name in fields)
+        and tuple(getattr(clip.info, name) for name in fields) == expected
+        for clip in plan.clips[1:])
+
+
+def _write_concat_cut_list(plan: JoinPlan, path: str) -> None:
+    """写带裁头的 concat 清单，避免把上百个输入文件塞进命令行。"""
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("ffconcat version 1.0\n")
+        for clip in plan.clips:
+            filename = os.path.abspath(clip.path).replace("\\", "/").replace("'", r"'\''")
+            f.write(f"file '{filename}'\n")
+            if clip.trim > 1e-6:
+                f.write(f"inpoint {clip.trim:.6f}\n")
+            f.write(f"outpoint {clip.trim + clip.usable:.6f}\n")
+            f.write(f"duration {clip.usable:.6f}\n")
+
+
+def build_concat_reencode_cmd(plan: JoinPlan, list_path: str,
+                              out_path: str, *, preset: str = "medium",
+                              crf: int = 20, threads: int = 0,
+                              settings: Settings | None = None,
+                              encoder: str = "cpu") -> list[str]:
+    """用 concat demuxer 读取长清单，再做统一规格重编码。"""
+    codec_settings = settings or Settings(preset=preset, crf=crf)
+    video_filter = (
+        "setpts=PTS-STARTPTS,"
+        f"fps={plan.fps:.6f},"
+        f"scale={plan.width}:{plan.height}:force_original_aspect_ratio=decrease,"
+        f"pad={plan.width}:{plan.height}:(ow-iw)/2:(oh-ih)/2,"
+        "setsar=1,format=yuv420p"
+    )
+    args = [
+        "-f", "concat", "-safe", "0", "-i", list_path,
+        "-map", "0:v:0", "-vf", video_filter,
+        *encoder_codec_args(encoder, codec_settings),
+        "-fps_mode", "passthrough",
+    ]
+    if plan.with_audio:
+        args += [
+            "-map", "0:a:0?", "-af",
+            "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo",
+            "-c:a", "aac", "-b:a", "128k",
+        ]
+    else:
+        args += ["-an"]
+    if threads > 0 and encoder == "cpu":
+        args += ["-threads", str(threads)]
+    return [*args, "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_path]
+
+
+def write_join_report(plan: JoinPlan, out_path: str) -> str:
+    path = os.path.splitext(out_path)[0] + "_拼接记录.csv"
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["顺序", "源文件", "画面起点", "画面终点",
+                    "源时长(s)", "与前段间隔(s)", "裁掉头部(s)", "实际拼接(s)"])
+        for i, c in enumerate(plan.clips, 1):
+            w.writerow([
+                i, os.path.basename(c.path),
+                _clock_text(c.start), _clock_text(c.end),
+                f"{c.duration:.3f}", f"{c.gap_before:.3f}",
+                f"{c.trim:.3f}", f"{c.usable:.3f}",
+            ])
+    return path
+
+
+def run_join(paths: list[str], out_path: str,
+             on_progress: Callable[[str], None] | None = None,
+             on_ffmpeg_progress: Callable[[float], None] | None = None,
+             log_path: str | None = None, *, preset: str = "medium",
+             crf: int = 20, threads: int = 0,
+             settings: Settings | None = None,
+             cancel: threading.Event | None = None) -> dict:
+    output_key = os.path.normcase(os.path.abspath(out_path))
+    if any(os.path.normcase(os.path.abspath(p)) == output_key for p in paths):
+        raise RuntimeError("输出文件不能覆盖任何一个输入视频，请换一个文件名")
+    plan = plan_join(paths, on_progress=on_progress)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    part = os.path.splitext(out_path)[0] + ".part" + (
+        os.path.splitext(out_path)[1] or ".mp4")
+    try:
+        if os.path.exists(part):
+            os.remove(part)
+    except OSError:
+        pass
+    if on_progress:
+        on_progress(f"开始拼接：{len(plan.clips)} 段，预计 {plan.duration:.1f}s")
+    rc, err = -1, ""
+    mode = "copy" if _can_stream_copy(plan, out_path) else "encode"
+    encoder_used = "copy"
+    list_path = ""
+    if mode == "copy":
+        fd, list_path = tempfile.mkstemp(
+            prefix=".join_", suffix=".ffconcat",
+            dir=os.path.dirname(os.path.abspath(out_path)) or ".")
+        os.close(fd)
+        _write_concat_list(plan, list_path)
+        if on_progress:
+            on_progress("视频流参数一致，使用快速复制拼接")
+        rc, err = run_ffmpeg(
+            build_streamcopy_join_cmd(plan, list_path, part),
+            on_progress=on_ffmpeg_progress,
+            cancel=cancel,
+            log_path=log_path,
+            hard_timeout=max(1800.0, plan.duration * 20.0),
+            tag=os.path.basename(out_path),
+        )
+        if rc == 0 and os.path.isfile(part) and os.path.getsize(part) > 0:
+            try:
+                copied = probe_media(part)
+                if abs(copied.duration - plan.duration) > max(
+                        1.0, 2.0 / plan.fps):
+                    raise RuntimeError("流复制输出时长偏差过大")
+            except Exception as exc:  # noqa: BLE001
+                if on_progress:
+                    on_progress(f"快速复制校验失败（{exc}），自动回退重编码")
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                mode = "encode"
+        else:
+            if on_progress:
+                on_progress("快速复制拼接失败，自动回退重编码")
+            try:
+                if os.path.exists(part):
+                    os.remove(part)
+            except OSError:
+                pass
+            mode = "encode"
+    if mode == "encode":
+        codec_settings = settings or Settings(preset=preset, crf=crf)
+        configured = codec_settings.hardware_encoder or "cpu"
+        candidates = encoder_candidates(codec_settings)
+        for candidate in candidates:
+            if cancel is not None and cancel.is_set():
+                rc, err = -2, "用户取消"
+                break
+            if on_progress:
+                on_progress(f"合并重编码：{candidate}")
+            if _same_video_params(plan):
+                fd, cut_list = tempfile.mkstemp(
+                    prefix=".join_cut_", suffix=".ffconcat",
+                    dir=os.path.dirname(os.path.abspath(out_path)) or ".")
+                os.close(fd)
+                _write_concat_cut_list(plan, cut_list)
+                try:
+                    rc, err = run_ffmpeg(
+                        build_concat_reencode_cmd(
+                            plan, cut_list, part, preset=preset, crf=crf,
+                            threads=threads, settings=codec_settings,
+                            encoder=candidate),
+                        on_progress=on_ffmpeg_progress,
+                        cancel=cancel,
+                        log_path=log_path,
+                        hard_timeout=max(1800.0, plan.duration * 20.0),
+                        tag=os.path.basename(out_path),
+                    )
+                finally:
+                    try:
+                        os.remove(cut_list)
+                    except OSError:
+                        pass
+            else:
+                rc, err = run_ffmpeg(
+                    build_join_cmd(
+                        plan, part, preset=preset, crf=crf, threads=threads,
+                        settings=codec_settings, encoder=candidate),
+                    on_progress=on_ffmpeg_progress,
+                    cancel=cancel,
+                    log_path=log_path,
+                    hard_timeout=max(1800.0, plan.duration * 20.0),
+                    tag=os.path.basename(out_path),
+                )
+            if rc == 0 and os.path.isfile(part) and os.path.getsize(part) > 0:
+                encoder_used = candidate
+                break
+            if rc == -2:
+                break
+            if candidate != "cpu":
+                if on_progress:
+                    on_progress(f"{candidate} 失败，自动回退 CPU")
+                if (configured == "auto"
+                        and codec_settings.auto_encoder_choice == candidate):
+                    codec_settings.auto_encoder_choice = ""
+                    save_settings(codec_settings)
+    if list_path:
+        try:
+            os.remove(list_path)
+        except OSError:
+            pass
+    if rc != 0 or not os.path.isfile(part) or os.path.getsize(part) <= 0:
+        tail = " | ".join(err.strip().splitlines()[-4:])
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except OSError:
+            pass
+        raise RuntimeError(f"拼接失败（退出码 {rc}）：{tail}")
+    os.replace(part, out_path)
+    output_info = probe_media(out_path)
+    if abs(output_info.duration - plan.duration) > max(1.0, 2.0 / plan.fps):
+        raise RuntimeError(
+            f"拼接输出时长 {output_info.duration:.3f}s 与计划 "
+            f"{plan.duration:.3f}s 偏差过大")
+    report = write_join_report(plan, out_path)
+    return {
+        "output": out_path,
+        "report": report,
+        "clips": len(plan.clips),
+        "gaps": plan.gaps,
+        "duration": plan.duration,
+        "with_audio": plan.with_audio,
+        "mode": mode,
+        "encoder": encoder_used,
+    }
+
+
+def _clock_text(epoch: float) -> str:
+    import datetime as dt
+    try:
+        return dt.datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return ""

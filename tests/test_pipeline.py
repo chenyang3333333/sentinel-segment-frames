@@ -10,11 +10,14 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 from types import SimpleNamespace
 from unittest import mock
 
@@ -26,8 +29,9 @@ from PyQt6.QtWidgets import QApplication                       # noqa: E402
 
 from src.config import Settings                                 # noqa: E402
 from src.manifest import SegmentRow                             # noqa: E402
-from src.planner import Segment                                 # noqa: E402
-from src.worker import JobWorker                                # noqa: E402
+from src.planner import PlanStats, Segment                      # noqa: E402
+from src.proc_guard import encode_threads, limit, set_limit      # noqa: E402
+from src.worker import JobWorker, OsdUnreadableError             # noqa: E402
 
 _app = QApplication.instance() or QApplication([])
 
@@ -47,10 +51,14 @@ def _row(idx: int, job_dir: str) -> SegmentRow:
 class PipelineTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="pipe_")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.settings = Settings()
         self.settings.concurrency = 2
         self.settings.verify_after = False
-        self.w = JobWorker([LEFT], self.settings, self.tmp,
+        self.source = os.path.join(self.tmp, "008左.mp4")
+        with open(self.source, "wb") as f:
+            f.write(b"video")
+        self.w = JobWorker([self.source], self.settings, self.tmp,
                            task="both", batch_dir=self.tmp)
         self.w._task_name = "靠近"
         self.w._cam_name = "靠近_左"
@@ -99,6 +107,51 @@ class PipelineTest(unittest.TestCase):
         self.assertLess(min(t for _, t in frame_starts), max(cut_ends),
                         "抽帧没有和切段重叠，还是两段式")
 
+    def test_worker_announces_each_task_row(self):
+        """任务分别报告失败、完成和停止，后续未启动的任务不发结果。"""
+        self.w.jobs = [
+            {"ranges": "00:00:00-00:00:10", "master": "", "no": 1},
+            {"ranges": "00:00:20-00:00:30", "master": "", "no": 2},
+            {"ranges": "00:00:30-00:00:40", "master": "", "no": 3},
+            {"ranges": "00:00:40-00:00:50", "master": "", "no": 4},
+        ]
+        events: list[tuple[int, int]] = []
+        results: list[tuple[int, str]] = []
+        self.w.task_started.connect(
+            lambda row, total: events.append((row, total)),
+            Qt.ConnectionType.DirectConnection)
+        self.w.task_finished.connect(
+            lambda row, result: results.append((row, result)),
+            Qt.ConnectionType.DirectConnection)
+        def process_file(*_args, **_kwargs):
+            if len(events) == 3:
+                self.w._cancel.set()
+            return len(events) == 2
+
+        with mock.patch.object(self.w, "_process_file", side_effect=process_file), \
+                mock.patch.object(self.w, "_write_mapping"), \
+                mock.patch("src.worker.probe_media",
+                           return_value=SimpleNamespace(
+                               duration=60.0, fps_float=30.0)), \
+                mock.patch("src.worker.load_cached_clock", return_value=None):
+            self.w.run()
+        self.assertEqual(events, [(0, 4), (1, 4), (2, 4)])
+        self.assertEqual(results, [(0, "failed"), (1, "completed"), (2, "stopped")])
+
+    def test_mapping_is_written_once_after_batch(self):
+        self.w.jobs = [
+            {"ranges": "00:00:00-00:00:10", "master": "", "no": 1},
+            {"ranges": "00:00:20-00:00:30", "master": "", "no": 2},
+        ]
+        with mock.patch.object(self.w, "_process_file", return_value=True), \
+                mock.patch.object(self.w, "_write_mapping") as mapping, \
+                mock.patch("src.worker.probe_media",
+                           return_value=SimpleNamespace(
+                               duration=60.0, fps_float=30.0)), \
+                mock.patch("src.worker.load_cached_clock", return_value=None):
+            self.w.run()
+        mapping.assert_called_once_with(self.tmp)
+
     def test_frames_follow_segment_order(self):
         """抽帧顺序必须是 1、2、3…，乱序会把图片序号排乱。"""
         n = 5
@@ -137,7 +190,7 @@ class PipelineTest(unittest.TestCase):
         真踩过的坑：inflight 只增不减，凑满窗口后再也不提交，第 9 段永远
         等不到，主线程就卡死在那一段上。
         """
-        n = 20                                   # window = workers*3+2 = 8
+        n = 20
         segs = [_seg(i) for i in range(1, n + 1)]
         rows = [_row(i, self.tmp) for i in range(1, n + 1)]
         pending = [(s, os.path.join(self.tmp, f"seg{s.idx:04d}.mp4"),
@@ -164,6 +217,69 @@ class PipelineTest(unittest.TestCase):
                                  self.tmp, self.tmp, True)
 
         self.assertEqual(done, list(range(1, n + 1)), "流水线没能把所有段跑完")
+
+    def test_encoded_pipeline_respects_disk_budget_and_bounds_waiting_frames(self):
+        self.w._low_spec = False
+        self.w._cpu_count = 8
+        self.w._base_limit = 4
+        self.addCleanup(set_limit, limit())
+        for slow_disk, expected_workers in (
+                (self.source, 1), (self.tmp, 1), ("", 2)):
+            with self.subTest(slow_disk=slow_disk):
+                set_limit(4)
+                segs = [_seg(i) for i in range(1, 9)]
+                rows = [_row(s.idx, self.tmp) for s in segs]
+                pending = [(s, os.path.join(self.tmp, r.rel_path), r.rel_path, r)
+                           for s, r in zip(segs, rows)]
+                consumed = []
+                budgets = []
+                pool = ThreadPoolExecutor(max_workers=expected_workers)
+
+                def fake_cut(_info, _seg, out_path, *_args, **_kwargs):
+                    budgets.append((limit(), encode_threads(8)))
+                    with open(out_path, "wb") as f:
+                        f.write(b"segment")
+                    return 0, ""
+
+                def fake_extract(_row, _info, seg, r, *_args, **_kwargs):
+                    self.assertLessEqual(submit.call_count - len(consumed), expected_workers + 1)
+                    consumed.append(seg.idx)
+                    r.frames_extracted = 30
+
+                with mock.patch("src.worker.disk_is_slow",
+                                side_effect=lambda path, **_: path == slow_disk), \
+                        mock.patch("src.worker._available_memory_gb", return_value=8.0), \
+                        mock.patch("src.worker.ThreadPoolExecutor", return_value=pool) as executor, \
+                        mock.patch.object(pool, "submit", wraps=pool.submit) as submit, \
+                        mock.patch("src.worker.run_segment", side_effect=fake_cut), \
+                        mock.patch.object(self.w, "_extract_one", side_effect=fake_extract):
+                    self.w._run_pipeline(
+                        0, SimpleNamespace(path=self.source, fps_float=30.0),
+                        rows, list(reversed(pending)), {s.idx: s for s in segs},
+                        self.tmp, "encode", self.tmp, self.tmp, self.tmp, self.tmp, True)
+                executor.assert_called_once_with(max_workers=expected_workers)
+                self.assertEqual(consumed, list(range(1, 9)))
+                self.assertEqual(set(budgets), {(1, 4)} if slow_disk else {(3, 3)})
+
+    def test_duplicate_segment_target_is_rejected_before_overwriting(self):
+        self.settings.segment_mode = "ranges"
+        self.settings.time_base = "pts"
+        info = SimpleNamespace(duration=10.0, width=320, height=180, fps=Fraction(30),
+                               fps_float=30.0)
+        ctx = self.w._camera_dirs(self.source, self.tmp)
+        target = os.path.join(ctx["video"], "靠近_段0002.mp4")
+        with open(target, "wb") as f:
+            f.write(b"existing video")
+        with mock.patch.object(self.w, "_source_media", return_value=(info, [], {}, {})), \
+                mock.patch.object(self.w, "_ensure_space"), \
+                mock.patch("src.worker.plan_ranges",
+                           return_value=([_seg(1), _seg(2)], PlanStats())), \
+                mock.patch.object(self.w, "_run_pipeline") as pipeline:
+            with self.assertRaisesRegex(RuntimeError, "已有输出冲突"):
+                self.w._process_file(0, self.source, ranges_text="1-2;2-3")
+        pipeline.assert_not_called()
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), b"existing video")
 
     def test_stalled_segment_retried_once(self):
         """看门狗判卡死（-3）后应当自动重跑一次，而不是直接判这段失败。"""
@@ -207,6 +323,72 @@ class PipelineTest(unittest.TestCase):
 
         self.assertEqual(row.status, "failed")
         self.assertIn("看门狗", row.error)
+
+    def test_frame_count_mismatch_marks_segment_failed(self):
+        """抽帧张数必须按主镜头段帧数；少一张也不能按成功交付。"""
+        seg, row = _seg(1), _row(1, self.tmp)
+        out = os.path.join(self.tmp, "seg0001.mp4")
+
+        def _fake_seg(info, sg, out_path, ext, settings, **kw):
+            with open(out_path, "wb") as f:
+                f.write(b"x")
+            return 0, ""
+
+        def _fake_extract(_row, info, sg, r, *a, **k):
+            r.frames_extracted = 0
+
+        with mock.patch("src.worker.run_segment", _fake_seg), \
+                mock.patch.object(self.w, "_extract_one", _fake_extract):
+            self.w._run_pipeline(
+                0, SimpleNamespace(fps_float=30.0), [row],
+                [(seg, out, "seg0001.mp4", row)], {1: seg},
+                self.tmp, "copy", self.tmp, os.path.join(self.tmp, "img"),
+                self.tmp, self.tmp, True)
+
+        self.assertEqual(row.status, "failed")
+        self.assertIn("应为", row.error)
+        self.assertTrue(any("[error]" in m and "应为" in m for m in self.logs),
+                        self.logs)
+
+    def test_osd_unreadable_file_does_not_stop_batch(self):
+        """曝光过重只失败当前文件，后续文件继续，且不输出无意义 traceback。"""
+        over = os.path.join(self.tmp, "over.mp4")
+        normal = os.path.join(self.tmp, "normal.mp4")
+        for path in (over, normal):
+            with open(path, "wb") as f:
+                f.write(b"video")
+        self.w.files = [over, normal]
+        self.w.jobs = [{
+            "ranges": "00:00:00-00:00:10", "master": "",
+            "label": "00:00:00 → 00:00:10", "no": 1,
+        }]
+        self.w.output_root = self.tmp
+        self.w.batch_dir = self.tmp
+        calls = []
+        finished = []
+
+        def _fake_process(_row, path, **_kwargs):
+            calls.append(path)
+            if path == over:
+                raise OsdUnreadableError("OSD_UNREADABLE｜曝光过重")
+            return True
+
+        self.w.finished_all.connect(
+            lambda ok, msg: finished.append((ok, msg)),
+            Qt.ConnectionType.DirectConnection)
+        with mock.patch.object(self.w, "_process_file", _fake_process), \
+                mock.patch("src.worker.probe_media",
+                           return_value=SimpleNamespace(
+                               duration=60.0, fps_float=30.0)), \
+                mock.patch("src.worker.load_cached_clock", return_value=None):
+            self.w.run()
+
+        self.assertEqual(calls, [over, normal])
+        self.assertTrue(any("OSD_UNREADABLE" in m for m in self.logs), self.logs)
+        self.assertFalse(any("Traceback" in m for m in self.logs), self.logs)
+        self.assertEqual(finished[-1][0], False)
+        self.assertIn("完成 1 个文件", finished[-1][1])
+        self.assertIn("失败 1 个", finished[-1][1])
 
 
 if __name__ == "__main__":

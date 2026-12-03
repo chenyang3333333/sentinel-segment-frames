@@ -2,13 +2,21 @@
 from __future__ import annotations
 
 import json
+import os
 import statistics
+import threading
 from dataclasses import dataclass
 from fractions import Fraction
 
 from .ffmpeg_bin import run_ffprobe
-from .mp4index import list_keyframe_times
-from .paths import long_path
+from .mp4index import list_keyframe_times, read_track_index
+from .paths import config_dir, long_path
+
+_MEDIA_CACHE: dict[tuple, MediaInfo] = {}
+_MEDIA_CACHE_LOCK = threading.RLock()
+_DISK_CACHE_NAME = "media_cache.json"
+_DISK_CACHE_VERSION = 1
+_DISK_CACHE: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -74,7 +82,125 @@ def _num(value, default: float = 0.0) -> float:
         return default
 
 
+def _file_signature(path: str) -> tuple:
+    try:
+        st = os.stat(path)
+        return (os.path.normcase(os.path.abspath(path)), st.st_size,
+                st.st_mtime_ns)
+    except OSError:
+        return (os.path.normcase(os.path.abspath(path)), 0, 0)
+
+
+def _signature_key(path: str) -> str:
+    normalized, size, mtime = _file_signature(path)
+    return f"{normalized}|{size}|{mtime}"
+
+
+def _load_disk_cache() -> dict:
+    global _DISK_CACHE
+    with _MEDIA_CACHE_LOCK:
+        if _DISK_CACHE is not None:
+            return _DISK_CACHE
+        data = {"version": _DISK_CACHE_VERSION, "entries": {}}
+        try:
+            with open(os.path.join(config_dir(), _DISK_CACHE_NAME),
+                      "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if (isinstance(loaded, dict)
+                    and loaded.get("version") == _DISK_CACHE_VERSION
+                    and isinstance(loaded.get("entries"), dict)):
+                data = loaded
+        except (OSError, ValueError):
+            pass
+        _DISK_CACHE = data
+        return data
+
+
+def _save_disk_cache() -> None:
+    data = _load_disk_cache()
+    target = os.path.join(config_dir(), _DISK_CACHE_NAME)
+    tmp = target + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _cached_media(path: str) -> MediaInfo | None:
+    raw = (_load_disk_cache().get("entries") or {}).get(
+        _signature_key(path), {}).get("media")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return MediaInfo(
+            path=str(raw.get("path") or path),
+            duration=float(raw["duration"]),
+            start_time=float(raw.get("start_time") or 0.0),
+            fps=Fraction(str(raw.get("fps") or "25/1")),
+            width=int(raw.get("width") or 0),
+            height=int(raw.get("height") or 0),
+            vcodec=str(raw.get("vcodec") or ""),
+            acodec=str(raw.get("acodec") or ""),
+            pix_fmt=str(raw.get("pix_fmt") or ""),
+            time_base=Fraction(str(raw.get("time_base") or "1/1000")),
+            nb_frames=(int(raw["nb_frames"])
+                       if raw.get("nb_frames") is not None else None),
+            rotation=int(raw.get("rotation") or 0),
+            has_audio=bool(raw.get("has_audio")),
+            format_name=str(raw.get("format_name") or ""),
+            size=int(raw.get("size") or 0),
+        )
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _store_media(path: str, info: MediaInfo) -> None:
+    with _MEDIA_CACHE_LOCK:
+        data = _load_disk_cache()
+        key = _signature_key(path)
+        entry = (data.setdefault("entries", {}).setdefault(key, {}))
+        entry["media"] = info.to_dict()
+        _save_disk_cache()
+
+
+def _cached_keyframes(path: str, fps_hint: float) -> list[float] | None:
+    raw = ((_load_disk_cache().get("entries") or {}).get(
+        _signature_key(path), {}).get("keyframes") or {}).get(
+            f"{float(fps_hint):.6f}")
+    if not isinstance(raw, list):
+        return None
+    try:
+        return [float(value) for value in raw]
+    except (TypeError, ValueError):
+        return None
+
+
+def _store_keyframes(path: str, fps_hint: float, values: list[float]) -> None:
+    with _MEDIA_CACHE_LOCK:
+        data = _load_disk_cache()
+        key = _signature_key(path)
+        entry = data.setdefault("entries", {}).setdefault(key, {})
+        entry.setdefault("keyframes", {})[f"{float(fps_hint):.6f}"] = list(values)
+        _save_disk_cache()
+
+
 def probe_media(path: str) -> MediaInfo:
+    key = _file_signature(path)
+    with _MEDIA_CACHE_LOCK:
+        cached = _MEDIA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cached = _cached_media(path)
+    if cached is not None:
+        with _MEDIA_CACHE_LOCK:
+            _MEDIA_CACHE[key] = cached
+        return cached
     rc, out, err = run_ffprobe([
         "-v", "error", "-print_format", "json",
         "-show_format", "-show_streams", long_path(path),
@@ -118,7 +244,7 @@ def probe_media(path: str) -> MediaInfo:
     if raw_nb and str(raw_nb).isdigit():
         nb_frames = int(raw_nb)
 
-    return MediaInfo(
+    info = MediaInfo(
         path=path,
         duration=duration,
         start_time=_num(fmt.get("start_time", vstream.get("start_time"))),
@@ -135,6 +261,10 @@ def probe_media(path: str) -> MediaInfo:
         format_name=str(fmt.get("format_name") or ""),
         size=int(_num(fmt.get("size"))),
     )
+    with _MEDIA_CACHE_LOCK:
+        _MEDIA_CACHE[key] = info
+    _store_media(path, info)
+    return info
 
 
 def list_keyframes(path: str, fps_hint: float = 0.0) -> list[float]:
@@ -144,8 +274,12 @@ def list_keyframes(path: str, fps_hint: float = 0.0) -> list[float]:
     通读全片——6.9GB / 41 分钟的素材通读要 80 秒，四路并读还会把磁盘顶满，
     现场表现为「探测失败：ffprobe 超时」，所以索引这条路必须走通。
     """
+    cached = _cached_keyframes(path, fps_hint)
+    if cached is not None:
+        return cached
     fast = list_keyframe_times(path, fps_hint=fps_hint)
     if fast:
+        _store_keyframes(path, fps_hint, fast)
         return fast
 
     rc, out, err = run_ffprobe([
@@ -172,6 +306,7 @@ def list_keyframes(path: str, fps_hint: float = 0.0) -> list[float]:
         except ValueError:
             continue
     keys.sort()
+    _store_keyframes(path, fps_hint, keys)
     return keys
 
 
@@ -193,6 +328,9 @@ def keyframe_stats(keys: list[float]) -> dict:
 
 
 def count_packets(path: str) -> int:
+    index = read_track_index(path)
+    if index is not None:
+        return index.samples
     rc, out, _ = run_ffprobe([
         "-v", "error", "-select_streams", "v:0", "-count_packets",
         "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", long_path(path),
@@ -251,8 +389,14 @@ def verify_segment(path: str, expect_start: float, expect_dur: float, fps: float
     notes: list[str] = []
     info = probe_media(path)
     packets = count_packets(path)
-    first_pts, last_pts = first_last_pts(path)
     frame = 1.0 / fps if fps else 0.04
+    # 输出校验只需首帧基准。媒体探测已经给出 start_time/duration；MP4 再用
+    # stts 校验包数，因此无需为了 first/last PTS 再通读整条 packet 列表。
+    if absolute_ts:
+        first_pts = info.start_time
+        last_pts = None
+    else:
+        first_pts, last_pts = None, None
 
     if abs(info.duration - expect_dur) > frame + 0.08:
         notes.append(f"时长偏差 {info.duration - expect_dur:+.3f}s")

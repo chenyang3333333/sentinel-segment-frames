@@ -18,8 +18,9 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.ffmpeg_bin import supervise                       # noqa: E402
-from src.proc_guard import (GATE, auto_limit, kill_all,   # noqa: E402
-                            live_pids, register, set_limit, unregister)
+from src.proc_guard import (GATE, _Gate, auto_limit, encode_threads, kill_all,   # noqa: E402
+                            live_pids, register, resolve_low_spec,
+                            set_encode_thread_cap, set_limit, unregister)
 
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -85,6 +86,36 @@ class WatchdogTest(unittest.TestCase):
 
 
 class GateTest(unittest.TestCase):
+    def test_limit_decrease_tracks_existing_leases(self):
+        gate = _Gate()
+        gate.set_limit(2)
+        self.assertTrue(gate.acquire())
+        self.assertTrue(gate.acquire())
+        gate.set_limit(1)
+        entered = threading.Event()
+
+        def wait_for_slot():
+            with gate.slot():
+                entered.set()
+
+        waiter = threading.Thread(target=wait_for_slot, daemon=True)
+        waiter.start()
+        try:
+            self.assertFalse(entered.wait(0.1))
+            gate.release()
+            self.assertFalse(entered.wait(0.1))
+        finally:
+            gate.release()
+            waiter.join(2)
+        self.assertTrue(entered.is_set())
+
+    def test_cancelled_request_cannot_take_an_available_slot(self):
+        gate = _Gate()
+        cancelled = threading.Event()
+        cancelled.set()
+        self.assertFalse(gate.acquire(cancelled))
+        self.assertEqual(gate.peak, 0)
+
     def test_concurrency_never_exceeds_limit(self):
         set_limit(2)
         cur = peak = 0
@@ -113,6 +144,36 @@ class GateTest(unittest.TestCase):
             self.assertLessEqual(auto_limit(cpu), 6)
         # 重编码模式更吃 CPU，上限要更低
         self.assertLessEqual(auto_limit(16, io_bound=False), 4)
+
+    def test_encode_threads_leave_headroom_on_low_end_machines(self):
+        self.assertEqual(encode_threads(2), 1)
+        self.assertEqual(encode_threads(4), 3)
+        self.assertEqual(encode_threads(8), 4)
+        self.assertEqual(encode_threads(16), 0)
+
+    def test_performance_mode_can_override_cpu_auto_detection(self):
+        self.assertTrue(resolve_low_spec(
+            "auto", cpu=4, memory_gb=16, disk_slow=False))
+        self.assertFalse(resolve_low_spec(
+            "auto", cpu=8, memory_gb=16, disk_slow=False))
+        self.assertTrue(resolve_low_spec("low", cpu=8))
+        self.assertFalse(resolve_low_spec("standard", cpu=4))
+
+    def test_runtime_thread_cap_can_be_applied_and_cleared(self):
+        set_encode_thread_cap(1)
+        try:
+            self.assertEqual(encode_threads(8), 1)
+        finally:
+            set_encode_thread_cap(None)
+        self.assertEqual(encode_threads(8), 4)
+
+    def test_auto_low_spec_uses_memory_and_slow_disk(self):
+        self.assertTrue(resolve_low_spec(
+            "auto", cpu=8, memory_gb=8, disk_slow=False))
+        self.assertTrue(resolve_low_spec(
+            "auto", cpu=16, memory_gb=32, disk_slow=True))
+        self.assertFalse(resolve_low_spec(
+            "auto", cpu=16, memory_gb=32, disk_slow=False))
 
     def test_register_and_kill(self):
         proc = _spawn("import time; time.sleep(30)")

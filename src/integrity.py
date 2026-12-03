@@ -12,15 +12,22 @@
 """
 from __future__ import annotations
 
+import json
+import os
+import threading
 import time
 from dataclasses import dataclass, field
 
 from .ffmpeg_bin import run_ffprobe
 from .mp4index import read_track_index
-from .paths import long_path
+from .paths import config_dir, long_path
 
 GAP_RATIO = 1.55          # 间隔超过「一帧」的 1.55 倍就算丢了帧（25fps: 40→62ms）
 _MAX_DEFECTS = 4000       # 事件上限，坏得离谱的文件不至于把界面拖死
+_CACHE_NAME = "defect_cache.json"
+_CACHE_VERSION = 1
+_CACHE_ALGO_VERSION = "integrity-1"
+_cache_lock = threading.Lock()
 
 
 @dataclass
@@ -226,18 +233,110 @@ def _scan_packets(path: str, fps_hint: float, duration: float,
     return report
 
 
+def _file_signature(path: str) -> tuple[str, int, int] | None:
+    try:
+        absolute = os.path.normcase(os.path.abspath(os.fspath(path)))
+        stat = os.stat(long_path(absolute))
+        return absolute, int(stat.st_size), int(stat.st_mtime_ns)
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _cache_key(signature: tuple[str, int, int],
+               duration: float, fps: float) -> str:
+    path, size, mtime_ns = signature
+    return "|".join((_CACHE_ALGO_VERSION, path, str(size), str(mtime_ns),
+                     f"{float(duration):.6f}", f"{float(fps):.6f}"))
+
+
+def _load_cache(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            data = json.load(stream)
+        if (isinstance(data, dict)
+                and data.get("version") == _CACHE_VERSION
+                and isinstance(data.get("entries"), dict)):
+            return data
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"version": _CACHE_VERSION, "entries": {}}
+
+
+def _report_from_dict(data: dict) -> IntegrityReport:
+    known = set(IntegrityReport.__dataclass_fields__)
+    values = {key: value for key, value in data.items() if key in known}
+    values["defects"] = [
+        Defect(**{key: value for key, value in item.items()
+                  if key in Defect.__dataclass_fields__})
+        for item in data.get("defects", [])
+        if isinstance(item, dict)
+    ]
+    return IntegrityReport(**values)
+
+
+def _cache_get(path: str, key: str) -> IntegrityReport | None:
+    with _cache_lock:
+        item = _load_cache(path).get("entries", {}).get(key)
+    try:
+        report_data = item["report"]
+        return _report_from_dict(report_data)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _cache_put(path: str, key: str, report: IntegrityReport) -> None:
+    with _cache_lock:
+        data = _load_cache(path)
+        data["entries"][key] = {
+            "saved_at": round(time.time(), 3),
+            "report": report.to_dict(),
+        }
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        temporary = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(temporary, "w", encoding="utf-8") as stream:
+                json.dump(data, stream, ensure_ascii=False, separators=(",", ":"))
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
+
+
 def scan_integrity(path: str, duration: float = 0.0,
-                   fps: float = 0.0) -> IntegrityReport:
+                   fps: float = 0.0,
+                   cache_path: str | os.PathLike | None = None) -> IntegrityReport:
     """检测一个素材的码流完整性。不抛异常，失败写进 report.message。"""
     t0 = time.perf_counter()
+    signature = _file_signature(path)
+    memory_path = (os.fspath(cache_path) if cache_path is not None
+                   else os.path.join(config_dir(), _CACHE_NAME))
+    key = _cache_key(signature, duration, fps) if signature is not None else ""
+    if key:
+        try:
+            cached = _cache_get(memory_path, key)
+        except Exception:  # noqa: BLE001
+            cached = None
+        if cached is not None:
+            cached.elapsed = time.perf_counter() - t0
+            return cached
+
     try:
         report = _scan_index(path, fps, duration, t0)
-        if report is not None:
-            return report
-        return _scan_packets(path, fps, duration, t0)
+        if report is None:
+            report = _scan_packets(path, fps, duration, t0)
     except Exception as exc:  # noqa: BLE001
-        return IntegrityReport(
+        report = IntegrityReport(
             message=f"检测失败：{exc}", elapsed=time.perf_counter() - t0)
+
+    if (key and report.source and report.frames > 0
+            and _file_signature(path) == signature):
+        try:
+            _cache_put(memory_path, key, report)
+        except Exception:  # noqa: BLE001
+            pass
+    return report
 
 
 def describe_defect(d: Defect, fps: float = 0.0) -> str:

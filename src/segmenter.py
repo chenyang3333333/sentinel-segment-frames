@@ -8,12 +8,19 @@
 from __future__ import annotations
 
 import os
+import platform
+import re
+import subprocess
+import tempfile
 import threading
+import time
+from dataclasses import replace
 
-from .config import Settings
+from .config import Settings, save_settings
 from .ffmpeg_bin import run_ffmpeg
 from .planner import Segment
-from .probe import MediaInfo
+from .probe import MediaInfo, probe_media
+from .proc_guard import encode_threads
 
 _COPY_CONTAINERS = {
     "mp4": "mp4", "m4v": "mp4", "mov": "mp4",
@@ -21,14 +28,140 @@ _COPY_CONTAINERS = {
     "mkv": "mkv", "webm": "mkv",
 }
 _FORMAT_MAP = {"mp4": "mp4", "ts": "mpegts", "mkv": "matroska"}
+_HARDWARE_ENCODERS = ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf")
+
+
+def encoder_codec_args(encoder: str, settings: Settings) -> list[str]:
+    """硬件和 CPU 编码器统一参数，分段与合并共用。"""
+    if encoder == "h264_nvenc":
+        return [
+            "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
+            "-rc", "vbr", "-cq", str(settings.crf), "-b:v", "0",
+        ]
+    if encoder == "h264_qsv":
+        return ["-c:v", "h264_qsv", "-global_quality", str(settings.crf)]
+    if encoder == "h264_amf":
+        return [
+            "-c:v", "h264_amf", "-quality", "quality",
+            "-rc", "cqp", "-qp_i", str(settings.crf), "-qp_p", str(settings.crf),
+        ]
+    if encoder == "h264_mf":
+        return [
+            "-c:v", "h264_mf", "-rate_control", "quality",
+            "-quality", str(max(1, min(100, 120 - settings.crf * 3))),
+        ]
+    return ["-c:v", "libx264", "-preset", settings.preset,
+            "-crf", str(settings.crf)]
+
+
+def encoder_candidates(settings: Settings) -> list[str]:
+    """按设置给出实际尝试顺序，硬件失败时最后回退 CPU。"""
+    configured = settings.hardware_encoder or "cpu"
+    if configured == "auto":
+        choice = settings.auto_encoder_choice
+        return [choice, "cpu"] if choice else [
+            "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "cpu"]
+    if configured == "cpu":
+        return ["cpu"]
+    return [configured, "cpu"]
+
+
+def selected_encoder(settings: Settings) -> str:
+    """当前设置最终会使用的首选编码器；自动模式取本机测速结果。"""
+    configured = settings.hardware_encoder or "cpu"
+    if configured == "auto":
+        return settings.auto_encoder_choice or "cpu"
+    return configured
+
+
+_encoder_codec_args = encoder_codec_args
+
+
+def _encoder_signature() -> str:
+    gpu = ""
+    if os.name == "nt":
+        try:
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_VideoController | "
+                 "ForEach-Object { $_.Name + ':' + $_.DriverVersion }) -join ';'"],
+                capture_output=True, text=True, timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            gpu = result.stdout.strip()
+        except Exception:  # noqa: BLE001
+            gpu = ""
+    return f"{platform.platform()}|{os.cpu_count()}|{gpu}"
+
+
+def _quality_ssim(reference: str, candidate: str) -> float:
+    rc, err = run_ffmpeg([
+        "-i", candidate, "-i", reference,
+        "-lavfi", "[0:v][1:v]ssim", "-f", "null", "-",
+    ], hard_timeout=60.0, tag="encoder-ssim")
+    if rc != 0:
+        return 0.0
+    match = re.search(r"All:([0-9.]+)", err)
+    return float(match.group(1)) if match else 0.0
+
+
+def benchmark_auto_encoder(settings: Settings, source: str = "") -> str:
+    """首次自动模式测速；结果持久化，后续启动直接复用。"""
+    signature = _encoder_signature()
+    if (settings.auto_encoder_choice
+            and settings.auto_encoder_signature == signature):
+        return settings.auto_encoder_choice
+    timings: dict[str, float] = {}
+    qualities: dict[str, float] = {}
+    with tempfile.TemporaryDirectory(prefix="sentinel_encoder_probe_") as folder:
+        for encoder in ("cpu", *_HARDWARE_ENCODERS):
+            out = os.path.join(folder, f"{encoder}.mp4")
+            if source and os.path.isfile(source):
+                args = [
+                    "-ss", "0", "-i", source, "-t", "2",
+                    *_encoder_codec_args(encoder, settings),
+                    "-pix_fmt", "yuv420p", "-an", out,
+                ]
+            else:
+                args = [
+                    "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
+                    "-frames:v", "60", *_encoder_codec_args(encoder, settings),
+                    "-pix_fmt", "yuv420p", "-an", out,
+                ]
+            started = time.monotonic()
+            rc, _err = run_ffmpeg(
+                args, hard_timeout=90.0, tag=f"encoder-probe-{encoder}")
+            if rc != 0 or not os.path.isfile(out) or os.path.getsize(out) <= 0:
+                continue
+            try:
+                info = probe_media(out)
+                if info.duration <= 0 or abs(info.duration - 2.0) > 0.35:
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            timings[encoder] = time.monotonic() - started
+            qualities[encoder] = 1.0
+        cpu_out = os.path.join(folder, "cpu.mp4")
+        if os.path.isfile(cpu_out):
+            for encoder, out in (
+                    (name, os.path.join(folder, f"{name}.mp4"))
+                    for name in _HARDWARE_ENCODERS):
+                if os.path.isfile(out):
+                    qualities[encoder] = _quality_ssim(cpu_out, out)
+    cpu_time = timings.get("cpu")
+    hardware = [(seconds, codec) for codec, seconds in timings.items()
+                if codec != "cpu" and qualities.get(codec, 0.0) >= 0.97]
+    best = min(hardware)[1] if hardware else "cpu"
+    if cpu_time and timings.get(best, cpu_time) >= cpu_time * 0.9:
+        best = "cpu"
+    settings.auto_encoder_choice = best
+    settings.auto_encoder_signature = signature
+    save_settings(settings)
+    return best
 
 
 def container_for(source_path: str, mode: str = "auto") -> str:
-    """输出容器：跟随源格式，未知源退到 mkv。"""
-    if mode in _FORMAT_MAP:
-        return mode
-    ext = os.path.splitext(source_path)[1].lower().lstrip(".")
-    return _COPY_CONTAINERS.get(ext, "mkv")
+    """所有导出视频统一使用 MP4。"""
+    return "mp4"
 
 
 def _fmt_seconds(value: float) -> str:
@@ -58,10 +191,10 @@ def build_copy_cmd(info: MediaInfo, seg: Segment, out_path: str, ext: str,
                  "-avoid_negative_ts", "disabled"]
     else:
         args += ["-avoid_negative_ts", "make_zero"]
-    if ext == "mp4":
-        args += ["-movflags", "+faststart"]
-    elif ext == "ts":
+    if ext == "ts":
         args += ["-muxdelay", "0"]
+    elif ext == "mp4":
+        args += ["-video_track_timescale", "90000"]
     args += ["-f", _FORMAT_MAP[ext], out_path]
     return args
 
@@ -69,28 +202,40 @@ def build_copy_cmd(info: MediaInfo, seg: Segment, out_path: str, ext: str,
 def build_encode_cmd(info: MediaInfo, seg: Segment, out_path: str, ext: str,
                      settings: Settings, absolute_ts: bool = True) -> list[str]:
     fps = info.fps_float
+    fps_num = max(1, info.fps.numerator)
+    fps_den = max(1, info.fps.denominator)
     gop = max(1, int(round(fps * 2)))
     keyint_min = max(1, int(round(fps)))
     args = [
         "-ss", _fmt_seconds(seg.start),
         "-i", info.path,
-        "-t", _fmt_seconds(seg.dur + 0.2),
+        # 音视频必须共同止于主镜头段长；只靠 -frames:v 时音频仍会多写尾部，
+        # probe 得到的容器时长就与四轨统一帧数口径不一致。
+        "-t", _fmt_seconds(seg.dur),
         "-map", "0:v:0",
     ]
     if info.has_audio:
         args += ["-map", "0:a?"]
+    args += ["-map_metadata", "0", "-map_chapters", "-1"]
+    encoder = selected_encoder(settings)
+    args += encoder_codec_args(encoder, settings)
     args += [
-        "-map_metadata", "0", "-map_chapters", "-1",
-        "-c:v", "libx264", "-preset", settings.preset, "-crf", str(settings.crf),
         "-pix_fmt", "yuv420p",
         # 关掉 B 帧：有 B 帧时首帧 DTS 为负，muxer 的 make_zero 会整体后移 1~3 帧，
         # 导致段文件 start_time=0.066、末帧 PTS 超过声明时长（末尾两帧被播放器丢弃），
         # 内部时间轴「起止不准」。bf=0 时首帧 PTS=0、末帧 PTS=时长-1帧，完全对齐。
         "-bf", "0",
         "-g", str(gop), "-keyint_min", str(keyint_min), "-sc_threshold", "0",
-        "-fps_mode", "cfr", "-r", f"{info.fps.numerator}/{info.fps.denominator}",
+        # 不能再用 cfr + -r 重采样：29.98fps 源按有理帧率重采样时 h264_mf 会补 1 帧，
+        # 该帧会形成重复 DTS（实测第 1107 帧），播放器在该点冻结/拒绝播放。
+        # 按解码帧序号重写 PTS，再 passthrough 原样交给封装，既保留帧数也不补假帧。
+        "-vf", f"settb=AVTB,setpts=N*{fps_den}/({fps_num}*TB)",
+        "-fps_mode", "passthrough",
         "-frames:v", str(max(1, seg.frames)),
     ]
+    threads = encode_threads()
+    if threads and encoder == "cpu":
+        args += ["-threads", str(threads)]
     if info.has_audio:
         args += ["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"]
     if absolute_ts:
@@ -98,10 +243,10 @@ def build_encode_cmd(info: MediaInfo, seg: Segment, out_path: str, ext: str,
                  "-avoid_negative_ts", "disabled"]
     else:
         args += ["-avoid_negative_ts", "make_zero"]
-    if ext == "mp4":
-        args += ["-movflags", "+faststart"]
-    elif ext == "ts":
+    if ext == "ts":
         args += ["-muxdelay", "0"]
+    elif ext == "mp4":
+        args += ["-video_track_timescale", "90000"]
     args += ["-f", _FORMAT_MAP[ext], out_path]
     return args
 
@@ -121,15 +266,37 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
             pass
     mode = precision or settings.precision_mode
     if mode == "encode":
-        args = build_encode_cmd(info, seg, part, ext, settings, absolute_ts)
+        configured = settings.hardware_encoder or "cpu"
+        candidates = encoder_candidates(settings)
     else:
-        args = build_copy_cmd(info, seg, part, ext, absolute_ts)
-
-    # 硬上限按「段时长」估：copy 只是搬运，给 3 倍余量；encode 要算，给 20 倍。
-    # 都加个固定底数，免得极短的段被 1~2 秒就判超时。
-    hard = seg.dur * (20.0 if mode == "encode" else 3.0) + (300.0 if mode == "encode" else 120.0)
-    rc, err = run_ffmpeg(args, on_progress=on_progress, cancel=cancel, log_path=log_path,
-                         hard_timeout=hard, tag=tag or os.path.basename(out_path))
+        candidates = ["cpu"]
+    rc, err = -1, ""
+    for candidate in candidates:
+        if cancel is not None and cancel.is_set():
+            return -2, ""
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+        if mode == "encode":
+            chosen = replace(settings, hardware_encoder=candidate)
+            args = build_encode_cmd(info, seg, part, ext, chosen, absolute_ts)
+        else:
+            args = build_copy_cmd(info, seg, part, ext, absolute_ts)
+        hard = (seg.dur * (20.0 if mode == "encode" else 3.0)
+                + (300.0 if mode == "encode" else 120.0))
+        rc, err = run_ffmpeg(
+            args, on_progress=on_progress, cancel=cancel, log_path=log_path,
+            hard_timeout=hard, tag=tag or os.path.basename(out_path))
+        if rc == 0 and os.path.exists(part) and os.path.getsize(part) > 0:
+            break
+        if candidate != "cpu" and mode == "encode":
+            err += f"\n硬件编码 {candidate} 失败，自动回退 CPU"
+            if (configured == "auto"
+                    and settings.auto_encoder_choice == candidate):
+                settings.auto_encoder_choice = ""
+                save_settings(settings)
     ok = rc == 0 and os.path.exists(part) and os.path.getsize(part) > 0
     if ok:
         os.replace(part, out_path)

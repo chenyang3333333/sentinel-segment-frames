@@ -38,18 +38,26 @@ def _drop_ffmpeg_dupes(toc):
     ffmpeg.exe 与这些 DLL 同目录，Windows 加载器优先取 exe 所在目录，
     所以只需保留 third_party 下那一份。
     """
-    kept, dropped = [], 0
+    kept, dropped, dropped_icu = [], 0, 0
     for dest, src, kind in toc:
         dest_posix = dest.replace("\\", "/")
+        base = os.path.basename(dest).lower()
         if dest_posix.startswith("third_party/ffmpeg/"):
             kept.append((dest, src, kind))
             continue
-        if os.path.basename(dest).lower() in FF_NAMES:
+        if base in FF_NAMES:
             dropped += 1
+            continue
+        # 打包机的 PATH 可能把 Poppler 自带的新版 ICU 误收进来，和 Qt 依赖冲突。
+        # 旧分发版也不带 ICU，由 Windows 系统组件提供。
+        if base.startswith("icu") and base.endswith(".dll"):
+            dropped_icu += 1
             continue
         kept.append((dest, src, kind))
     if dropped:
         print(f"[spec] 去掉 {dropped} 个重复的 ffmpeg 运行库文件")
+    if dropped_icu:
+        print(f"[spec] 排除 {dropped_icu} 个外部 ICU 依赖，使用 Windows 系统组件")
     return kept
 
 

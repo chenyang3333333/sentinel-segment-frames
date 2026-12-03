@@ -32,6 +32,12 @@ class SessionBackupTest(unittest.TestCase):
         self.assertEqual(data["jobs"], JOBS)
         self.assertEqual(data["marks"], MARKS)
         self.assertEqual(data["files"], FILES)
+        self.assertEqual(data["timeline_axis"], sb.TIMELINE_AXIS)
+        self.assertTrue(sb.marks_are_compatible(data))
+
+    def test_legacy_snapshot_marks_are_not_mixed_with_new_axis(self):
+        self.assertFalse(sb.marks_are_compatible(
+            {"version": 1, "jobs": JOBS, "marks": MARKS}))
 
     def test_clean_flag_round_trip(self):
         """clean 标记要落盘：编辑中=False，正常退出=True；恢复方据此决定是否还原。"""
@@ -39,6 +45,27 @@ class SessionBackupTest(unittest.TestCase):
         self.assertIs(sb.load_session_snapshot()["clean"], False)
         sb.save_session_snapshot(JOBS, MARKS, FILES, clean=True)
         self.assertIs(sb.load_session_snapshot()["clean"], True)
+
+    def test_manual_save_survives_clean_close_flag(self):
+        """Ctrl+S 手动保存即使随后正常关闭，也必须带 manual 标记供下次恢复。"""
+        sb.save_session_snapshot(JOBS, MARKS, FILES, clean=True, manual=True)
+        data = sb.load_session_snapshot()
+        self.assertIs(data["clean"], True)
+        self.assertIs(data["manual"], True)
+
+    def test_session_context_round_trip(self):
+        context = {
+            "active_file": FILES[0],
+            "active_tab": 1,
+            "selected_job_no": 1,
+            "selected_segment": 0,
+            "scan_records": {FILES[0]: {"jumps": [{"pts": 10.0}], "done": True}},
+        }
+        sb.save_session_snapshot(
+            JOBS, MARKS, FILES, manual=True, context=context)
+        data = sb.load_session_snapshot()
+        for key, value in context.items():
+            self.assertEqual(data[key], value)
 
     def test_bak_used_when_main_corrupt(self):
         sb.save_session_snapshot(JOBS, MARKS, FILES)

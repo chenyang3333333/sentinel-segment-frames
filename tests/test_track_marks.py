@@ -15,11 +15,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication                      # noqa: E402
 
+from src.planner import Segment                               # noqa: E402
 from src.ui.widgets import TimelineTrack, TimelineWidget      # noqa: E402
 
 JUMP = {"pts": 300.0, "delta": 74.0,
         "before": "18:03:30", "after": "18:04:44"}
 DEFECT = {"pts": 420.0, "missing": 360, "span": 12.0, "kind": "drop"}
+DRIFT = {"pts": 520.0, "delta": 1.2}
 
 
 def _warm(r: int, g: int, b: int) -> bool:
@@ -30,6 +32,10 @@ def _warm(r: int, g: int, b: int) -> bool:
 def _purple(r: int, g: int, b: int) -> bool:
     """丢帧紫 #c07bff；排除播放头和当前轨道左侧的蓝色条。"""
     return b > 100 and b - g > 40 and b - r > 20 and r > 70
+
+
+def _cyan(r: int, g: int, b: int) -> bool:
+    return b > 120 and g > 100 and b - r > 35 and g - r > 25
 
 
 class TrackMarkPaintTest(unittest.TestCase):
@@ -44,6 +50,7 @@ class TrackMarkPaintTest(unittest.TestCase):
         tracks[1].jumps = [dict(JUMP)]          # 只有第二条有跳变
         tracks[1].defects = []
         tracks[2].defects = [dict(DEFECT)]      # 只有第三条有丢帧
+        tracks[3].drift = [dict(DRIFT)]
         w.set_tracks(tracks)
         w.set_active_key("k1")
         w.set_playhead(600.0)
@@ -82,6 +89,15 @@ class TrackMarkPaintTest(unittest.TestCase):
         self.assertGreaterEqual(min(ys), y0, f"丢帧紫带顶到轨道外：{min(ys)} < {y0}")
         self.assertLessEqual(max(ys), y1, f"丢帧紫带超出轨道底：{max(ys)} > {y1}")
 
+    def test_drift_marker_stays_inside_its_own_track(self):
+        w = self._build()
+        rows = w._rows()
+        y0, y1 = rows[3]
+        x = w._x(DRIFT["pts"])
+        hits = [(hx, hy) for hx, hy in self._scan(w, _cyan)
+                if abs(hx - x) <= 7 and y0 <= hy <= y1]
+        self.assertTrue(hits, "漂移标记没画出来")
+
     def test_rows_keep_visible_gap(self):
         w = self._build()
         rows = w._rows()
@@ -89,6 +105,63 @@ class TrackMarkPaintTest(unittest.TestCase):
             self.assertGreaterEqual(b0 - a1, 5,
                                     f"轨道之间只隔 {b0 - a1}px，标记会看成一条长竖线")
         self.assertLessEqual(rows[-1][1], w.height() - 1)
+
+    def test_each_master_track_shows_its_own_task_badge(self):
+        w = TimelineWidget()
+        tracks = [TimelineTrack(key=f"k{i}", label=str(i), duration=500.0)
+                  for i in range(4)]
+        tracks[1].segments = [
+            Segment(idx=1, start=20.0, end=30.0,
+                    target_start=20.0, frames=300)
+        ]
+        tracks[1].badges = ["02"]
+        tracks[1].master = True
+        w.set_tracks(tracks)
+        w.set_active_key("k0")
+        w.resize(1000, w.minimumHeight())
+        w.show()
+        self.app.processEvents()
+
+        y0, y1 = w._rows()[1]
+        x0, x1 = w._x(20.0), w._x(30.0)
+        img = w.grab().toImage()
+        light = 0
+        for x in range(max(0, x0 - 1), min(img.width(), x1 + 2)):
+            for y in range(y0, min(img.height(), y1 + 1)):
+                c = img.pixelColor(x, y)
+                if c.red() > 180 and c.green() > 180 and c.blue() > 180:
+                    light += 1
+        self.assertGreater(light, 0, "非全局主镜头轨道没有画出任务编号")
+
+    def test_narrow_selection_still_shows_color_and_badge(self):
+        w = TimelineWidget()
+        track = TimelineTrack(key="k0", label="前", duration=6900.0)
+        track.master = True
+        track.segments = [
+            Segment(idx=1, start=20.0, end=45.0,
+                    target_start=20.0, frames=750)
+        ]
+        track.badges = ["01"]
+        w.set_tracks([track])
+        w.set_active_key("k0")
+        w.resize(1000, w.minimumHeight())
+        w.show()
+        self.app.processEvents()
+
+        y0, y1 = w._rows()[0]
+        x0 = w._x(20.0)
+        img = w.grab().toImage()
+        light = 0
+        blue = 0
+        for x in range(max(0, x0 - 2), min(img.width(), x0 + 20)):
+            for y in range(y0, min(img.height(), y1 + 1)):
+                c = img.pixelColor(x, y)
+                if c.red() > 180 and c.green() > 180 and c.blue() > 180:
+                    light += 1
+                if c.blue() > c.red() + 20:
+                    blue += 1
+        self.assertGreater(light, 0, "窄选区编号仍应可见")
+        self.assertGreater(blue, 0, "窄选区颜色仍应可见")
 
 
 if __name__ == "__main__":

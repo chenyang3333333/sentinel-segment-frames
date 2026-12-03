@@ -6,8 +6,8 @@
     frame  每 N 帧取 1 帧（帧号严格对应）
     count  指定总张数 M，按时间中点均匀取样（1/2M, 3/2M… 避开片头片尾）
 
-张数一律由「段内帧数」推出来，四个镜头同一段帧数相同 → 张数必然相同；
-不用浮点时长，避免 9.999999s / 10.000001s 让某个镜头的最后一张多算或少算。
+时间型与每秒张数型按统一内置时间段计算，避免不同帧率或慢漂移让同一段
+一路 10 张、另一路 11 张；按帧型仍严格使用本镜头的帧号口径。
 """
 from __future__ import annotations
 
@@ -92,22 +92,25 @@ def build_offsets(mode: str, value: float, dur: float, frames: int, fps: float,
             return []
         step = dur / total
         pairs = [(k + 1, (k + 0.5) * step) for k in range(total)]
-    else:
+    elif mode == "frame":
         step = step_frames(mode, value, fps)
         if step <= 0 or frames <= 0:
             return []
         total = count_for_step(frames, step)
-        if mode == "time":
-            offsets = [k * value for k in range(total)]
-        elif mode == "fps":
-            offsets = [k / value for k in range(total)]
-        else:                               # frame
-            offsets = [k * value / fps for k in range(total)]
+        offsets = [k * value / fps for k in range(total)]
+        pairs = [(k + 1, offset) for k, offset in enumerate(offsets)
+                 if offset < dur - _END_GUARD]
+    else:
+        step_seconds = value if mode == "time" else 1.0 / value
+        if step_seconds <= 0:
+            return []
         pairs = []
-        for k, offset in enumerate(offsets):
-            if offset >= dur - _END_GUARD:
-                break
+        k = 0
+        offset = 0.0
+        while offset < dur - _END_GUARD:
             pairs.append((k + 1, offset))
+            k += 1
+            offset = k * step_seconds
 
     if skip_first:
         pairs = pairs[1:]

@@ -24,6 +24,7 @@ from .paths import config_dir
 _NAME = "tasks_snapshot.json"
 _BAK = "tasks_snapshot.bak"
 _VERSION = 1
+TIMELINE_AXIS = "master_pts_v1"
 
 
 def _path(bak: bool = False) -> str:
@@ -31,7 +32,9 @@ def _path(bak: bool = False) -> str:
 
 
 def save_session_snapshot(jobs: list[dict], marks: dict,
-                          files: list[str], clean: bool = False) -> tuple[bool, str]:
+                          files: list[str], clean: bool = False,
+                          manual: bool = False,
+                          context: dict | None = None) -> tuple[bool, str]:
     """原子写入任务快照。jobs/marks/files 由主窗口整理好传入。
 
     clean=True 表示正常退出：下次启动不再恢复（任务列表从空开始）；
@@ -42,10 +45,14 @@ def save_session_snapshot(jobs: list[dict], marks: dict,
         "version": _VERSION,
         "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "clean": bool(clean),
+        "manual": bool(manual),
+        "timeline_axis": TIMELINE_AXIS,
         "jobs": jobs,
         "marks": marks,
         "files": files,
     }
+    if isinstance(context, dict):
+        data.update(context)
     tmp = _path() + ".tmp"
     try:
         os.makedirs(config_dir(), exist_ok=True)
@@ -81,3 +88,22 @@ def load_session_snapshot() -> dict | None:
         if isinstance(data, dict) and data.get("version") == _VERSION:
             return data
     return None
+
+
+def marks_are_compatible(data: dict | None) -> bool:
+    """旧版快照的首尾标记是 OSD 横轴秒数，不能直接用于主镜头 PTS 轴。"""
+    return bool(data and data.get("timeline_axis") == TIMELINE_AXIS)
+
+
+def discard_session_snapshot() -> tuple[bool, str]:
+    """退出时选择不保存：写入空快照，让下次启动不再恢复本次任务。"""
+    return save_session_snapshot(
+        [], {"in": None, "out": None}, [], clean=True, manual=False,
+        context={
+            "active_file": "",
+            "active_tab": 0,
+            "selected_job_no": None,
+            "selected_segment": None,
+            "scan_records": {},
+            "clock_errors": {},
+        })

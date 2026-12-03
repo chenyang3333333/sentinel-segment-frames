@@ -13,6 +13,7 @@ CONFIG_NAME = "settings.json"
 
 @dataclass
 class Settings:
+    settings_rev: int = 5                        # 配置迁移版本，不参与业务流程
     # 分段
     time_base: str = "clock"             # clock（画面内置时间）| media（视频内时间）
     segment_mode: str = "ranges"         # ranges | fixed | custom
@@ -29,7 +30,7 @@ class Settings:
     # 抽帧
     extract_frames: bool = True
     sampling_mode: str = "time"           # time（每 N 秒）| fps | frame | count
-    frame_interval: float = 5.0           # time 模式：每 N 秒 1 张
+    frame_interval: float = 1.0           # time 模式：每 N 秒 1 张
     sampling_value: float = 0.0           # fps/frame/count 模式的参数，0 表示用该模式默认值
     skip_first_frame: bool = False
     quality_pct: int = 92                 # 图片质量 1~100，越大越清晰（内部换算 -q:v）
@@ -39,21 +40,30 @@ class Settings:
     scale_long: int = 0                   # 长边缩放像素，0 表示原始尺寸
     # 输出
     output_root: str = ""                 # 空表示 <程序目录>\output
-    container_mode: str = "auto"          # auto | mp4 | mkv | ts
+    frames_output_root: str = ""           # 独立抽帧输出根；空表示写回各任务原目录
+    container_mode: str = "mp4"           # 导出视频统一为 MP4
     concurrency: int = 2                  # 无损模式并发段数
     crf: int = 20
     preset: str = "medium"
+    hardware_encoder: str = "cpu"         # cpu | auto | h264_nvenc | h264_qsv | h264_amf | h264_mf
+    auto_encoder_choice: str = ""          # 自动模式首次测速后持久化的实际编码器
+    auto_encoder_signature: str = ""       # 硬件/驱动/FFmpeg签名，变化后重新测速
+    eta_seconds_per_span: float = 0.0      # 跨启动保留的任务耗时/内容秒数
+    eta_samples: int = 0
     base_wallclock: str = ""              # 视频 0 点对应的墙钟时间，可空
     verify_after: bool = True
     keep_pts: bool = False                # 段文件保留画面时间轴（start_time=当天秒）；
-                                          # 关闭时时间轴从 0 开始（播放器兼容性最好）
+                                          # 默认关闭：时间轴从 0 开始，播放器兼容性最好
     # 界面
     dark: bool = True
+    performance_mode: str = "auto"       # auto | low | standard
     window_w: int = 1440
     window_h: int = 900
-    preview_quality: int = 0             # 预览代理短边高度：0 原画 / 1080 / 720 / 540
+    preview_quality: int = 540           # 预览代理短边高度：0 原画 / 1080 / 720 / 540
     last_input_dir: str = ""
     last_output_dir: str = ""
+    task_sheet_path: str = ""             # 已记住的拍摄表文件；文件失效时重新选择
+    task_sheet_pinned: bool = False       # 固定拍摄表路径后不能取消
     ui_split: str = ""                   # 四处分栏的尺寸 JSON：下次启动照原样恢复
 
 
@@ -72,6 +82,10 @@ def load_settings() -> Settings:
     except Exception:
         return s
     data = data or {}
+    try:
+        previous_rev = int(data.get("settings_rev") or 1)
+    except (TypeError, ValueError):
+        previous_rev = 1
     # 旧配置只有 -q:v（2~31），换算成 1~100；旧默认 2 会变成 100，不悄悄降画质
     if "quality_pct" not in data and data.get("jpg_quality") is not None:
         from .quality import qv_to_pct
@@ -80,10 +94,26 @@ def load_settings() -> Settings:
     for k, v in data.items():
         if k in known and v is not None:
             setattr(s, k, v)
+    if previous_rev < 5:
+        # 绝对 PTS 会写成很大的 start_time，部分播放器会黑屏或打不开。
+        # 旧配置统一迁到 0 起点；需要核对播放器时间轴时仍可在界面临时开启。
+        s.keep_pts = False
+    if previous_rev < 4 and int(s.preview_quality or 0) == 0:
+        s.preview_quality = 540
+    if "task_sheet_pinned" not in data and s.task_sheet_path:
+        # 旧版“保存本次路径”没有单独锁定字段；迁移时按已固定处理。
+        s.task_sheet_pinned = True
+    s.settings_rev = 5
     if s.sampling_mode not in ("time", "fps", "frame", "count"):
         s.sampling_mode = "time"
     if s.image_format not in ("jpg", "png"):
         s.image_format = "jpg"
+    if s.performance_mode not in ("auto", "low", "standard"):
+        s.performance_mode = "auto"
+    if s.hardware_encoder not in (
+            "cpu", "auto", "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"):
+        s.hardware_encoder = "cpu"
+    s.container_mode = "mp4"
     return s
 
 
@@ -118,6 +148,7 @@ def params_fingerprint(s: Settings) -> str:
     keys = (
         "time_base", "segment_mode", "seg_length", "custom_cuts", "custom_ranges",
         "precision_mode", "snap_policy", "min_tail", "container_mode", "crf", "preset",
+        "keep_pts",
     )
     payload = {k: getattr(s, k) for k in keys}
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)

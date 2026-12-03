@@ -1,16 +1,18 @@
-"""轨道切换改成双击：单点不再换片，主镜头跟着切到的那一路走。
+"""轨道切换改成双击：单点不换片，双击只切预览。
 
 背景：四条轨道上下只隔 7px，以前随便点一下就换播放器，标注途中手一抖就把正在看的
-那一路换掉了。现在单点只给一句提示，双击才切；切过去时「主镜头」下拉一起跟着换，
-免得切到右路却还按左路当主镜头去排任务。
+那一路换掉了。现在单点只给一句提示，双击才切预览；已有任务的主镜头和横轴保持不变。
 """
 from __future__ import annotations
 
+import datetime as _dt
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+from types import MethodType, SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -20,6 +22,7 @@ from PyQt6.QtGui import QMouseEvent                       # noqa: E402
 from PyQt6.QtWidgets import QApplication                  # noqa: E402
 
 from src.paths import config_dir                          # noqa: E402
+from src.clock import ClockAnchor                         # noqa: E402
 from src.ui.main_window import MainWindow                 # noqa: E402
 from src.ui.widgets import TimelineTrack, TimelineWidget  # noqa: E402
 
@@ -94,7 +97,7 @@ class TrackSwitchTest(unittest.TestCase):
 
 
 class MasterFollowTest(unittest.TestCase):
-    """双击切到某一路后，任务区的「主镜头」下拉要跟着换成那一路。"""
+    """双击切轨只切预览，已有任务继续使用自己的主镜头。"""
 
     @classmethod
     def setUpClass(cls):
@@ -126,19 +129,8 @@ class MasterFollowTest(unittest.TestCase):
         self.w.deleteLater()
         self.app.processEvents()
 
-    def test_follow_master_switches_combo(self):
-        self.w._follow_master_to(self.right)
-        self.assertEqual(self.w.cmb_master.currentData(), self.right)
-        self.w._follow_master_to(self.left)
-        self.assertEqual(self.w.cmb_master.currentData(), self.left)
-
-    def test_follow_master_ignores_unknown_path(self):
-        before = self.w.cmb_master.currentData()
-        self.w._follow_master_to(os.path.join(tempfile.gettempdir(), "nope.mp4"))
-        self.assertEqual(self.w.cmb_master.currentData(), before)
-
-    def test_track_activated_switches_preview_and_master(self):
-        """双击轨道（trackActivated）→ 预览换片 + 主镜头跟着换。"""
+    def test_track_activated_switches_preview_only(self):
+        """双击轨道只切预览，已有任务的主镜头和横轴不变。"""
         self.w.files = [self.left, self.right]
         self.w.table.blockSignals(True)
         self.w.table.setRowCount(2)
@@ -150,10 +142,136 @@ class MasterFollowTest(unittest.TestCase):
             item.setData(Qt.ItemDataRole.UserRole, p)
             self.w.table.setItem(i, 0, item)
         self.w.table.blockSignals(False)
+        self.w.cmb_master.setCurrentIndex(self.w.cmb_master.findData(self.left))
 
         self.w._on_track_clicked(self.right)
         self.assertEqual(self.w.table.currentRow(), 1)
-        self.assertEqual(self.w.cmb_master.currentData(), self.right)
+        self.assertEqual(self.w.cmb_master.currentData(), self.left)
+
+    def test_track_activated_keeps_selected_job_master(self):
+        """切预览不修改已有任务的主镜头，任务选区留在原轨道。"""
+        self.w._jobs = [{
+            "ranges": "00:00:10-00:00:20", "master": self.left,
+            "no": 1, "name": "测试任务", "label": "", "count": 1,
+        }]
+        self.w._refresh_jobs()
+        self.w.tbl_jobs.selectRow(0)
+        self.w.cmb_master.setCurrentIndex(self.w.cmb_master.findData(self.left))
+        self.w.table.blockSignals(True)
+        self.w.table.setRowCount(2)
+        self.w.rows = {self.left: 0, self.right: 1}
+        for i, path in enumerate((self.left, self.right)):
+            from PyQt6.QtWidgets import QTableWidgetItem
+
+            item = QTableWidgetItem(path)
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            self.w.table.setItem(i, 0, item)
+        self.w.table.blockSignals(False)
+
+        self.w._on_track_clicked(self.right)
+        self.assertEqual(self.w._jobs[0]["master"], self.left)
+        self.assertEqual(self.w.tbl_jobs.item(0, 3).text(), "左")
+        self.assertEqual(self.w.cmb_master.currentData(), self.left)
+
+    def test_new_job_uses_current_preview_track(self):
+        """已有任务横轴不动；随后新建的任务使用当前预览轨道。"""
+        self.w.cur_path = self.right
+        self.w.cmb_master.setCurrentIndex(self.w.cmb_master.findData(self.left))
+
+        ok = self.w._push_job("18:03:30-18:03:40")
+
+        self.assertTrue(ok)
+        self.assertEqual(self.w._jobs[-1]["master"], self.right)
+
+
+class TrackClockMapTest(unittest.TestCase):
+    """纯逻辑测试：不创建 Qt 窗口，避免多媒体对象回收干扰全套回归。"""
+
+    class _Timeline:
+        def __init__(self, playhead: float):
+            self.playhead = playhead
+
+        def set_playhead(self, seconds: float, follow=None) -> None:
+            self.playhead = seconds
+
+    def _fake(self, base: float):
+        target = os.path.join(tempfile.gettempdir(), "哨兵", "008右.mp4")
+        fake = SimpleNamespace(
+            cur_path=os.path.join(tempfile.gettempdir(), "哨兵", "008左.mp4"),
+            cur_clock=ClockAnchor(ok=True, offset=base),
+            timeline=self._Timeline(120.0),
+            cache={target: {"info": SimpleNamespace(duration=600.0)}},
+            _track_data={}, cur_info=SimpleNamespace(duration=600.0),
+            vplayer=SimpleNamespace(seek=mock.Mock()),
+            _clock_switch_target=None,
+            _alignment_epoch=None,
+            _timeline_base_epoch=None,
+            log=mock.Mock(), _update_now_label=mock.Mock())
+        fake._sibling_tracks = lambda _path: [fake.cur_path, target]
+        fake._timeline_master_path = MethodType(
+            MainWindow._timeline_master_path, fake)
+        fake._anchor_for_path = MethodType(MainWindow._anchor_for_path, fake)
+        fake._clock_standard_for = MethodType(
+            MainWindow._clock_standard_for, fake)
+        fake._timeline_master = MethodType(
+            MainWindow._timeline_master, fake)
+        fake._display_from_local = MethodType(
+            MainWindow._display_from_local, fake)
+        fake._local_from_display = MethodType(
+            MainWindow._local_from_display, fake)
+        return fake, target
+
+    def test_switch_preserves_internal_time_across_29_and_30_fps(self):
+        base = _dt.datetime(2026, 11, 9).timestamp()
+        fake, target = self._fake(base)
+        fake._track_data[target] = {
+            "anchor": ClockAnchor(ok=True, offset=base + 1.0)}
+        start, pending = MainWindow._switch_start_for_path(fake, target, True)
+        self.assertAlmostEqual(start, 119.0, places=3)
+        self.assertIsNone(pending)
+
+    def test_missing_target_anchor_waits_then_corrects(self):
+        base = _dt.datetime(2026, 11, 9).timestamp()
+        fake, target = self._fake(base)
+        with mock.patch("src.ui.main_window.load_cached_clock", return_value=None):
+            start, pending = MainWindow._switch_start_for_path(fake, target, True)
+        self.assertAlmostEqual(start, 120.0, places=3)
+        self.assertAlmostEqual(pending, base + 120.0, places=3)
+
+        fake.cur_path = target
+        fake._clock_switch_target = pending
+        MainWindow._apply_pending_clock_switch(
+            fake, target, ClockAnchor(ok=True, offset=base + 1.0))
+        self.assertAlmostEqual(fake.timeline.playhead, 119.0, places=3)
+        fake.vplayer.seek.assert_called_once_with(119.0)
+
+    def test_task_master_is_selected_as_standard(self):
+        base = _dt.datetime(2026, 11, 9).timestamp()
+        fake, target = self._fake(base)
+        fake.cur_clock = ClockAnchor(
+            ok=True, offset=base, scanned=True,
+            samples=[[100.0, "", "", 1], [200.0, "", "", 1]],
+            jumps=[[100.0, base + 0.5, 0], [200.0, base + 1.0, 0]])
+        fake._track_data[target] = {
+            "anchor": ClockAnchor(
+                ok=True, offset=base + 10.0, scanned=True,
+                samples=[[100.0, "", "", 1], [200.0, "", "", 1]],
+                jumps=[[100.0, base + 11.5, 0], [200.0, base + 13.0, 0]])}
+        path, anchor = MainWindow._clock_standard_for(
+            fake, [fake.cur_path, target])
+        self.assertEqual(path, fake.cur_path)
+        self.assertIs(anchor, fake.cur_clock)
+
+    def test_missing_master_clock_does_not_fall_back_to_another_track(self):
+        base = _dt.datetime(2026, 11, 9).timestamp()
+        fake, target = self._fake(base)
+        fake.cur_clock = ClockAnchor(ok=False)
+        fake._track_data[target] = {
+            "anchor": ClockAnchor(ok=True, offset=base + 1.0)}
+        path, anchor = MainWindow._clock_standard_for(
+            fake, [fake.cur_path, target])
+        self.assertEqual(path, fake.cur_path)
+        self.assertIsNone(anchor)
 
 
 if __name__ == "__main__":

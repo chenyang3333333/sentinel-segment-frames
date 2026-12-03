@@ -1,9 +1,9 @@
-"""扫描调度：单扫 / 全部扫两种模式，四路并行、切走不打断、同一文件不重复起任务。
+"""扫描调度：全队列一次完成时钟与码流扫描，四路并行、同一文件不重复起任务。
 
 锁死的行为（改动前是串行逐条，切走就等；现在是并发池 + 独立线程池）：
   ① 全部扫一次把队列铺满，同时在跑不超过 RESCAN_LIMIT（四路一组正好装满）；
   ② 一条完成后立刻补位，总数不变；
-  ③ 单扫切到别的视频，原任务仍在在跑表里继续，不被取消、也不重复起第二个；
+  ③ 后台扫描切到别的视频，原任务仍在跑表里继续，不被取消、也不重复起第二个；
   ④ 全部完成才恢复按钮，中途一直禁用。
 """
 from __future__ import annotations
@@ -39,14 +39,19 @@ class RescanScheduleTest(unittest.TestCase):
         # 不真的跑 OCR：只记录谁被起了，由用例自己模拟完成回调
         self.win._launch_scan = self._fake_launch
 
+    def tearDown(self):
+        self.win.close()
+        self.win.deleteLater()
+        self.app.processEvents()
+
     def _fake_launch(self, path: str, kind: str) -> None:
         self.win._rescan_inflight[path] = kind
         self.win._batch_running.add(path)
         self.launched.append(path)
 
     def _finish(self, path: str) -> None:
-        self.win._rescan_inflight.pop(path, None)
-        self.win._rescan_step_done(path)
+        kind = self.win._rescan_inflight.pop(path, "")
+        self.win._rescan_step_done(path, kind)
 
     def _queue_all(self, paths: list[str]) -> None:
         self.win.files = list(paths)
@@ -73,10 +78,71 @@ class RescanScheduleTest(unittest.TestCase):
             running = list(self.win._rescan_inflight)
             self._finish(running[0])          # 只结束真正还在跑的
             if self.win._rescan_queue:
-                self.assertFalse(self.win.btn_jumps.isEnabled())
-        self.assertTrue(self.win.btn_jumps.isEnabled())
-        self.assertTrue(self.win.btn_defects.isEnabled())
+                self.assertFalse(self.win.btn_scan.isEnabled())
+        self.assertTrue(self.win.btn_scan.isEnabled())
         self.assertEqual(self.win._rescan_done, 6)
+        self.assertEqual(self.win.lbl_jumps.text(), "时钟 100%")
+
+    def test_全队列按钮同时安排时钟和码流(self):
+        paths = _paths(3)
+        self.win.files = list(paths)
+        self.win.scan_all_queue()
+        self.assertEqual(self.win._rescan_total, 6)
+        self.assertEqual(self.win._rescan_kind_total,
+                         {"clock": 3, "defects": 3})
+        self.assertEqual([kind for _path, kind in self.win._rescan_queue],
+                         ["clock"] * 3)
+
+    def test_全队列扫描在处理任务期间只排队(self):
+        self.win.files = _paths(2)
+        self.win.worker = object()
+        self.win.scan_all_queue()
+        self.assertTrue(self.win._scan_waiting)
+        self.assertEqual(self.launched, [])
+        self.win.worker = None
+
+    def test_全队列完成后两个进度都收口到100(self):
+        paths = _paths(4)
+        self.win.files = list(paths)
+        self.win.scan_all_queue()
+        while self.win._rescan_inflight or self.win._rescan_queue:
+            self._finish(next(iter(self.win._rescan_inflight)))
+        self.assertEqual(self.win.lbl_jumps.text(), "时钟 100%")
+        self.assertEqual(self.win.lbl_defects.text(), "码流 100%")
+
+    def test_单条采样进度按全队列折算(self):
+        paths = _paths(4)
+        self._queue_all(paths)
+        first = next(iter(self.win._rescan_inflight))
+        self.win._on_clock_progress(first, "正在顺序扫描全片时钟 50%")
+        self.assertEqual(self.win.lbl_jumps.text(), "时钟 12%")
+        self._finish(first)
+        self.assertEqual(self.win.lbl_jumps.text(), "时钟 25%")
+
+    def test_输入队列表格逐行显示时钟和码流(self):
+        paths = _paths(2)
+        self.win.files = list(paths)
+        self.win.rows = {}
+        self.win.table.setRowCount(2)
+        self.win.table.setColumnCount(4)
+        from PyQt6.QtWidgets import QTableWidgetItem
+        for row, path in enumerate(paths):
+            first = QTableWidgetItem(path)
+            self.win.table.setItem(row, 0, first)
+            self.win.table.setItem(row, 3, QTableWidgetItem("—"))
+            self.win.rows[path] = row
+        self.win._track_data[paths[0]] = {
+            "anchor": object(), "integrity": "码流完整"}
+        self.win._refresh_scan_cells()
+        self.assertEqual(self.win.table.horizontalHeaderItem(3).text(), "扫描")
+        self.assertEqual(self.win.table.item(0, 3).text(), "时钟 ✓｜码流 ✓")
+        self.assertIn("时钟", self.win.table.item(1, 3).text())
+
+    def test_当前单轨预读不会禁用全队列扫描(self):
+        self.win.btn_scan.setEnabled(False)
+        self.win._clock_single_inflight.add(_paths(1)[0])
+        self.win._refresh_scan_buttons()
+        self.assertTrue(self.win.btn_scan.isEnabled())
 
     def test_单扫切走任务继续且不重复起(self):
         path = _paths(2)[0]

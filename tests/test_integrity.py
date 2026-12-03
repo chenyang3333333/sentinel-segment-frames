@@ -130,6 +130,7 @@ class Mp4FileTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="sentinel_int_")
+        cls.cache = os.path.join(cls.tmp, "defect_cache.json")
         cls.pair = _make_samples(cls.tmp)
         if cls.pair is None:
             raise unittest.SkipTest("本机 ffmpeg 不支持生成测试素材")
@@ -148,7 +149,7 @@ class Mp4FileTest(unittest.TestCase):
         self.assertAlmostEqual(idx.duration, 6.0, places=2)
 
     def test_clean_file(self):
-        r = scan_integrity(self.pair[0], 6.0, 30.0)
+        r = scan_integrity(self.pair[0], 6.0, 30.0, self.cache)
         self.assertEqual(r.source, "index")
         self.assertTrue(r.ok)
         self.assertEqual(r.defects, [])
@@ -156,7 +157,7 @@ class Mp4FileTest(unittest.TestCase):
 
     def test_dropped_frames_found(self):
         """第 60~90 帧（2.0~3.0 秒）被抽掉，应恰好报这一处。"""
-        r = scan_integrity(self.pair[1], 6.0, 30.0)
+        r = scan_integrity(self.pair[1], 6.0, 30.0, self.cache)
         self.assertEqual(r.source, "index")
         self.assertFalse(r.ok)
         self.assertEqual(len(r.defects), 1)
@@ -173,9 +174,83 @@ class Mp4FileTest(unittest.TestCase):
         self.assertIsNone(read_track_index(other))
 
     def test_missing_file_is_report_not_raise(self):
-        r = scan_integrity(os.path.join(self.tmp, "nope.mp4"), 10.0, 30.0)
+        r = scan_integrity(os.path.join(self.tmp, "nope.mp4"), 10.0, 30.0,
+                           self.cache)
         self.assertFalse(r.ok)
         self.assertTrue(r.message)
+
+
+class IntegrityCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sentinel_cache_")
+        self.video = os.path.join(self.tmp, "sample.mp4")
+        self.cache = os.path.join(self.tmp, "defect_cache.json")
+        with open(self.video, "wb") as stream:
+            stream.write(b"not a real video")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _report() -> IntegrityReport:
+        return IntegrityReport(
+            ok=False, message="有丢帧", source="index", duration=10.0,
+            fps=30.0, frames=299, expect=300, missing=1, max_gap=0.1,
+            defects=[Defect(2.0, 1, 0.1)])
+
+    def test_second_scan_uses_persistent_cache(self):
+        from unittest import mock
+
+        with mock.patch("src.integrity._scan_index",
+                        return_value=self._report()) as indexed, \
+                mock.patch("src.integrity._scan_packets") as packets:
+            first = scan_integrity(self.video, 10.0, 30.0, self.cache)
+            second = scan_integrity(self.video, 10.0, 30.0, self.cache)
+        self.assertEqual(indexed.call_count, 1)
+        packets.assert_not_called()
+        self.assertEqual(first.to_dict()["defects"], second.to_dict()["defects"])
+        self.assertEqual(second.frames, 299)
+
+    def test_file_change_invalidates_cache(self):
+        from unittest import mock
+
+        with mock.patch("src.integrity._scan_index",
+                        return_value=self._report()) as indexed:
+            scan_integrity(self.video, 10.0, 30.0, self.cache)
+            with open(self.video, "ab") as stream:
+                stream.write(b"changed")
+            scan_integrity(self.video, 10.0, 30.0, self.cache)
+        self.assertEqual(indexed.call_count, 2)
+
+    def test_parameters_invalidate_cache(self):
+        from unittest import mock
+
+        with mock.patch("src.integrity._scan_index",
+                        return_value=self._report()) as indexed:
+            scan_integrity(self.video, 10.0, 30.0, self.cache)
+            scan_integrity(self.video, 11.0, 30.0, self.cache)
+            scan_integrity(self.video, 10.0, 25.0, self.cache)
+        self.assertEqual(indexed.call_count, 3)
+
+    def test_corrupt_cache_falls_back_and_is_replaced(self):
+        from unittest import mock
+
+        with open(self.cache, "w", encoding="utf-8") as stream:
+            stream.write("{broken")
+        with mock.patch("src.integrity._scan_index",
+                        return_value=self._report()) as indexed:
+            report = scan_integrity(self.video, 10.0, 30.0, self.cache)
+        self.assertEqual(indexed.call_count, 1)
+        self.assertEqual(report.frames, 299)
+        import json
+        with open(self.cache, "r", encoding="utf-8") as stream:
+            data = json.load(stream)
+        keys = list(data["entries"])
+        self.assertEqual(len(keys), 1)
+        self.assertIn(os.path.normcase(os.path.abspath(self.video)), keys[0])
+        self.assertIn(str(os.path.getsize(self.video)), keys[0])
+        self.assertIn("10.000000", keys[0])
+        self.assertIn("30.000000", keys[0])
 
 
 if __name__ == "__main__":

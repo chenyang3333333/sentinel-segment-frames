@@ -8,6 +8,7 @@ import datetime as dt
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -151,6 +152,15 @@ class TestFindPtsForEpoch(unittest.TestCase):
                                  probe=self._probe())
         self.assertIsNone(got)
 
+    def test_last_second_uses_last_frame_not_duration_boundary(self):
+        def probe(pts):
+            if pts >= 6.0:                    # 与 ffmpeg -ss 6 在 6 秒片尾一致
+                return None
+            return float(int(DAY0 + 10.0 + pts))
+
+        got = find_pts_for_epoch("", DAY0 + 15.0, 5.0, 6.0, FPS, probe=probe)
+        self.assertAlmostEqual(got, 5.0, delta=0.5 / FPS)
+
     def test_returns_real_frame_pts(self):
         """VFR 素材：返回抽到的那一帧的真实 pts，而不是估算值。"""
         def probe(pts):
@@ -161,6 +171,179 @@ class TestFindPtsForEpoch(unittest.TestCase):
         self.assertIsNotNone(got)
         self.assertGreaterEqual(got + 1e-6, 10.0)
         self.assertLess(got, 10.0 + 2.0 / FPS)
+
+    def test_frame_probe_retries_neighbor_after_low_confidence(self):
+        """目标帧曝光过重时复查邻帧，并返回邻帧真实 PTS。"""
+        from unittest import mock
+        from src.clock import _frame_probe
+
+        class Reader:
+            def read_scored(self, png):
+                pts = float(png.decode())
+                if abs(pts - 10.0) < 1e-6:
+                    return dt.datetime.fromtimestamp(DAY0 + 10), 0.2
+                return dt.datetime.fromtimestamp(int(DAY0 + pts)), 0.9
+
+            def read(self, png):
+                return self.read_scored(png)[0]
+
+        def grab(_path, pts, timeout=60.0):
+            real = round(pts * FPS) / FPS
+            return real, f"{real:.6f}".encode()
+
+        with mock.patch("src.clock.grab_frame_at", grab):
+            got, epoch = _frame_probe("", Reader(), 1.0 / FPS, 60.0)(10.0)
+        self.assertAlmostEqual(got, 10.0 - 1.0 / FPS, places=5)
+        self.assertEqual(epoch, DAY0 + 9)
+
+    def test_frame_probe_tries_next_frame_when_previous_unreadable(self):
+        from unittest import mock
+        from src.clock import _frame_probe
+
+        class Reader:
+            def read(self, png):
+                pts = float(png.decode())
+                return (dt.datetime.fromtimestamp(int(DAY0 + pts))
+                        if pts >= 10.0 else None)
+
+            def read_scored(self, png):
+                pts = float(png.decode())
+                if abs(pts - 10.0) < 1e-6:
+                    return None, None
+                return self.read(png), 0.9
+
+        def grab(_path, pts, timeout=60.0):
+            real = round(pts * FPS) / FPS
+            return real, f"{real:.6f}".encode()
+
+        with mock.patch("src.clock.grab_frame_at", grab):
+            got, epoch = _frame_probe("", Reader(), 1.0 / FPS, 60.0)(10.0)
+        self.assertAlmostEqual(got, 10.0 + 1.0 / FPS, places=5)
+        self.assertEqual(epoch, DAY0 + 10)
+
+    def test_frame_probe_returns_none_when_neighbors_also_fail(self):
+        from unittest import mock
+        from src.clock import _frame_probe
+
+        class Reader:
+            @staticmethod
+            def read(_png):
+                return None
+
+        with mock.patch("src.clock.grab_frame_at",
+                        lambda _path, pts, timeout=60.0: (pts, b"png")):
+            got, epoch = _frame_probe("", Reader(), 1.0 / FPS, 60.0)(10.0)
+        self.assertEqual(got, 10.0)
+        self.assertIsNone(epoch)
+
+    def test_frame_probe_reuses_neighbor_frame_cache(self):
+        from unittest import mock
+        from src.clock import _frame_probe
+
+        class Reader:
+            def read_scored(self, png):
+                pts = float(png.decode())
+                confidence = 0.2 if abs(pts - 10.0) < 1e-6 else 0.9
+                return dt.datetime.fromtimestamp(int(DAY0 + pts)), confidence
+
+        calls = []
+
+        def grab(_path, pts, timeout=60.0):
+            real = round(pts * FPS) / FPS
+            calls.append(real)
+            return real, f"{real:.6f}".encode()
+
+        with mock.patch("src.clock.grab_frame_at", grab):
+            probe = _frame_probe("", Reader(), 1.0 / FPS, 60.0)
+            first = probe(10.0)
+            second = probe(10.0 - 1.0 / FPS)
+        self.assertEqual(first, second)
+        self.assertEqual(len(calls), len(set(calls)))
+        self.assertEqual(len(calls), 2)
+
+    def test_frame_probe_decodes_one_window_for_neighbor_queries(self):
+        """真实视频路径下，相邻查询共用一次连续解码。"""
+        from unittest import mock
+        from src.clock import _frame_probe
+
+        class Reader:
+            @staticmethod
+            def read_scored(png):
+                pts = float(png.decode())
+                return dt.datetime.fromtimestamp(int(DAY0 + pts)), 0.9
+
+        pts = [9.5 + i / FPS for i in range(int(1.0 * FPS) + 1)]
+        pngs = [f"{item:.6f}".encode() for item in pts]
+        with mock.patch("src.clock.grab_frames_window",
+                        return_value=(pts, pngs)) as window, \
+                mock.patch("src.clock.grab_frame_at") as direct:
+            probe = _frame_probe("source.mp4", Reader(), 1.0 / FPS, 60.0)
+            first = probe(10.0)
+            second = probe(10.0 + 1.0 / FPS)
+            previous = probe(10.0 - 1.0 / FPS)
+
+        window.assert_called_once()
+        direct.assert_not_called()
+        self.assertAlmostEqual(first[0], 10.0, places=5)
+        self.assertAlmostEqual(second[0], 10.0 + 1.0 / FPS, places=5)
+        self.assertAlmostEqual(previous[0], 10.0 - 1.0 / FPS, places=5)
+        self.assertEqual(first[1], DAY0 + 10)
+
+    def test_frame_probe_neighbor_retry_uses_decoded_window(self):
+        """窗口内目标帧低置信度时直接复查邻帧，不再启动单帧 ffmpeg。"""
+        from unittest import mock
+        from src.clock import _frame_probe
+
+        class Reader:
+            @staticmethod
+            def read_scored(png):
+                pts = float(png.decode())
+                confidence = 0.2 if abs(pts - 10.0) < 1e-6 else 0.9
+                return dt.datetime.fromtimestamp(int(DAY0 + pts)), confidence
+
+        pts = [9.5 + i / FPS for i in range(int(1.0 * FPS) + 1)]
+        pngs = [f"{item:.6f}".encode() for item in pts]
+        with mock.patch("src.clock.grab_frames_window",
+                        return_value=(pts, pngs)) as window, \
+                mock.patch("src.clock.grab_frame_at") as direct:
+            got, epoch = _frame_probe(
+                "source.mp4", Reader(), 1.0 / FPS, 60.0)(10.0)
+
+        window.assert_called_once()
+        direct.assert_not_called()
+        self.assertAlmostEqual(got, 10.0 - 1.0 / FPS, places=5)
+        self.assertEqual(epoch, DAY0 + 9)
+
+    def test_frame_probe_falls_back_to_direct_frame_outside_window(self):
+        """窗口没有覆盖目标时保留原单帧抽取回退。"""
+        from unittest import mock
+        from src.clock import _frame_probe
+
+        class Reader:
+            @staticmethod
+            def read_scored(png):
+                pts = float(png.decode())
+                return dt.datetime.fromtimestamp(int(DAY0 + pts)), 0.9
+
+        with mock.patch("src.clock.grab_frames_window",
+                        return_value=([9.9], [b"9.900000"])), \
+                mock.patch("src.clock.grab_frame_at",
+                           return_value=(11.0, b"11.000000")) as direct:
+            got, epoch = _frame_probe(
+                "source.mp4", Reader(), 1.0 / FPS, 60.0)(11.0)
+
+        direct.assert_called_once_with("source.mp4", 11.0)
+        self.assertAlmostEqual(got, 11.0, places=5)
+        self.assertEqual(epoch, DAY0 + 11)
+
+    def test_frame_window_timeout_returns_empty_without_hanging(self):
+        import subprocess
+        from unittest import mock
+        from src.clock import _run_frame_pipe
+
+        with mock.patch("src.clock.subprocess.run",
+                        side_effect=subprocess.TimeoutExpired("ffmpeg", 1)):
+            self.assertEqual(_run_frame_pipe(["ffmpeg"], 1.0), ([], []))
 
 
 class TestJumpTable(unittest.TestCase):
@@ -215,6 +398,57 @@ class TestJumpTable(unittest.TestCase):
         self.assertAlmostEqual(p0, 10.0, places=3)
         self.assertAlmostEqual(p1, 30.0, places=3)
 
+    def test_slow_drift_is_interpolated_between_samples(self):
+        base = DAY0 + 1000.0
+        a = ClockAnchor(
+            ok=True, offset=base, scanned=True,
+            jumps=[[100.0, base + 1.0, 0],
+                   [200.0, base + 3.0, 0]])
+        self.assertAlmostEqual(a.offset_at(150.0) - DAY0, 1002.0, places=3)
+        self.assertAlmostEqual(a.offset_at(175.0) - DAY0, 1002.5, places=3)
+
+    def test_jump_stays_hard_switch(self):
+        base = DAY0 + 1000.0
+        a = ClockAnchor(
+            ok=True, offset=base, scanned=True,
+            jumps=[[100.0, base + 84.0, 1, base + 0.5]])
+        self.assertAlmostEqual(a.offset_at(99.0) - DAY0, 1000.495, places=3)
+        self.assertAlmostEqual(a.offset_at(100.0) - DAY0, 1084.0, places=3)
+
+    def test_relative_drift_marks_first_alignment_crossing(self):
+        base = DAY0 + 1000.0
+        master = ClockAnchor(
+            ok=True, offset=base, scanned=True,
+            samples=[[100.0, "", "", 1], [200.0, "", "", 1]])
+        follower = ClockAnchor(
+            ok=True, offset=base + 10.0, scanned=True,
+            samples=[[100.0, "", "", 1], [200.0, "", "", 1]],
+            jumps=[[100.0, base + 10.9, 0], [200.0, base + 12.0, 0]])
+        events = follower.relative_drift_events(master, threshold=0.8)
+        self.assertEqual(len(events), 1)
+        self.assertAlmostEqual(events[0]["pts"], 100.0, places=3)
+        self.assertAlmostEqual(events[0]["delta"], 0.9, places=3)
+
+    def test_slow_drift_marks_own_track_without_master_comparison(self):
+        base = DAY0 + 1000.0
+        anchor = ClockAnchor(
+            ok=True, offset=base, scanned=True,
+            samples=[[100.0, "", "", 1], [200.0, "", "", 1]],
+            jumps=[[100.0, base + 1.0, 0], [200.0, base + 1.4, 0]])
+        events = anchor.slow_drift_events(threshold=0.8)
+        self.assertEqual(len(events), 1)
+        self.assertAlmostEqual(events[0]["pts"], 100.0, places=3)
+        self.assertAlmostEqual(events[0]["delta"], 1.0, places=3)
+
+    def test_slow_drift_baseline_resets_after_hard_jump(self):
+        base = DAY0 + 1000.0
+        anchor = ClockAnchor(
+            ok=True, offset=base, scanned=True,
+            samples=[[100.0, "", "", 1], [200.0, "", "", 1]],
+            jumps=[[100.0, base + 100.0, 1, base],
+                   [200.0, base + 100.5, 0, base + 100.0]])
+        self.assertEqual(anchor.slow_drift_events(threshold=0.8), [])
+
 
 class TestScanJumps(unittest.TestCase):
     """全片扫描：用假的抽帧 + 假 OCR 验证能找出跳变位置和跳变量。"""
@@ -249,6 +483,23 @@ class TestScanJumps(unittest.TestCase):
         jumps, samples = self._scan(600.0, [], 6)
         self.assertFalse([j for j in jumps if j[2]], jumps)   # 无突变
         self.assertTrue(all(s[3] for s in samples), samples)
+
+    def test_long_scan_reuses_sequential_keyframe_batch(self):
+        """长片采样一次顺序读取关键帧，不再为每个采样点随机 seek。"""
+        base = ClockAnchor(ok=True, offset=DAY0)
+        pts = [100.0, 200.0, 300.0, 400.0, 500.0, 600.0]
+        pngs = [f"{p:.6f}".encode() for p in pts]
+        reader = self._Reader([])
+        with mock.patch(
+                "src.clock.grab_clock_samples",
+                return_value=(pts, pngs)) as batch, \
+                mock.patch("src.clock.grab_frame_at") as direct:
+            jumps, samples = scan_clock_jumps(
+                "source.mp4", 600.0, base, reader=reader, steps=6)
+        batch.assert_called_once()
+        direct.assert_not_called()
+        self.assertEqual(len(samples), 6)
+        self.assertFalse([j for j in jumps if j[2]], jumps)
 
     def test_single_jump(self):
         jumps, _s = self._scan(600.0, [(240.0, 84.0)], 6)
@@ -295,6 +546,12 @@ class TestScanJumps(unittest.TestCase):
         # 偏移逐点跟进后，每个采样点的残余只剩区间内的漂移增量（<tol），
         # 全部标记为吻合——漂移既不误判成跳变，也不让画面时间偏掉
         self.assertTrue(all(s[3] for s in samples), samples)
+
+    def test_osd_subsecond_quantization_does_not_shift_clock(self):
+        """短片采样落在秒中间时，不能被当成缓慢漂移。"""
+        jumps, _samples = self._scan(6.0, [], 6)
+        self.assertTrue(all(abs(float(j[1]) - DAY0) < 0.05 for j in jumps),
+                        jumps)
 
     def test_two_jumps_like_field_sample(self):
         jumps, _s = self._scan(1000.0, [(300.0, 84.0), (700.0, 277.0)], 10)
@@ -375,13 +632,114 @@ class TestLandRangeTail(unittest.TestCase):
             return 90.0
 
         with mock.patch("src.worker.find_pts_for_epoch", fake_find):
-            out, fixed = _W()._land_ranges(
+            out, fixed, _pairs = _W()._land_ranges(
                 "x.mp4", info, anchor, DAY0,
                 [(90.0, 190.0)], [(1090.0, 1190.0)], "")
         self.assertEqual(len(out), 1)
         self.assertAlmostEqual(out[0][0], 90.0, places=3)
         self.assertAlmostEqual(out[0][1], 106.0, places=3)
-        self.assertEqual(fixed, 0)      # 起点本来就准，只是段尾被收短了
+        self.assertEqual(fixed, 1)      # 慢漂移和跳变都由主镜头两个端点决定
+
+    def test_both_endpoints_land_with_slow_drift(self):
+        from unittest import mock
+        from src.worker import JobWorker
+
+        class _Sig:
+            @staticmethod
+            def emit(*_a, **_k):
+                pass
+
+        class _W:
+            log_signal = _Sig()
+            _land_ranges = JobWorker._land_ranges
+
+        base = DAY0 + 1000.0
+        anchor = ClockAnchor(ok=True, offset=base, jump_pts=0.0, scanned=True)
+        info = type("I", (), {"fps_float": FPS, "duration": 600.0})()
+
+        def fake_find(path, target, guess, duration, fps, *a, **k):
+            if abs(target - (DAY0 + 1120.0)) < 0.5:
+                return 122.0       # 终点时钟比码流走得快，实际晚 2 秒才到目标秒
+            return 10.0
+
+        with mock.patch("src.worker.find_pts_for_epoch", fake_find):
+            out, fixed, _pairs = _W()._land_ranges(
+                "x.mp4", info, anchor, DAY0,
+                [(10.0, 110.0)], [(1010.0, 1120.0)], "")
+        self.assertEqual(out, [(10.0, 122.0)])
+        self.assertEqual(int(round((out[0][1] - out[0][0]) * FPS)), 3360)
+        self.assertEqual(fixed, 1)
+
+    def test_unreadable_segment_is_skipped_without_dropping_other_segments(self):
+        from unittest import mock
+        from src.worker import JobWorker
+
+        class _Sig:
+            def __init__(self):
+                self.messages = []
+
+            def emit(self, _level, text):
+                self.messages.append(text)
+
+        class _W:
+            def __init__(self):
+                self.log_signal = _Sig()
+                self._clock_errors = []
+
+            _land_ranges = JobWorker._land_ranges
+
+        anchor = ClockAnchor(ok=True, offset=DAY0 + 1000.0,
+                             jump_pts=0.0, scanned=True)
+        info = type("I", (), {"fps_float": FPS, "duration": 600.0})()
+
+        def fake_find(path, target, guess, duration, fps, *a, **k):
+            if abs(target - (DAY0 + 1020.0)) < 0.5:
+                return None                       # 第二段终点曝光过重
+            return guess
+
+        worker = _W()
+        with mock.patch("src.worker.find_pts_for_epoch", fake_find):
+            out, _fixed, pairs = worker._land_ranges(
+                "x.mp4", info, anchor, DAY0,
+                [(10.0, 20.0), (30.0, 40.0)],
+                [(1010.0, 1020.0), (1030.0, 1040.0)], "F")
+        self.assertEqual(out, [(30.0, 40.0)])
+        self.assertEqual(pairs, [(1030.0, 1040.0)])
+        self.assertEqual(len(worker._clock_errors), 1)
+        self.assertIn("OSD_UNREADABLE", worker._clock_errors[0]["reason"])
+
+    def test_segment_ending_at_video_tail_is_not_marked_unreadable(self):
+        from unittest import mock
+        from src.worker import JobWorker
+
+        class _Sig:
+            @staticmethod
+            def emit(*_a, **_k):
+                pass
+
+        class _W:
+            log_signal = _Sig()
+            _clock_errors = []
+            _land_ranges = JobWorker._land_ranges
+
+        anchor = ClockAnchor(ok=True, offset=DAY0 + 1000.0,
+                             jump_pts=0.0, scanned=True)
+        info = type("I", (), {"fps_float": FPS, "duration": 60.0})()
+        calls = []
+
+        def fake_find(path, target, guess, duration, fps, *a, **k):
+            calls.append(target)
+            return guess
+
+        worker = _W()
+        with mock.patch("src.worker.find_pts_for_epoch", fake_find):
+            out, _fixed, pairs = worker._land_ranges(
+                "x.mp4", info, anchor, DAY0,
+                [(10.0, 60.0)], [(1010.0, 1060.0)], "F")
+        self.assertEqual(out, [(10.0, 60.0)])
+        self.assertEqual(pairs, [(1010.0, 1060.0)])
+        self.assertEqual(len(calls), 1)       # 片尾不再做 OCR
+        self.assertEqual(worker._clock_errors, [])
 
 
 class TestParseClockValue(unittest.TestCase):

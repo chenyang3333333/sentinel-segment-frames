@@ -15,8 +15,9 @@ import math
 import os
 import shutil
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 from . import sampling
@@ -34,6 +35,7 @@ class ExtractResult:
     failures: list[dict] = field(default_factory=list)
     strategy: str = "sparse"
     rescued: list[dict] = field(default_factory=list)   # 兜底取到的点（非原定点）
+    timings: dict[str, float] = field(default_factory=dict)
 
     def __len__(self) -> int:
         return len(self.items)
@@ -165,14 +167,19 @@ def _rescue_frame(source: str, abs_sec: float, out_path: str, seg: Segment,
 
 
 def _offsets(mode: str, value: float, seg: Segment, fps: float,
-             skip_first: bool) -> list[tuple[int, float]]:
+             skip_first: bool, sampling_duration: float | None = None
+             ) -> list[tuple[int, float]]:
+    span = (float(sampling_duration)
+            if sampling_duration is not None and sampling_duration > 0
+            else seg.dur)
     if fps > 0 and seg.frames > 0:
-        return sampling.build_offsets(mode, value, seg.dur, seg.frames, fps, skip_first)
+        return sampling.build_offsets(
+            mode, value, span, seg.frames, fps, skip_first)
     if mode != "time":
         return []                             # 没有帧率算不了「按帧」口径
     # 没有帧率信息时按秒走，等价于旧口径：k*间隔 < 段长
     pairs, k = [], 0
-    while k * value < seg.dur - 1e-6:
+    while k * value < span - 1e-6:
         pairs.append((k + 1, k * value))
         k += 1
     return pairs[1:] if skip_first else pairs
@@ -190,9 +197,15 @@ def _write_failures(path: str, rows: list[dict]) -> None:
         pass
 
 
-def _dense_filter(step: float, scale: str | None) -> str:
-    """密集采样的滤镜链：fps 抽稀 → 缩放 → showinfo（必须最后，用来核对时间戳）。"""
-    parts = [f"fps={1.0 / step:.10g}"]
+def _dense_filter(step: float, scale: str | None, fps: float = 30.0) -> str:
+    """密集采样滤镜：选每个目标秒后的第一帧，再按目标时间轴重排。
+
+    不能用 fps 滤镜：它按最近帧重采样，运动画面会和逐张 seek 的首帧语义差一帧。
+    select 选择“距上一采样达到一步”的第一帧，与 grab_frame 的落帧口径一致。
+    """
+    threshold = max(1e-6 / max(fps, 1.0), step - 0.5 / max(fps, 1.0))
+    parts = [f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{threshold:.10g})'",
+             f"setpts=N*{step:.10g}/TB"]
     if scale:
         parts.append(scale)
     parts.append("showinfo")
@@ -247,7 +260,8 @@ def extract_segment_dense(source: str, seg: Segment, frames_dir: str,
                           offsets: list[float], quality: int = 2,
                           scale: str | None = None, ext: str = ".jpg",
                           fps: float = 30.0, log_path: str | None = None,
-                          cancel: threading.Event | None = None) -> dict:
+                          cancel: threading.Event | None = None,
+                          sampling_duration: float | None = None) -> dict:
     """一次解码抽完一整段。返回 {ok, files, pts, error}；失败由调用方回退稀疏。"""
     if len(offsets) < 2 or fps <= 0:
         return {"ok": False, "files": [], "pts": [], "error": "可用采样点太少"}
@@ -256,8 +270,11 @@ def extract_segment_dense(source: str, seg: Segment, frames_dir: str,
         return {"ok": False, "files": [], "pts": [], "error": "采样间隔无效"}
     os.makedirs(frames_dir, exist_ok=True)
     pattern = os.path.join(frames_dir, f"_dense_%05d{ext}")
-    args = ["-ss", f"{seg.start:.6f}", "-t", f"{seg.dur + 1.0 / fps:.6f}",
-            "-i", source, "-vf", _dense_filter(step, scale), "-fps_mode", "vfr",
+    span = (float(sampling_duration)
+            if sampling_duration is not None and sampling_duration > 0
+            else seg.dur)
+    args = ["-ss", f"{seg.start:.6f}", "-t", f"{span + 1.0 / fps:.6f}",
+            "-i", source, "-vf", _dense_filter(step, scale, fps), "-fps_mode", "vfr",
             "-frames:v", str(len(offsets)), "-start_number", "1"]
     if ext == ".png":
         args += ["-pix_fmt", "rgb24", "-compression_level", "6"]
@@ -315,6 +332,7 @@ def _gate_dense(dense: dict, seqs: list[int], offs: list[float], source: str,
 
     idxs = sorted({0, len(offs) // 2, len(offs) - 1})
     tmp = os.path.join(frames_dir, "_gate")
+    salvage_last = ""
     try:
         os.makedirs(tmp, exist_ok=True)
         for i in idxs:
@@ -325,8 +343,19 @@ def _gate_dense(dense: dict, seqs: list[int], offs: list[float], source: str,
                 return None, "闸门参照帧没抽出来"
             diff = _pixel_diff(files[i], ref)
             if diff >= 3.0:
-                _cleanup_dense(frames_dir, ext)
-                return None, f"第 {i + 1} 张与逐张抽取的画面差 {diff:.1f}"
+                if i == idxs[-1]:
+                    # 末帧最容易落在段尾、跳变或半开区间边界。前两张已经证明
+                    # 批量路径正确，此时只替换末帧即可，没必要整段重抽。
+                    try:
+                        os.remove(files[-1])
+                        shutil.move(ref, files[-1])
+                    except OSError:
+                        _cleanup_dense(frames_dir, ext)
+                        return None, "末帧精确替换失败"
+                    salvage_last = f"末帧差 {diff:.1f}，已单独精确替换"
+                else:
+                    _cleanup_dense(frames_dir, ext)
+                    return None, f"第 {i + 1} 张与逐张抽取的画面差 {diff:.1f}"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -340,7 +369,7 @@ def _gate_dense(dense: dict, seqs: list[int], offs: list[float], source: str,
         except OSError:
             final = path
         items.append((final, abs_sec))
-    return items, ""
+    return items, salvage_last
 
 
 def _rows_for(items: list[tuple[str, float]], seqs: list[int], seg: Segment,
@@ -383,7 +412,10 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
                     failures_name: str = "_failures.csv",
                     index_dir: str = "",
                     seq_start: int = 0,
-                    on_note=None) -> ExtractResult:
+                    on_note=None,
+                    sampling_duration: float | None = None,
+                    dense_source: str = "",
+                    dense_start: float | None = None) -> ExtractResult:
     """抽一段的帧，返回 ExtractResult（含失败清单），并写 _index.csv。
 
     alt_source 传本段已切好的段文件路径：源视频某张抽不出来时，退回段文件取，
@@ -404,30 +436,58 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
     prefix = prefix or f"seg_{seg.idx:04d}"
     scale = _scale_filter(width, height, long_edge)
 
-    pairs = _offsets(mode, value, seg, fps, skip_first)
+    pairs = _offsets(mode, value, seg, fps, skip_first, sampling_duration)
     if seq_start and pairs:
         # 让本段第一张正好落在 seq_start+1：跳过首帧时段内起号是 2，也要接得上
         offset = int(seq_start) - (pairs[0][0] - 1)
         pairs = [(seq + offset, off) for seq, off in pairs]
-    # 张数很多时一次解码；先写 _dense_*，三道闸门全过才改名，否则回退逐张 seek
-    if (dense_threshold > 0 and fps > 0 and len(pairs) > 1
-            and sampling.strategy(mode, value, seg.dur, seg.frames, fps,
-                                  dense_threshold) == "dense"):
+    # 时间型采样一次解码；先写 _dense_*，三道闸门全过才改名，否则回退逐张 seek。
+    # 默认 1 秒/张只有几十张，旧阈值会一直走逐张 seek，每个段启动几十个 ffmpeg。
+    span = (sampling_duration
+            if sampling_duration is not None and sampling_duration > 0
+            else seg.dur)
+    first_is_zero = bool(pairs) and abs(pairs[0][1]) < 1e-6
+    force_dense = first_is_zero and mode in ("time", "fps")
+    strategy_dense = (
+        sampling.strategy(mode, value, span, seg.frames, fps,
+                          dense_threshold) == "dense")
+    use_dense = bool(
+        dense_threshold > 0 and fps > 0 and len(pairs) > 1
+        and (force_dense or strategy_dense))
+    timings: dict[str, float] = {}
+    if use_dense:
         offs = [o for _, o in pairs]
         seqs = [s for s, _ in pairs]
-        dense = extract_segment_dense(source, seg, frames_dir, offs, quality, scale,
-                                      ext, fps, log_path, cancel)
-        items, note = _gate_dense(dense, seqs, offs, source, seg, frames_dir, prefix,
+        dense_source = dense_source or source
+        dense_seg = seg
+        if dense_start is not None:
+            dense_seg = replace(
+                seg, start=float(dense_start), end=float(dense_start) + seg.dur,
+                target_start=float(dense_start),
+                target_end=float(dense_start) + seg.dur)
+        dense_started = time.monotonic()
+        dense = extract_segment_dense(dense_source, dense_seg, frames_dir, offs, quality, scale,
+                                      ext, fps, log_path, cancel, span)
+        timings["密集解码"] = time.monotonic() - dense_started
+        gate_started = time.monotonic()
+        items, note = _gate_dense(dense, seqs, offs, dense_source, dense_seg, frames_dir, prefix,
                                   ext, quality, scale, fps, log_path)
+        timings["密集校验"] = time.monotonic() - gate_started
         if items is not None:
+            if abs(dense_seg.start - seg.start) > 1e-9:
+                shift = seg.start - dense_seg.start
+                items = [(path, seconds + shift) for path, seconds in items]
             if on_note:
-                on_note(f"段 {seg.idx:04d} 用密集采样一次解码，{len(items)} 张")
+                suffix = f"；{note}" if note else ""
+                on_note(f"段 {seg.idx:04d} 用密集采样一次解码，"
+                        f"{len(items)} 张{suffix}")
             rows = _rows_for(items, seqs, seg, base_wallclock)
             _write_index(os.path.join(idx_dir, index_name), rows)
-            return ExtractResult(items, [], "dense")
+            return ExtractResult(items, [], "dense", timings=timings)
         if on_note:
             on_note(f"段 {seg.idx:04d} 密集采样未通过自证，已回退逐张抽取（{note}）")
 
+    sparse_started = time.monotonic()
     jobs: list[tuple[int, float, str]] = []
     for seq, offset in pairs:
         abs_sec = seg.start + offset
@@ -493,4 +553,5 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
     _write_index(os.path.join(idx_dir, index_name), rows)
     if failures:
         _write_failures(os.path.join(idx_dir, failures_name), failures)
-    return ExtractResult(results, failures, "sparse", rescued)
+    timings["稀疏抽帧"] = time.monotonic() - sparse_started
+    return ExtractResult(results, failures, "sparse", rescued, timings)

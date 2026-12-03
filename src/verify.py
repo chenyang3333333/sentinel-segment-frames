@@ -6,12 +6,17 @@
 from __future__ import annotations
 
 import csv
+import datetime as _dt
 import json
 import os
+import re
 import sys
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from fractions import Fraction
+from pathlib import Path
 
-from .manifest import DIR_META, DIR_RECORD
+from .manifest import DIR_META, DIR_PENDING, DIR_RECORD, camera_short, task_segment_name
 from .paths import long_path
 from .probe import count_packets, first_last_pts, probe_media
 
@@ -22,6 +27,378 @@ def _fps_of(text: str, default: float = 25.0) -> float:
         return float(f) if f > 0 else default
     except Exception:
         return default
+
+
+def _batch_snapshot(snapshot: str | os.PathLike | dict) -> dict:
+    if isinstance(snapshot, dict):
+        return snapshot
+    with open(snapshot, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("任务快照格式无效")
+    return data
+
+
+def _job_ranges(text: str) -> list[tuple[str, str]]:
+    pairs = re.findall(
+        r"(\d{1,2}[:：]\d{1,2}[:：]\d{1,2})\s*[-—→]\s*"
+        r"(\d{1,2}[:：]\d{1,2}[:：]\d{1,2})",
+        str(text or ""))
+    return [(a.replace("：", ":"), b.replace("：", ":")) for a, b in pairs]
+
+
+def expected_batch_outputs(root: str, snapshot: str | os.PathLike | dict,
+                           ) -> list[dict]:
+    """按快照和当前输出结构列出每个应当生成的镜头文件。
+
+    同名动作在同一镜头目录内按任务/区间顺序使用 `_2`、`_3`。返回值同时保留
+    `base_video`，供审计同名潜在覆盖风险。
+    """
+    data = _batch_snapshot(snapshot)
+    files = [str(p) for p in (data.get("files") or []) if p]
+    jobs = [j for j in (data.get("jobs") or []) if isinstance(j, dict)]
+    used_names: Counter[str] = Counter()
+    rows: list[dict] = []
+    root_abs = os.path.abspath(root)
+    for job_index, job in enumerate(jobs, 1):
+        master = str(job.get("master") or "")
+        name = str(job.get("name") or "").strip()
+        if not name:
+            continue
+        variant = used_names[name.casefold()]
+        used_names[name.casefold()] += 1
+        storage_name = name if variant == 0 else f"{name}_{variant + 1}"
+        mtag = camera_short(master) if master else ""
+        ranges = _job_ranges(job.get("ranges") or "") or [("", "")]
+        job_no = int(job.get("no") or job_index)
+        for source in files:
+            tag = camera_short(source)
+            group = (f"{mtag}置主镜头"
+                     if master and os.path.normcase(source) == os.path.normcase(master)
+                     else f"{mtag}置{tag}对应")
+            # 第一层是“主镜头方向”，第二层才是具体镜头对应关系。
+            camera_dir = os.path.join(root_abs, mtag or tag, group)
+            for range_index, (start, end) in enumerate(ranges, 1):
+                video = os.path.join(camera_dir, task_segment_name(
+                    storage_name, "mp4", range_index, len(ranges)))
+                rows.append({
+                    "job_no": job_no,
+                    "name": name,
+                    "range": f"{start}-{end}" if start else "",
+                    "start": start,
+                    "end": end,
+                    "master": master,
+                    "camera": tag,
+                    "group": group,
+                    "video": os.path.abspath(video),
+                    "base_video": os.path.abspath(
+                        os.path.join(camera_dir, task_segment_name(
+                            name, "mp4", range_index, len(ranges)))),
+                    "manifest": os.path.abspath(os.path.join(
+                        root_abs, DIR_RECORD, group, storage_name, "manifest.json")),
+                })
+    return rows
+
+
+def _read_batch_manifests(root: str) -> list[dict]:
+    record = os.path.join(root, DIR_RECORD)
+    if not os.path.isdir(record):
+        return []
+    rows: list[dict] = []
+    for folder, _dirs, names in os.walk(record):
+        if "manifest.json" not in names:
+            continue
+        manifest_path = os.path.join(folder, "manifest.json")
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except Exception as exc:  # noqa: BLE001
+            rows.append({"manifest": manifest_path, "error": str(exc)})
+            continue
+        media_root = str(payload.get("root") or root)
+        segments = payload.get("segments") or []
+        for seg in segments:
+            rel_path = str(seg.get("rel_path") or "")
+            video = (rel_path if os.path.isabs(rel_path)
+                     else os.path.join(media_root, rel_path))
+            frames_dir = str(seg.get("frames_dir") or "")
+            if frames_dir:
+                frames = (frames_dir if os.path.isabs(frames_dir)
+                          else os.path.join(media_root, frames_dir))
+            else:
+                frames = os.path.splitext(video)[0]
+            rows.append({
+                "manifest": manifest_path,
+                "root": media_root,
+                "rel_path": rel_path,
+                "video": os.path.abspath(video),
+                "frames_dir": os.path.abspath(frames),
+                "clock_start": str(seg.get("clock_start") or ""),
+                "clock_end": str(seg.get("clock_end") or ""),
+                "status": str(seg.get("status") or ""),
+                "seg_index": int(seg.get("seg_index") or 0),
+                "multi_segment": len(segments) > 1,
+                "verify_ok": int(bool(seg.get("verify_ok"))),
+                "declared_images": int(seg.get("frames_extracted") or 0),
+            })
+    return rows
+
+
+def _audit_image_count(row: dict) -> int:
+    directory = row["frames_dir"]
+    if not os.path.isdir(directory):
+        return 0
+    index = os.path.join(os.path.dirname(row["manifest"]),
+                         f"_index_seg{row['seg_index']:04d}.csv")
+    if not os.path.isfile(index):
+        if row["multi_segment"]:
+            return 0
+        return sum(name.lower().endswith((".jpg", ".jpeg", ".png"))
+                   for name in os.listdir(directory))
+    try:
+        with open(index, encoding="utf-8-sig", newline="") as f:
+            names = {item["文件名"] for item in csv.DictReader(f) if item.get("文件名")}
+    except OSError:
+        return 0
+    return sum(os.path.isfile(os.path.join(directory, name)) for name in names)
+
+
+def _previous_second(value: str) -> str:
+    try:
+        stamp = _dt.datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+        return (stamp - _dt.timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return ""
+
+
+def verify_output_osd(path: str, clock_start: str, clock_end: str) -> dict:
+    """核对正式视频首帧与末帧 OSD；时间区间按 [起点, 终点) 解释。"""
+    from .clock import _Ocr, _frame_probe
+
+    info = probe_media(path)
+    fps = info.fps_float or 30.0
+    probe = _frame_probe(path, _Ocr(), 1.0 / fps, info.duration)
+    _, start_epoch = probe(0.0)
+    _, last_epoch = probe(max(0.0, info.duration - 1.0 / fps))
+    actual_start = ("" if start_epoch is None else _dt.datetime.fromtimestamp(
+        start_epoch).strftime("%Y-%m-%d %H:%M:%S"))
+    actual_last = ("" if last_epoch is None else _dt.datetime.fromtimestamp(
+        last_epoch).strftime("%Y-%m-%d %H:%M:%S"))
+    expected_last = _previous_second(clock_end)
+    # OSD 只有整秒精度。最后一帧的 PTS 可能位于终点前不足一帧的位置，
+    # 此时画面已经显示终点整秒；只要视频时长/PTS 校验通过，两种末帧都有效。
+    valid_last = {expected_last, clock_end}
+    return {
+        "ok": bool(actual_start and actual_last
+                   and actual_start == clock_start
+                   and actual_last in valid_last),
+        "actual_start": actual_start,
+        "actual_last": actual_last,
+        "expected_start": clock_start,
+        "expected_last": expected_last,
+        "boundary_last": clock_end,
+    }
+
+
+def _audit_osd(rows: list[dict], max_workers: int = 4) -> list[dict]:
+    """对已生成视频做首末帧 OCR；仅在显式开启时调用。"""
+    from .clock import _Ocr, _frame_probe
+
+    reader = _Ocr()
+
+    def one(row: dict) -> dict:
+        video = row["video"]
+        info = probe_media(video)
+        fps = info.fps_float or 30.0
+        probe = _frame_probe(video, reader, 1.0 / fps, info.duration)
+        _, start_epoch = probe(0.0)
+        _, last_epoch = probe(max(0.0, info.duration - 1.0 / fps))
+        actual_start = ("" if start_epoch is None else _dt.datetime.fromtimestamp(
+            start_epoch).strftime("%Y-%m-%d %H:%M:%S"))
+        actual_last = ("" if last_epoch is None else _dt.datetime.fromtimestamp(
+            last_epoch).strftime("%Y-%m-%d %H:%M:%S"))
+        return {
+            **row,
+            "actual_start": actual_start,
+            "actual_last": actual_last,
+            "start_ok": bool(actual_start) and actual_start == row["clock_start"],
+            "last_ok": bool(actual_last) and actual_last in {
+                _previous_second(row["clock_end"]), row["clock_end"]},
+        }
+
+    results: list[dict] = []
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+        futures = {pool.submit(one, row): row for row in rows}
+        for future in as_completed(futures):
+            source = futures[future]
+            try:
+                results.append(future.result())
+            except Exception as exc:  # noqa: BLE001
+                results.append({
+                    **source, "actual_start": "", "actual_last": "",
+                    "start_ok": False, "last_ok": False,
+                    "osd_error": f"{type(exc).__name__}: {exc}",
+                })
+    return sorted(results, key=lambda item: item["video"].lower())
+
+
+def audit_batch_output(root: str, snapshot: str | os.PathLike | dict,
+                       verify_osd: bool = False, max_workers: int = 4) -> dict:
+    """只读审计一批输出，返回可直接写入 JSON 的结构化结果。"""
+    root = os.path.abspath(root)
+    expected = expected_batch_outputs(root, snapshot)
+    actual = _read_batch_manifests(root)
+    by_video = {os.path.normcase(os.path.abspath(row["video"])): row
+                for row in actual if row.get("video")}
+    expected_by_video = {os.path.normcase(row["video"]): row for row in expected}
+    missing_outputs = [
+        row for row in expected if os.path.normcase(row["video"]) not in by_video
+    ]
+    extra_outputs = [
+        row for row in actual if row.get("video")
+        and os.path.normcase(row["video"]) not in expected_by_video
+    ]
+
+    base_groups: dict[str, list[dict]] = defaultdict(list)
+    for row in expected:
+        base_groups[os.path.normcase(row["base_video"])].append(row)
+    collisions = [
+        {
+            "base_video": rows[0]["base_video"],
+            "jobs": sorted({row["job_no"] for row in rows}),
+            "ranges": sorted({row["range"] for row in rows if row["range"]}),
+            "outputs": len(rows),
+        }
+        for rows in base_groups.values() if len(rows) > 1
+    ]
+
+    data = _batch_snapshot(snapshot)
+    actual_ranges = {(row["clock_start"][-8:], row["clock_end"][-8:])
+                     for row in actual
+                     if row.get("clock_start") and row.get("clock_end")}
+    missing_jobs = []
+    for job in data.get("jobs") or []:
+        ranges = _job_ranges(job.get("ranges") or "")
+        if not ranges or not any(pair in actual_ranges for pair in ranges):
+            missing_jobs.append({
+                "job_no": int(job.get("no") or 0),
+                "name": str(job.get("name") or ""),
+                "ranges": str(job.get("ranges") or ""),
+                "master": str(job.get("master") or ""),
+            })
+
+    manifest_problems: list[dict] = []
+    image_problems: list[dict] = []
+    for row in actual:
+        if row.get("error"):
+            manifest_problems.append(row)
+            continue
+        if not os.path.isfile(row["video"]):
+            manifest_problems.append({**row, "problem": "视频文件缺失"})
+        if row.get("status") not in ("done", "skipped"):
+            manifest_problems.append({
+                **row, "problem": f"状态为 {row.get('status') or '空'}"})
+        if not row.get("verify_ok"):
+            manifest_problems.append({**row, "problem": "清单 verify_ok=0"})
+        actual_images = _audit_image_count(row)
+        row["actual_images"] = actual_images
+        if actual_images != row["declared_images"]:
+            image_problems.append(row)
+
+    ranges: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for row in actual:
+        if row.get("clock_start") and row.get("clock_end"):
+            ranges[(row["clock_start"], row["clock_end"])].append(row)
+    camera_problems = []
+    for (start, end), rows in ranges.items():
+        cameras = {Path(p).parts[1] for p in (row["rel_path"] for row in rows)
+                   if len(Path(p).parts) > 1}
+        counts = sorted({row.get("actual_images", 0) for row in rows})
+        if len(rows) != 4 or len(cameras) != 4 or len(counts) != 1:
+            camera_problems.append({
+                "clock_start": start, "clock_end": end,
+                "manifests": len(rows), "cameras": sorted(cameras),
+                "image_counts": counts,
+            })
+
+    osd_rows = _audit_osd(actual, max_workers) if verify_osd and actual else []
+    osd_bad = [row for row in osd_rows
+               if not row.get("start_ok") or not row.get("last_ok")]
+    summary = {
+        "jobs": len(data.get("jobs") or []),
+        "files_per_job": len(data.get("files") or []),
+        "expected_outputs": len(expected),
+        "expected_unique_paths": len(expected_by_video),
+        "base_unique_paths": len(base_groups),
+        "actual_manifests": len(actual),
+        "actual_unique_videos": len(by_video),
+        "missing_outputs": len(missing_outputs),
+        "extra_outputs": len(extra_outputs),
+        "missing_jobs": len(missing_jobs),
+        "base_collision_groups": len(collisions),
+        "manifest_problems": len(manifest_problems),
+        "image_problems": len(image_problems),
+        "camera_problems": len(camera_problems),
+        "osd_checked": len(osd_rows),
+        "osd_bad": len(osd_bad),
+    }
+    # base 同名冲突是输入事实；只要 variant 路径完整、实际文件与清单一致，
+    # 就不算失败。碰撞信息仍保留在报告里，供检查防重命名是否真正生效。
+    summary["ok"] = not any((
+        missing_outputs, extra_outputs, missing_jobs,
+        manifest_problems, image_problems, camera_problems, osd_bad,
+    ))
+    return {
+        "ok": summary["ok"],
+        "summary": summary,
+        "collisions": collisions,
+        "missing_outputs": missing_outputs,
+        "extra_outputs": extra_outputs,
+        "missing_jobs": missing_jobs,
+        "manifest_problems": manifest_problems,
+        "image_problems": image_problems,
+        "camera_problems": camera_problems,
+        "osd": osd_rows,
+        "osd_bad": osd_bad,
+    }
+
+
+def audit_report_markdown(result: dict) -> str:
+    """把 audit_batch_output 结果转成便于人工阅读的 Markdown。"""
+    s = result["summary"]
+    lines = [
+        "# 批次输出验收报告",
+        "",
+        f"- 结论：{'通过' if result.get('ok') else '不通过'}",
+        f"- 任务：{s['jobs']}",
+        f"- 每任务镜头：{s['files_per_job']}",
+        f"- 应输出：{s['expected_outputs']}",
+        f"- 实际 manifest：{s['actual_manifests']}",
+        f"- 实际唯一视频：{s['actual_unique_videos']}",
+        f"- 缺失输出：{s['missing_outputs']}",
+        f"- 多余/历史输出：{s['extra_outputs']}",
+        f"- 缺失任务：{s['missing_jobs']}",
+        f"- 同名冲突组：{s['base_collision_groups']}",
+        f"- 图片数量异常：{s['image_problems']}",
+        f"- 四路不一致：{s['camera_problems']}",
+        f"- OSD 检查：{s['osd_checked']}，异常 {s['osd_bad']}",
+    ]
+    if result["missing_jobs"]:
+        lines += ["", "## 缺失任务", ""]
+        lines += [f"- {j['job_no']:02d} {j['name']} {j['ranges']}"
+                  for j in result["missing_jobs"]]
+    if result["collisions"]:
+        lines += ["", "## 同名冲突", ""]
+        lines += [f"- {item['base_video']}：任务 "
+                  f"{','.join(f'{n:02d}' for n in item['jobs'])}"
+                  for item in result["collisions"]]
+    if result["osd_bad"]:
+        lines += ["", "## 首尾 OSD 异常", ""]
+        lines += [f"- {row['rel_path']}："
+                  f"{row.get('actual_start') or '--'} / "
+                  f"{row.get('actual_last') or '--'}"
+                  for row in result["osd_bad"]]
+    return "\n".join(lines) + "\n"
 
 
 def verify_job(job_dir: str, tol_frames: float = 1.5) -> dict:
@@ -129,12 +506,13 @@ def manifest_dirs(task_dir: str) -> list[str]:
     """目录下所有镜头的清单目录。
 
     主目录版：_记录\\<镜头文件夹>\\<动作>\\manifest.json（四路镜头各一份）；
+    待调整清单在 _记录_待调整 下使用相同层级。
     旧任务版：清单\\<镜头>\\manifest.json；清单直接躺在目录根上的也认。
     """
     out: list[str] = []
     if os.path.isfile(os.path.join(task_dir, "manifest.json")):
         out.append(task_dir)
-    for root_name in (DIR_RECORD, DIR_META):
+    for root_name in (DIR_RECORD, DIR_RECORD + DIR_PENDING, DIR_META):
         meta_root = os.path.join(task_dir, root_name)
         if not os.path.isdir(meta_root):
             continue
@@ -149,6 +527,11 @@ def manifest_dirs(task_dir: str) -> list[str]:
                 sub_folder = os.path.join(folder, sub)
                 if os.path.isfile(os.path.join(sub_folder, "manifest.json")):
                     out.append(sub_folder)
+                elif root_name == DIR_RECORD + DIR_PENDING and os.path.isdir(sub_folder):
+                    for leaf in sorted(os.listdir(sub_folder)):
+                        segment_folder = os.path.join(sub_folder, leaf)
+                        if os.path.isfile(os.path.join(segment_folder, "manifest.json")):
+                            out.append(segment_folder)
     return out
 
 def verify_task(task_dir: str, tol_frames: float = 1.5) -> dict:

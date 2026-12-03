@@ -107,6 +107,7 @@ DIR_IMAGE = "图片"         # 旧结构：抽帧图（下面再按镜头 / 段�
 DIR_META = "清单"          # 旧结构：manifest / state / 时间区间记录
 DIR_LOGS = "logs"
 DIR_RECORD = "_记录"       # 主目录版：记账文件（清单/日志/映射记录）集中地
+DIR_PENDING = "_待调整"    # 时长不足的镜头单独隔离，人工修正后再复验
 # 旧结构（<镜头>\分段|抽帧）：新批次不再写，仅用于认旧目录
 DIR_SEGMENTS = "分段"
 DIR_FRAMES = "抽帧"
@@ -189,7 +190,7 @@ def split_camera(source_path: str) -> tuple[str, str]:
     stem = os.path.splitext(os.path.basename(source_path))[0]
     m = _CAM_SUFFIX.match(stem)
     if m:
-        base = (m.group("base") or m.group("base2")).strip(" _-")
+        base = (m.group("base") or m.group("base2") or "").strip(" _-")
         cam = m.group("cam") or m.group("cam2")
         if base:
             return base, cam.upper()
@@ -292,6 +293,8 @@ def update_frames(job_dir: str, rows: list[SegmentRow]) -> None:
             continue
         item["frames_extracted"] = r.frames_extracted
         item["frames_dir"] = r.frames_dir
+        item["status"] = r.status
+        item["error"] = r.error
     _atomic_write(os.path.join(job_dir, "manifest.json"),
                   json.dumps(payload, ensure_ascii=False, indent=2))
     csv_path = os.path.join(job_dir, "manifest.csv")
@@ -312,8 +315,7 @@ def build_seg_name(action_prefix: str, seg: Segment, ext: str, variant: int = 0)
     """段文件名：<任务名>.mp4（平铺在镜头大文件夹里），不再带时间尾缀。
 
     action_prefix 由 worker 传（任务名/动作名）；镜头靠所在文件夹区分。
-    同名段（同名动作的多条任务/一段多区间）由 worker 计 variant：第 2 条起加 _2、_3…，
-    第 1 条永远是不带尾巴的干净名字，重复运行同名文件对得上、能正确跳过。
+    名称冲突由用户负责；worker 不再自动追加 _2、_3 等编号。
     """
     name = f"{action_prefix}_{variant}" if variant > 0 else action_prefix
     return f"{name}.{ext}"
@@ -322,6 +324,12 @@ def build_seg_name(action_prefix: str, seg: Segment, ext: str, variant: int = 0)
 def build_frame_prefix(camera_prefix: str) -> str:
     """图片名前缀：<任务名>_<镜头>，后面接「序号_画面时间」（序号动作内连续）。"""
     return camera_prefix
+
+
+def task_segment_name(action: str, ext: str, index: int, total: int) -> str:
+    """多段任务使用段号区分文件，单段保留原名称。"""
+    stem = f"{action}_段{index:04d}" if total > 1 else action
+    return f"{stem}.{ext}"
 
 
 def frame_index_name(seg: Segment) -> str:
@@ -385,15 +393,19 @@ class RunState:
         _atomic_write(self.path, json.dumps(self.data, ensure_ascii=False, indent=2))
 
     def reset_if_changed(self, plan_id: str, params_hash: str,
-                         source_path: str, size: int, mtime: float) -> bool:
-        """源文件或参数变了就清空状态，返回是否发生了重置。"""
+                         source_path: str, size: int, mtime: float,
+                         job_identity: str = "") -> bool:
+        """源文件、参数或任务身份变了就清空状态，返回是否发生了重置。"""
         key = f"{params_hash}|{size}|{int(mtime)}"
-        if self.data.get("source_key") == key:
+        same_task = (not job_identity
+                     or self.data.get("job_identity") == job_identity)
+        if self.data.get("source_key") == key and same_task:
             return False
         self.data = {
             "source_key": key,
             "plan_id": plan_id,
             "params_hash": params_hash,
+            "job_identity": job_identity,
             "source": {"path": source_path, "size": size, "mtime": mtime},
             "segments": {},
             "frames": {},
@@ -404,7 +416,14 @@ class RunState:
     def seg_entry(self, idx: int) -> dict:
         return self.data["segments"].get(str(idx), {})
 
-    def is_seg_done(self, idx: int, abs_path: str) -> bool:
+    def is_seg_done(self, idx: int, abs_path: str,
+                    expected_plan_id: str = "",
+                    job_identity: str = "") -> bool:
+        """只有同一任务、同一计划且文件大小一致时，旧段才允许跳过。"""
+        if job_identity and self.data.get("job_identity") != job_identity:
+            return False
+        if expected_plan_id and self.data.get("plan_id") != expected_plan_id:
+            return False
         e = self.seg_entry(idx)
         if e.get("status") != "done" or not os.path.exists(abs_path):
             return False

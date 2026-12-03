@@ -35,6 +35,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--value", type=float, default=None, help="配合 --mode 的参数值")
     p.add_argument("--format", default="jpg", choices=["jpg", "png"], help="图片格式")
     p.add_argument("--quality", type=int, default=None, help="图片质量 1~100（默认 92）")
+    p.add_argument("--encoder", default=None,
+                   choices=["cpu", "auto", "h264_nvenc", "h264_qsv",
+                            "h264_amf", "h264_mf"],
+                   help="视频编码器；默认 CPU，硬件失败自动回退")
     p.add_argument("--scale", type=int, default=None,
                    help="长边像素 0/1920/1280/640，0 表示原始尺寸")
     p.add_argument("--skip-first", action="store_true", help="跳过每段首帧")
@@ -45,8 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="只切段 / 只抽帧 / 都做")
     p.add_argument("--task-dir", default="",
                    help="复用已有任务目录（配合 --only frames，只补抽帧不重切）")
-    p.add_argument("--keep-pts", action="store_true",
-                   help="段文件保留画面时间轴（start_time=当天秒）；默认关闭，时间轴从 0 开始")
+    p.add_argument("--no-keep-pts", action="store_true",
+                   help="段文件时间轴从 0 开始；默认保留画面时间轴")
     p.add_argument("--no-land", action="store_true",
                    help="不做画面时间逐帧落点校正（默认会校正，抵消录像机对时跳变与丢帧）")
     p.add_argument("--no-scan", action="store_true",
@@ -95,6 +99,8 @@ def _apply_args(s, args) -> None:
     s.image_format = args.format
     if args.quality is not None:
         s.quality_pct = max(1, min(100, args.quality))
+    if args.encoder:
+        s.hardware_encoder = args.encoder
     if args.scale is not None:
         s.scale_long = args.scale
     if args.skip_first:
@@ -104,8 +110,8 @@ def _apply_args(s, args) -> None:
     if args.retries is not None:
         s.frame_retries = max(0, min(3, args.retries))
     s.extract_frames = args.only != "segment"
-    if args.keep_pts:
-        s.keep_pts = True
+    if args.no_keep_pts:
+        s.keep_pts = False
     if args.no_land:
         s.land_frames = False
     if args.no_scan:

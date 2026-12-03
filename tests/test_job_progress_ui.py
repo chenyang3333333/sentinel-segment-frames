@@ -1,0 +1,439 @@
+"""任务表逐行进度与右下角总任务进度。"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtCore import Qt                                # noqa: E402
+from PyQt6.QtTest import QTest                             # noqa: E402
+from PyQt6.QtWidgets import QApplication                   # noqa: E402
+
+from src.config import Settings, load_settings            # noqa: E402
+from src.ui.main_window import MainWindow                 # noqa: E402
+
+
+class JobProgressUiTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from tests._isolate_session import isolate
+        isolate(self)
+        self.load_patch = mock.patch(
+            "src.ui.main_window.load_settings", return_value=Settings())
+        self.save_patch = mock.patch("src.ui.main_window.save_settings")
+        self.load_patch.start()
+        self.save_patch.start()
+        self.tmp = tempfile.mkdtemp(prefix="job_progress_")
+        self.w = MainWindow()
+        self.w._jobs = [
+            {"no": i, "name": f"任务{i}", "label": f"区间{i}",
+             "master": "", "ranges": "00:00:00-00:00:10", "count": 1}
+            for i in (1, 2)
+        ]
+        self.w._active_paths = [os.path.join(self.tmp, f"{i}.mp4") for i in range(4)]
+        self.w._task_progress_active = True
+        self.w._task_total = 2
+        self.w._task_progress_values = {0: 0, 1: 0}
+        self.w._task_files_total = 4
+        self.w._queue_prepare([0, 1])
+        self.w._queue_started_at = time.monotonic() - 10.0
+        self.w._refresh_jobs()
+
+    def tearDown(self):
+        self.w.close()
+        self.w.deleteLater()
+        self.app.processEvents()
+        self.save_patch.stop()
+        self.load_patch.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_task_table_has_progress_column(self):
+        self.assertEqual(self.w.tbl_jobs.columnCount(), 7)
+        self.assertEqual(
+            self.w.tbl_jobs.horizontalHeaderItem(5).text(), "总进度")
+        self.assertEqual(
+            self.w.tbl_jobs.horizontalHeaderItem(6).text(), "操作")
+        self.assertGreaterEqual(self.w.tbl_jobs.columnWidth(6), 72)
+        self.assertEqual(self.w.tbl_jobs.item(0, 5).text(), "排队")
+        self.assertEqual(
+            self.w.tbl_jobs.cellWidget(0, 6).text(), "开始")
+
+    def test_merge_task_table_has_batch_total_progress(self):
+        w = self.w
+        w._merge_tasks = [
+            {"folder": "a", "status": "完成", "progress": "100%"},
+            {"folder": "b", "status": "处理中", "progress": "50%"},
+        ]
+        with mock.patch.object(w, "_videos_in_folder", return_value=["x.mp4", "y.mp4"]):
+            w.refresh_merge_tasks()
+        self.assertEqual(w.tbl_merge_tasks.columnCount(), 5)
+        self.assertEqual(w.tbl_merge_tasks.horizontalHeaderItem(4).text(), "总进度")
+        self.assertEqual(w.tbl_merge_tasks.item(0, 4).text(), "100%")
+        self.assertEqual(w.tbl_merge_tasks.item(1, 4).text(), "75%")
+
+    def test_row_and_total_progress_follow_task_processing(self):
+        self.w._on_task_started(0, 2)
+        self.w._on_seg_progress(0, 2, 4)
+        self.assertEqual(
+            self.w.tbl_jobs.cellWidget(0, 6).text(), "进行")
+        self.assertFalse(self.w.tbl_jobs.cellWidget(0, 6).isEnabled())
+        self.assertEqual(self.w.tbl_jobs.item(0, 5).text(), "12%")
+        self.assertEqual(self.w.tbl_jobs.item(1, 5).text(), "排队")
+        self.assertEqual(self.w.progress.value(), 6)
+        self.assertIn("总 6%", self.w.progress.format())
+        self.assertIn("当前", self.w.progress.format())
+        self.assertIn("1/2", self.w.progress.format())
+        self.assertIn("段 2/4 50%", self.w.progress.format())
+
+        self.w._on_file_done(0, False, "test")
+        self.assertEqual(self.w.tbl_jobs.item(0, 5).text(), "25%")
+        self.assertEqual(self.w.progress.value(), 12)
+
+        self.w._on_task_started(1, 2)
+        for row in range(4):
+            self.w._on_file_done(row, False, "test")
+        self.assertEqual(self.w.tbl_jobs.item(1, 5).text(), "100%")
+        self.assertEqual(self.w.progress.value(), 62)
+        self.assertIn("总 62%", self.w.progress.format())
+        self.assertIn("当前", self.w.progress.format())
+        self.assertIn("2/2", self.w.progress.format())
+
+    def test_single_job_run_updates_its_own_row_only(self):
+        w = self.w
+        w._task_total = 1
+        w._task_run_rows = [1]
+        w._task_progress_values = {1: 0}
+        w._queue_active = False
+        w._queue_prepare([1])
+        w._task_files_done = 0
+        w._task_files_total = 4
+        w._task_done_rows.clear()
+        w._on_task_started(0, 1)
+        w._on_seg_progress(0, 2, 4)
+        self.assertEqual(w.tbl_jobs.item(0, 5).text(), "排队")
+        self.assertEqual(w.tbl_jobs.item(1, 5).text(), "12%")
+        self.assertEqual(w.status_label.text(), "任务 1/1 处理中｜排队 0")
+
+    def test_row_button_starts_only_that_job(self):
+        with mock.patch.object(self.w, "_select_job"), \
+                mock.patch.object(self.w, "_start_task") as start:
+            self.w.start_job_one(1)
+        start.assert_called_once_with("both", only_row=1)
+
+    def test_row_button_starts_on_first_press(self):
+        w = self.w
+        button = w.tbl_jobs.cellWidget(1, 6)
+        with mock.patch.object(w, "_start_task") as start:
+            QTest.mousePress(button, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+        start.assert_called_once_with("both", only_row=1)
+
+    def test_row_start_shows_feedback_before_worker_exists(self):
+        w = self.w
+        button = w.tbl_jobs.cellWidget(1, 6)
+        seen = {}
+
+        def fake_start(_task, only_row=None):
+            seen["button"] = button.text()
+            seen["progress"] = w.tbl_jobs.item(1, 5).text()
+            seen["status"] = w.status_label.text()
+            w.worker = object()
+
+        with mock.patch.object(w, "_start_task", side_effect=fake_start):
+            w.start_job_one(1)
+        self.assertEqual(seen["button"], "进行")
+        self.assertEqual(seen["progress"], "启动中…")
+        self.assertIn("正在启动任务 02", seen["status"])
+        w.worker = None
+
+    def test_operation_column_shows_completed_after_finish(self):
+        w = self.w
+        w._task_progress_active = True
+        w._task_run_rows = [0, 1]
+        w._current_task_index = 0
+        w._task_progress_values = {0: 40, 1: 100}
+        w._task_results[1] = "completed"
+        w._pending_job_rows.append(1)
+
+        w._sync_job_buttons()
+
+        running = w.tbl_jobs.cellWidget(0, 6)
+        completed = w.tbl_jobs.cellWidget(1, 6)
+        self.assertEqual(running.text(), "进行")
+        self.assertFalse(running.isEnabled())
+        self.assertEqual(completed.text(), "完成")
+        self.assertFalse(completed.isEnabled())
+        self.assertIn("#717983", completed.styleSheet())
+
+    def test_failed_task_can_retry_after_run(self):
+        w = self.w
+        w._on_task_started(0, 2)
+        w._set_task_progress(0, 100)
+        self.assertEqual(w.tbl_jobs.cellWidget(0, 6).text(), "进行")
+        w._on_task_finished(0, "failed")
+        w._on_task_started(1, 2)
+        w._on_task_finished(1, "completed")
+        with mock.patch.object(w, "refresh_frame_jobs"):
+            w._on_finished(False, "完成 1 个文件 · 失败 1 个")
+        button = w.tbl_jobs.cellWidget(0, 6)
+        self.assertEqual(button.text(), "重试")
+        self.assertTrue(button.isEnabled())
+        self.assertEqual(w.tbl_jobs.item(0, 5).text(), "失败")
+        self.assertEqual(w.tbl_jobs.cellWidget(1, 6).text(), "完成")
+
+    def test_stopped_task_can_retry_and_unstarted_task_stays_available(self):
+        w = self.w
+        w._on_task_started(0, 2)
+        w._set_task_progress(0, 25)
+        w._on_task_finished(0, "stopped")
+        w.worker = mock.Mock(cancelled=True)
+        with mock.patch.object(w, "refresh_frame_jobs"):
+            w._on_finished(False, "完成 0 个文件")
+        self.assertEqual(w.status_label.text(), "已停止")
+        self.assertEqual(w.tbl_jobs.item(0, 5).text(), "已停止")
+        self.assertTrue(w.tbl_jobs.cellWidget(0, 6).isEnabled())
+        self.assertEqual(w.tbl_jobs.cellWidget(1, 6).text(), "开始")
+
+    def test_preflight_failure_logs_one_result_without_success(self):
+        w = self.w
+        for frames_only in (False, True):
+            with self.subTest(frames_only=frames_only):
+                w._frames_only_root = self.tmp if frames_only else ""
+                w._task_progress_active = not frames_only
+                with mock.patch.object(w, "refresh_frame_jobs"), mock.patch.object(w, "log") as log:
+                    w._on_finished(False, "批次预检未通过")
+                log.assert_called_once_with("error", "失败 · 批次预检未通过")
+                self.assertEqual(w.status_label.text(), "失败")
+
+    def test_row_start_failure_restores_begin_button(self):
+        w = self.w
+        button = w.tbl_jobs.cellWidget(1, 6)
+        with mock.patch.object(w, "_start_task", return_value=None):
+            w.start_job_one(1)
+        self.assertEqual(button.text(), "开始")
+        self.assertTrue(button.isEnabled())
+        self.assertEqual(w.status_label.text(), "任务 02 启动失败")
+
+    def test_row_button_queues_when_another_job_is_running(self):
+        w = self.w
+        w.worker = object()
+        with mock.patch.object(w, "_select_job"), \
+                mock.patch.object(w, "_start_task") as start:
+            w.start_job_one(1)
+        start.assert_not_called()
+        self.assertEqual(list(w._pending_job_rows), [1])
+        self.assertEqual(w.tbl_jobs.cellWidget(1, 6).text(), "排队")
+        self.assertEqual(w.tbl_jobs.item(1, 5).text(), "排队")
+        self.assertEqual(w.status_label.text(), "任务 02 已排队")
+        w.worker = None
+
+    def test_continue_queue_starts_next_job(self):
+        w = self.w
+        w._task_progress_active = False
+        w._pending_job_rows.append(1)
+        with mock.patch.object(w, "_start_task") as start:
+            w._continue_work_queue()
+        start.assert_called_once_with("both", only_row=1)
+
+    def test_total_progress_includes_pending_jobs_and_shows_eta(self):
+        w = self.w
+        w._task_progress_active = False
+        w._queue_active = False
+        w._queue_prepare([0])
+        w._task_progress_values[0] = 50
+        w._pending_job_rows.append(1)
+        w._enqueue_job_rows([1])
+        self.assertEqual(w._queue_rows, [0, 1])
+        self.assertEqual(w.progress.value(), 25)
+        self.assertIn("任务 0/2", w.progress.format())
+        self.assertIn("视频 0/8", w.progress.format())
+        self.assertIn("剩余 ", w.progress.format())
+
+    def test_eta_uses_smoothed_history_instead_of_jumping(self):
+        w = self.w
+        w._task_progress_values[0] = 50
+        w._task_progress_values[1] = 50
+        w._queue_eta_seconds = 100.0
+        w._refresh_queue_progress()
+        self.assertAlmostEqual(w._queue_eta_seconds, 77.5, delta=0.1)
+
+        w._queue_started_at = time.monotonic() - 1000.0
+        w._refresh_queue_progress()
+        self.assertAlmostEqual(w._queue_eta_seconds, 308.125, delta=0.1)
+
+    def test_eta_learns_measured_task_cost_per_content_second(self):
+        w = self.w
+        w._on_task_profile(0, {"elapsed": 100.0, "span": 50.0, "phases": {}})
+        w._jobs[1]["ranges"] = "00:00:20-00:01:20"
+        self.assertAlmostEqual(w._task_work_weight(1), 120.0, places=3)
+
+    def test_segment_worker_reports_preplan_and_learns_completed_duration(self):
+        w = self.w
+        w.files = [w._active_paths[0]]
+        w.ed_out.setText(self.tmp)
+        with mock.patch("src.worker.LandingCache"), \
+                mock.patch("src.ui.main_window.JobWorker.start"):
+            w.start_job_one(0)
+        worker = w.worker
+        worker.preplan_progress.emit(2, 4, "快速范围预检")
+        w._queue_eta_timer.timeout.emit()
+        self.assertEqual(w.status_label.text(), "快速范围预检 2/4")
+        self.assertEqual(w.progress.value(), 25)
+        worker.task_started.emit(0, 1)
+        worker.preplan_progress.emit(1, 1, "等待端点预取")
+        worker.file_started.emit(0, w.files[0])
+        self.assertIn("处理中", w.status_label.text())
+        self.assertIn("总 0%", w.progress.format())
+        worker.task_finished.emit(0, "completed")
+        worker.task_profile.emit(0, {"elapsed": 30.0, "span": 10.0})
+        self.assertEqual(w.settings.eta_seconds_per_span, 3.0)
+        with mock.patch.object(w, "refresh_frame_jobs"):
+            worker.finished_all.emit(True, "完成 1 个文件")
+
+    def test_progress_refresh_touches_only_current_row_in_long_queue(self):
+        w = self.w
+        w._jobs = [dict(w._jobs[0], no=i + 1) for i in range(250)]
+        w._task_run_rows = list(range(250))
+        w._queue_prepare(w._task_run_rows)
+        w._refresh_jobs()
+        w._on_task_started(103, 250)
+        with mock.patch.object(w.tbl_jobs, "item", wraps=w.tbl_jobs.item) as item:
+            w._on_seg_progress(0, 1, 2)
+            w._queue_eta_timer.timeout.emit()
+        item.assert_called_once_with(103, 5)
+        self.assertEqual(w.tbl_jobs.item(103, 5).text(), "12%")
+        self.assertEqual(w.tbl_jobs.item(104, 5).text(), "排队")
+
+    def test_keep_pts_is_unchecked_by_default(self):
+        self.assertFalse(self.w.ck_keep_pts.isChecked())
+
+    def test_preview_proxy_transcodes_are_serialized(self):
+        self.assertEqual(self.w._proxy_pool.maxThreadCount(), 1)
+        self.assertEqual(self.w.cmb_encoder.currentData(), "cpu")
+
+    def test_low_spec_pauses_sibling_prefetch_during_background_join(self):
+        w = self.w
+        w._low_spec = True
+        w._join_task = object()
+        with mock.patch.object(w._track_pool, "start") as start:
+            w._prefetch_siblings()
+        start.assert_not_called()
+        w._join_task = None
+
+    def test_aggressive_low_spec_uses_540_preview_veryfast_and_pauses_preview(self):
+        w = self.w
+        w.settings.performance_mode = "low"
+        w.settings.preset = "medium"
+        w._apply_settings()
+        self.assertEqual(w.vplayer.quality_height(), 540)
+        self.assertEqual(w._preferred_encode_preset(), "veryfast")
+        self.assertEqual(w._low_spec_run_settings(w.settings).preset, "veryfast")
+        with mock.patch.object(w.vplayer, "is_playing", return_value=True), \
+                mock.patch.object(w.vplayer, "toggle") as toggle:
+            w._pause_preview_for_low_spec()
+        toggle.assert_called_once_with()
+
+    def test_performance_mode_button_persists_manual_low_and_standard(self):
+        w = self.w
+        w.vplayer.set_quality(720)
+        w._set_performance_mode("low")
+        self.assertTrue(w._low_spec)
+        self.assertEqual(w.settings.performance_mode, "low")
+        self.assertEqual(w.btn_perf.text(), "性能：强制低配加速")
+        self.assertEqual(w.vplayer.quality_height(), 540)
+        w._set_performance_mode("standard")
+        self.assertFalse(w._low_spec)
+        self.assertEqual(w.settings.performance_mode, "standard")
+        self.assertEqual(w.btn_perf.text(), "性能：标准")
+        self.assertEqual(w.vplayer.quality_height(), 720)
+
+    def test_marks_starts_background_endpoint_warmup(self):
+        w = self.w
+        w._endpoint_warm_enabled = True
+        w.cur_path = r"C:\source.mp4"
+        w.cur_clock = mock.Mock()
+        w.cur_clock.osd_epoch_at.side_effect = lambda value: value + 100.0
+        w.mark_in, w.mark_out = 10.0, 20.0
+        w._local_from_display = lambda _path, value: value
+        w._sibling_tracks = lambda _path: [r"C:\source.mp4", r"C:\other.mp4"]
+        with mock.patch.object(w, "_background_job_running",
+                               return_value=False), \
+                mock.patch("src.ui.main_window._EndpointWarmTask") as cls, \
+                mock.patch.object(w._endpoint_warm_pool, "start") as start:
+            task = mock.Mock()
+            cls.return_value = task
+            w._start_endpoint_warm()
+        start.assert_called_once()
+        args = cls.call_args.args
+        self.assertEqual(args[1], [110.0, 120.0])
+        self.assertEqual(len(args[0]), 2)
+        w._endpoint_warm_task = None
+        w.cur_clock = None
+        w.cur_path = ""
+        w.mark_in = w.mark_out = None
+
+    def test_old_settings_migrate_to_keep_pts_disabled(self):
+        path = os.path.join(self.tmp, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"keep_pts": True}, f)
+        with mock.patch("src.config.config_path", return_value=path):
+            loaded = load_settings()
+        self.assertFalse(loaded.keep_pts)
+        self.assertEqual(loaded.settings_rev, 5)
+        self.assertEqual(loaded.preview_quality, 540)
+
+    def test_invalid_performance_mode_falls_back_to_auto(self):
+        path = os.path.join(self.tmp, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"performance_mode": "turbo"}, f)
+        with mock.patch("src.config.config_path", return_value=path):
+            loaded = load_settings()
+        self.assertEqual(loaded.performance_mode, "auto")
+
+    def test_summary_receives_current_manifest_dir_not_output_root(self):
+        w = self.w
+        path = w._active_paths[0]
+        w._task_progress_active = False
+        w._run_meta_by_path[path] = os.path.join(
+            self.tmp, "_记录", "前置主镜头", "任务1")
+        with mock.patch.object(w, "_collect_summary") as collect:
+            w._on_file_done(0, True, self.tmp)
+        collect.assert_called_once_with(
+            os.path.basename(path), w._run_meta_by_path[path])
+
+    def test_summary_keeps_same_named_tasks_separate(self):
+        w = self.w
+        for no, storage in ((1, "同名任务"), (2, "同名任务_2")):
+            meta = os.path.join(
+                self.tmp, "_记录", "前置主镜头", storage)
+            os.makedirs(meta, exist_ok=True)
+            payload = {
+                "params": {"task_no": no, "storage_name": storage},
+                "segments": [{
+                    "seg_index": 1, "clock_start": f"2026-11-09 17:00:0{no}",
+                    "clock_end": f"2026-11-09 17:00:1{no}",
+                    "frames": 300, "frames_extracted": 10,
+                    "rel_path": f"前\\前置主镜头\\{storage}.mp4",
+                }],
+            }
+            with open(os.path.join(meta, "manifest.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            w._collect_summary("前_merged.mp4", meta)
+        groups = {key.split("/", 1)[0] for key in w._summary}
+        self.assertEqual(groups, {"01:同名任务", "02:同名任务_2"})
+
+
+if __name__ == "__main__":
+    unittest.main()

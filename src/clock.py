@@ -16,12 +16,15 @@
 from __future__ import annotations
 
 import datetime as _dt
+import gc
+import hashlib
 import json
 import math
 import os
 import re
 import subprocess
 import threading
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 
 from .ffmpeg_bin import ffmpeg_path
@@ -32,6 +35,7 @@ _CACHE_NAME = "clock_cache.json"
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _PTS_RE = re.compile(r"pts_time:\s*(-?[\d.]+)")
+_MIN_OSD_CONFIDENCE = 0.55
 
 # 常见的 OCR 误识替换：下划线/全角/中文标点 → 标准符号
 _FIX = {
@@ -62,18 +66,31 @@ class ClockAnchor:
         """该 PTS 处的「画面时间 - PTS」偏移量。
 
         录像机中途对时会瞬间拨动 OSD，跳变后整段偏移量都会变，所以不能只有
-        一个全局 offset：按已发现的跳变点分段取用。
+        一个全局 offset。缓慢漂移在相邻采样点之间线性插值；突变点保持硬切换，
+        不跨跳变插值。
         """
         off = self.offset
+        prev_pts = 0.0
         for item in self.jumps:
             try:
                 p, o = float(item[0]), float(item[1])
             except (TypeError, ValueError, IndexError):
                 continue
-            if pts >= p - 1e-6:
-                off = o
-            else:
-                break
+            big = bool(item[2]) if len(item) > 2 else False
+            before = off
+            if big and len(item) > 3:
+                try:
+                    before = float(item[3])
+                except (TypeError, ValueError):
+                    before = off
+            if pts < p - 1e-6:
+                if p <= prev_pts + 1e-9:
+                    return off
+                target = before if big else o
+                ratio = max(0.0, min(1.0, (pts - prev_pts) / (p - prev_pts)))
+                return off + (target - off) * ratio
+            off = o
+            prev_pts = p
         return off
 
     def osd_epoch_at(self, pts: float) -> float:
@@ -96,19 +113,28 @@ class ClockAnchor:
         if epoch < self.offset:                 # 早于画面首帧
             return epoch - self.offset
         guess = epoch - self.offset
-        for _ in range(4):
+        for _ in range(12):
             if guess < 0:
                 break
             new = epoch - self.offset_at(guess)
             if abs(new - guess) < 1e-6:
                 return new
             guess = new
+        prev_off = self.offset
         for item in self.jumps:                 # 落在被跳过的空洞里
             try:
                 p, off = float(item[0]), float(item[1])
+                big = bool(item[2]) if len(item) > 2 else False
             except (TypeError, ValueError, IndexError):
                 continue
-            if off + p > epoch + 1e-6:
+            before = prev_off
+            if big and len(item) > 3:
+                try:
+                    before = float(item[3])
+                except (TypeError, ValueError):
+                    before = prev_off
+            prev_off = off
+            if big and before + p + 1e-6 < epoch < off + p - 1e-6:
                 return p
         return max(0.0, epoch - self.offset_at(max(0.0, guess)))
 
@@ -152,6 +178,76 @@ class ClockAnchor:
                 "before": _epoch_text(before_ep),
                 "after": _epoch_text(after_ep),
             })
+        return events
+
+    def relative_drift_events(self, master: "ClockAnchor",
+                              threshold: float = 0.8) -> list[dict]:
+        """相对主镜头累计出超过阈值的慢漂移，返回首次越界位置。"""
+        if (not self.ok or not master.ok or not self.samples
+                or threshold <= 0):
+            return []
+        base = self.offset_at(0.0) - master.offset_at(0.0)
+        points = sorted({
+            round(float(item[0]), 3)
+            for item in self.samples
+            if item and isinstance(item[0], (int, float))
+        })
+        events: list[dict] = []
+        active = False
+        for pts in points:
+            delta = (self.offset_at(pts) - master.offset_at(pts)) - base
+            if not active and abs(delta) >= threshold:
+                events.append({
+                    "pts": pts,
+                    "delta": delta,
+                    "threshold": threshold,
+                    "before": _epoch_text(base + master.offset_at(pts) + pts),
+                    "after": _epoch_text(self.offset_at(pts) + pts),
+                })
+                active = True
+            elif active and abs(delta) < threshold * 0.5:
+                active = False
+        return events
+
+    def slow_drift_events(self, threshold: float = 0.8) -> list[dict]:
+        """单轨累计 OSD 漂移：跨过硬跳变后建立新基线，不与其它轨道比较。"""
+        if not self.ok or not self.samples or threshold <= 0:
+            return []
+        points = sorted({
+            round(float(item[0]), 3)
+            for item in self.samples
+            if item and isinstance(item[0], (int, float))
+        })
+        big_jumps = []
+        for jump in self.jumps:
+            try:
+                pts = float(jump[0])
+                big = bool(jump[2]) if len(jump) > 2 else False
+            except (TypeError, ValueError, IndexError):
+                continue
+            if big:
+                big_jumps.append(pts)
+        events: list[dict] = []
+        base_pts, base_off = 0.0, self.offset_at(0.0)
+        active = False
+        for pts in points:
+            for jump_pts in big_jumps:
+                if base_pts < jump_pts <= pts:
+                    base_pts = jump_pts
+                    base_off = self.offset_at(jump_pts)
+                    active = False
+            delta = self.offset_at(pts) - base_off
+            if not active and abs(delta) >= threshold:
+                events.append({
+                    "pts": pts,
+                    "delta": delta,
+                    "threshold": threshold,
+                    "before": _epoch_text(base_off + base_pts),
+                    "after": _epoch_text(self.offset_at(pts) + pts),
+                })
+                active = True
+            elif active and abs(delta) < threshold * 0.5:
+                active = False
         return events
 
     def jump_crossing(self, p0: float, p1: float) -> bool:
@@ -204,6 +300,8 @@ _ocr_lock = threading.Lock()
 # 推理锁：四条轨道并发扫描时共用同一个 RapidOCR 实例，
 # 识别这一步串起来做（每次十几毫秒），抽帧/解码仍然并行，互不打架
 _infer_lock = threading.Lock()
+_anchor_memory: dict[str, dict] = {}
+_anchor_memory_lock = threading.Lock()
 _ocr_engine = None
 _ocr_failed = False
 
@@ -236,6 +334,17 @@ def _engine():
             _ocr_failed = True
             raise RuntimeError(f"OCR 引擎不可用：{exc}") from exc
     return _ocr_engine
+
+
+def release_ocr() -> bool:
+    """空闲时卸载 OCR 模型；下次扫描会按需重新加载。"""
+    global _ocr_engine
+    with _infer_lock:
+        with _ocr_lock:
+            released = _ocr_engine is not None
+            _ocr_engine = None
+    gc.collect()
+    return released
 
 
 def _normalize(text: str) -> str:
@@ -294,17 +403,31 @@ class _Ocr:
         self.engine = _engine()
         self.roi: tuple[int, int, int, int] | None = None   # x0, y0, x1, y1（原图坐标）
         self.size: tuple[int, int] | None = None
+        self._roi_cache: OrderedDict[bytes, tuple[str, float | None]] = OrderedDict()
 
     # ---- 内部 ----
     @staticmethod
-    def _first_text(result) -> str:
+    def _first_text_score(result) -> tuple[str, float | None]:
         """兼容两种返回：检测模式 [[box, text, score], ...]，纯识别 [(text, score), ...]。"""
         if not result:
-            return ""
+            return "", None
         item = result[0]
         if isinstance(item, (list, tuple)) and len(item) >= 2:
-            return str(item[1]) if isinstance(item[0], (list, tuple)) else str(item[0])
-        return ""
+            if isinstance(item[0], (list, tuple)):
+                text = str(item[1])
+                score = item[2] if len(item) > 2 else None
+            else:
+                text = str(item[0])
+                score = item[1]
+            try:
+                return text, float(score) if score is not None else None
+            except (TypeError, ValueError):
+                return text, None
+        return "", None
+
+    @classmethod
+    def _first_text(cls, result) -> str:
+        return cls._first_text_score(result)[0]
 
     def _detect(self, img) -> "tuple[int, int, int, int] | None":
         """定位时码框。先看画面上方（时码最常见的位置），找不到再退回全图。
@@ -335,88 +458,86 @@ class _Ocr:
                         min(w, int(max(xs)) + pad), min(h, int(max(ys)) + pad))
         return None
 
-    def _rec_in_roi(self, img) -> str:
+    def _rec_in_roi_scored(self, img) -> tuple[str, float | None]:
         import cv2
         x0, y0, x1, y1 = self.roi  # type: ignore[misc]
         sub = img[y0:y1, x0:x1]
         if sub.size == 0:
-            return ""
+            return "", None
+        digest = hashlib.blake2b(sub.tobytes(), digest_size=16).digest()
+        cached = self._roi_cache.get(digest)
+        if cached is not None:
+            self._roi_cache.move_to_end(digest)
+            return cached
         scale = 48.0 / max(1, sub.shape[0])
         sub = cv2.resize(sub, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         try:
             with _infer_lock:
                 result, _ = self.engine(sub, use_det=False, use_cls=False, use_rec=True)
         except Exception:  # noqa: BLE001
-            return ""
-        return self._first_text(result)
+            return "", None
+        text, score = self._first_text_score(result)
+        self._roi_cache[digest] = (text, score)
+        self._roi_cache.move_to_end(digest)
+        while len(self._roi_cache) > 512:
+            self._roi_cache.popitem(last=False)
+        return text, score
+
+    def _rec_in_roi(self, img) -> str:
+        return self._rec_in_roi_scored(img)[0]
 
     # ---- 对外 ----
-    def read(self, png: bytes) -> "_dt.datetime | None":
+    def read_scored(self, png: bytes) -> "tuple[_dt.datetime | None, float | None]":
         img = _decode(png)
         if img is None:
-            return None
+            return None, None
         shape = img.shape[:2]
         if self.roi is not None and self.size == shape:
-            value = parse_osd_text(self._rec_in_roi(img))
+            text, score = self._rec_in_roi_scored(img)
+            value = parse_osd_text(text)
             if value is not None:
-                return value
+                return value, score
             self.roi = None                       # 位置失效，退回全图重新定位
         roi = self._detect(img)
         if roi is None:
-            return None
+            return None, None
         self.roi, self.size = roi, shape
-        value = parse_osd_text(self._rec_in_roi(img))
+        text, score = self._rec_in_roi_scored(img)
+        value = parse_osd_text(text)
         if value is None:                          # 识别失败时用检测结果兜底
             try:
-                result, _ = self.engine(img[: max(80, int(shape[0] * 0.22)), :])
+                with _infer_lock:
+                    result, _ = self.engine(
+                        img[: max(80, int(shape[0] * 0.22)), :])
             except Exception:  # noqa: BLE001
-                return None
+                return None, None
             for item in result or []:
-                value = parse_osd_text(item[1])
+                text, score = self._first_text_score([item])
+                value = parse_osd_text(text)
                 if value is not None:
-                    return value
-        return value
+                    return value, score
+            return None, None
+        return value, score
+
+    def read(self, png: bytes) -> "_dt.datetime | None":
+        return self.read_scored(png)[0]
 
 
 # ---------------------------------------------------------------- 解码取帧
-def grab_head_frames(path: str, count: int = 48,
-                     timeout: float = 120.0) -> tuple[list[float], list[bytes]]:
-    """一次调用解出前 count 帧，返回 ([pts_time], [png_bytes])。
-
-    用 image2pipe + showinfo，帧序与 pts 一一对应（-fps_mode passthrough 不做重采样）。
-    """
-    cmd = [
-        ffmpeg_path(), "-hide_banner", "-nostdin", "-v", "info",
-        "-i", long_path(path),
-        "-frames:v", str(max(1, count)),
-        "-vf", "showinfo",
-        "-fps_mode", "passthrough",
-        "-f", "image2pipe", "-vcodec", "png", "-",
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            creationflags=_CREATE_NO_WINDOW)
-    err_chunks: list[bytes] = []
-
-    def _drain() -> None:
-        try:
-            for chunk in proc.stderr:  # type: ignore[union-attr]
-                err_chunks.append(chunk)
-        except Exception:
-            pass
-
-    drain = threading.Thread(target=_drain, daemon=True)
-    drain.start()
-    data = proc.stdout.read() if proc.stdout else b""
+def _run_frame_pipe(cmd: list[str], timeout: float) -> tuple[list[float], list[bytes]]:
+    """执行输出 PNG 管道的 ffmpeg，返回与 showinfo 一一对应的帧。"""
     try:
-        proc.wait(timeout=timeout)
+        cp = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                            creationflags=_CREATE_NO_WINDOW)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-    drain.join(timeout=3)
+        return [], []
+    data = cp.stdout or b""
+    stderr_text = (cp.stderr or b"").decode("utf-8", "replace")
+    return _split_frame_pipe(data, stderr_text)
 
-    stderr_text = b"".join(err_chunks).decode("utf-8", "replace")
+
+def _split_frame_pipe(data: bytes, stderr_text: str) -> tuple[list[float], list[bytes]]:
     pts = [float(v) for v in _PTS_RE.findall(stderr_text)]
-
     frames: list[bytes] = []
     pos = 0
     while True:
@@ -432,6 +553,107 @@ def grab_head_frames(path: str, count: int = 48,
 
     n = min(len(frames), len(pts))
     return pts[:n], frames[:n]
+
+
+def _run_frame_pipe_progress(cmd: list[str], timeout: float, duration: float,
+                             on_progress=None
+                             ) -> tuple[list[float], list[bytes]]:
+    """边顺序解码边报告 out_time；stdout 仍按 PNG 管道接收。"""
+    try:
+        cp = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=_CREATE_NO_WINDOW)
+    except OSError:
+        return [], []
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _read_out() -> None:
+        while True:
+            chunk = cp.stdout.read(65536) if cp.stdout is not None else b""
+            if not chunk:
+                break
+            out_chunks.append(chunk)
+
+    def _read_err() -> None:
+        while True:
+            line = cp.stderr.readline() if cp.stderr is not None else b""
+            if not line:
+                break
+            err_chunks.append(line)
+            text = line.decode("utf-8", "replace").strip()
+            if not text.startswith("out_time=") or duration <= 0:
+                continue
+            value = text.split("=", 1)[1]
+            try:
+                h, m, s = value.split(":")
+                seconds = int(h) * 3600 + int(m) * 60 + float(s)
+                if on_progress is not None:
+                    try:
+                        on_progress(max(0.0, min(0.99, seconds / duration)))
+                    except Exception:  # noqa: BLE001
+                        pass
+            except (TypeError, ValueError):
+                continue
+
+    out_thread = threading.Thread(target=_read_out, daemon=True)
+    err_thread = threading.Thread(target=_read_err, daemon=True)
+    out_thread.start()
+    err_thread.start()
+    try:
+        cp.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        cp.kill()
+        cp.wait()
+    finally:
+        out_thread.join(timeout=2.0)
+        err_thread.join(timeout=2.0)
+        try:
+            if cp.stdout is not None:
+                cp.stdout.close()
+            if cp.stderr is not None:
+                cp.stderr.close()
+        except OSError:
+            pass
+    if cp.returncode != 0:
+        return [], []
+    data = b"".join(out_chunks)
+    stderr_text = b"".join(err_chunks).decode("utf-8", "replace")
+    return _split_frame_pipe(data, stderr_text)
+
+
+def grab_head_frames(path: str, count: int = 48,
+                     timeout: float = 120.0) -> tuple[list[float], list[bytes]]:
+    """一次调用解出前 count 帧，返回 ([pts_time], [png_bytes])。
+
+    用 image2pipe + showinfo，帧序与 pts 一一对应（-fps_mode passthrough 不做重采样）。
+    """
+    cmd = [
+        ffmpeg_path(), "-hide_banner", "-nostdin", "-v", "info",
+        "-i", long_path(path),
+        "-frames:v", str(max(1, count)),
+        "-vf", "showinfo",
+        "-fps_mode", "passthrough",
+        "-f", "image2pipe", "-vcodec", "png", "-",
+    ]
+    return _run_frame_pipe(cmd, timeout)
+
+
+def grab_frames_window(path: str, start: float, span: float,
+                       timeout: float = 60.0) -> tuple[list[float], list[bytes]]:
+    """一次连续解码 [start, start+span]，保留原 PTS 与逐帧 PNG。"""
+    if span <= 0:
+        return [], []
+    cmd = [
+        ffmpeg_path(), "-hide_banner", "-nostdin", "-v", "info",
+        "-ss", f"{max(0.0, start):.3f}", "-i", long_path(path),
+        "-copyts", "-to", f"{max(0.0, start) + span:.3f}",
+        "-vf", "scale='min(960,iw)':-2:flags=fast_bilinear,format=gray,showinfo",
+        "-fps_mode", "passthrough",
+        "-f", "image2pipe", "-vcodec", "png", "-",
+    ]
+    return _run_frame_pipe(cmd, timeout)
 
 
 def grab_frame_at(path: str, seconds: float, timeout: float = 60.0) -> tuple[float, bytes]:
@@ -450,6 +672,92 @@ def grab_frame_at(path: str, seconds: float, timeout: float = 60.0) -> tuple[flo
     data = cp.stdout or b""
     start = data.find(_PNG_SIG)
     return (pts[0] if pts else seconds), (data[start:] if start >= 0 else b"")
+
+
+def read_clock_boundaries(path: str, duration: float,
+                          timeout: float = 60.0) -> tuple[float, float, str]:
+    """快速读取一段视频的首尾画面时间，不扫全片。
+
+    合并只需要起点和终点来做排序与重叠裁剪。命中完整时钟缓存时直接使用；
+    否则只解码开头少量帧和片尾附近的一帧；失败时由调用方回退到完整 clock 扫描。
+    返回 (首帧 epoch, 尾帧 epoch, 错误说明)；成功时错误为空。
+    """
+    if duration <= 0 or not ocr_available():
+        return 0.0, 0.0, "时长无效或 OCR 不可用"
+    cached = load_cached_clock(path)
+    if cached is not None:
+        try:
+            return (cached.osd_epoch_at(0.0),
+                    cached.osd_epoch_at(max(0.0, duration)), "")
+        except (OSError, OverflowError, ValueError):
+            pass
+    try:
+        reader = _Ocr()
+    except RuntimeError as exc:
+        return 0.0, 0.0, str(exc)
+    first = None
+    for seconds in (0.0, 0.2, 0.8):
+        try:
+            _pts, frame = grab_frame_at(path, seconds, timeout=timeout)
+            first = reader.read(frame)
+        except Exception:  # noqa: BLE001
+            first = None
+        if first is not None:
+            break
+    if first is None:
+        # 极少数首秒画面还没有 OSD，才回退到连续多帧。
+        try:
+            _pts, frames = grab_head_frames(path, 12, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            return 0.0, 0.0, f"解码首帧失败：{exc}"
+        for frame in frames[:12]:
+            first = reader.read(frame)
+            if first is not None:
+                break
+    if first is None:
+        return 0.0, 0.0, "首帧未识别到画面时间"
+    last = None
+    for offset in (0.25, 1.0, 2.0):
+        try:
+            _pts, frame = grab_frame_at(
+                path, max(0.0, duration - offset), timeout=timeout)
+            last = reader.read(frame)
+        except Exception:  # noqa: BLE001
+            last = None
+        if last is not None:
+            break
+    if last is None:
+        return 0.0, 0.0, "尾帧未识别到画面时间"
+    start, end = first.timestamp(), last.timestamp()
+    if end < start:
+        return 0.0, 0.0, "尾帧画面时间早于首帧"
+    return start, end, ""
+
+
+def grab_clock_samples(path: str, duration: float, interval: float = 90.0,
+                       timeout: float = 0.0, on_progress=None
+                       ) -> tuple[list[float], list[bytes]]:
+    """一次顺序解码，只保留约 interval 秒一个的关键帧。
+
+    机械盘上逐点 `-ss` 会造成几十次随机寻道，是长片时钟扫描的主要耗时。
+    这里顺序读取并按关键帧抽样，通常每个文件只需一遍 I/O。
+    """
+    if duration <= 0:
+        return [], []
+    interval = max(30.0, float(interval))
+    limit = timeout if timeout > 0 else max(180.0, min(900.0, duration * 0.12))
+    expr = (
+        f"select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,{interval - 0.5:.3f}),"
+        "scale=min(960\\,iw):-2:flags=fast_bilinear,format=gray,showinfo"
+    )
+    cmd = [
+        ffmpeg_path(), "-hide_banner", "-nostdin", "-v", "info",
+        "-skip_frame", "nokey", "-i", long_path(path),
+        "-vf", expr, "-fps_mode", "passthrough",
+        "-progress", "pipe:2", "-stats_period", "0.5",
+        "-f", "image2pipe", "-vcodec", "png", "-",
+    ]
+    return _run_frame_pipe_progress(cmd, limit, duration, on_progress)
 
 
 # ---------------------------------------------------------------- 锚定
@@ -536,7 +844,7 @@ def _bisect_jump(path: str, reader, lo: float, hi: float, off: float,
 
 def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
                      reader=None, steps: int = 0, tol: float = 2.5,
-                     jump_min: float = 5.0, on_sample=None,
+                     jump_min: float = 5.0, on_sample=None, on_decode=None,
                      ) -> "tuple[list, list]":
     """全片采样，找出所有 OSD 跳变点（录像机中途对时）。
 
@@ -570,8 +878,25 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
     # 200 秒一档太稀：两次对时靠得近时，小跳变会被漂移吸收掉（实测漏检后加密）
     n = steps or max(6, min(90, int(duration // 90) + 1))
     frame = 1.0 / 30.0
+    sample_pts: list[float] = []
+    sample_pngs: list[bytes] = []
+    if path:
+        try:
+            sample_pts, sample_pngs = grab_clock_samples(
+                path, duration, interval=duration / max(1, n),
+                on_progress=on_decode)
+        except Exception:  # noqa: BLE001
+            sample_pts, sample_pngs = [], []
 
     def read_at(t: float):
+        if sample_pngs:
+            best = min(range(len(sample_pts)),
+                       key=lambda i: abs(sample_pts[i] - t))
+            for idx in (best, best - 1, best + 1):
+                if 0 <= idx < len(sample_pngs):
+                    value = reader.read(sample_pngs[idx])
+                    if value is not None:
+                        return sample_pts[idx], value.timestamp()
         # OCR 偶尔认空一帧（运动模糊/遮挡），±0.5s 各补一次，别让整个采样点空过
         for tt in (t, t - 0.5, t + 0.5):
             try:
@@ -637,7 +962,9 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
                 break
             anchor_pts, off = found           # 跳变后第一帧，offset 由该帧精确给出
             big = 1
-        if not big:
+        if not big and abs(residual) >= 1.1:
+            # OSD 只有整秒精度，采样点落在秒中间时天然有 -1~0 秒残差。
+            # 不足 1.1 秒不能拿来改偏移，否则短片片尾会被误判成时钟漂移。
             off = ep - p                      # 缓慢漂移：按采样点跟进偏移
         jumps.append([round(anchor_pts, 3), round(off, 3), big, round(pre_off, 3)])
         samples.append([round(p, 3), _epoch_text(off + p), _epoch_text(ep),
@@ -661,11 +988,11 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
 
     key = _cache_key(path)
     if use_cache and not force:
-        cached = _load_cache().get(key)
+        cached = _cached_anchor_data(key)
         if cached:
             anchor = ClockAnchor.from_dict(cached)
             if anchor.ok and (anchor.scanned or not scan):
-                return anchor
+                return ClockAnchor.from_dict(anchor.to_dict())
 
     def _say(text: str) -> None:
         if on_progress is not None:
@@ -722,7 +1049,9 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
         _say("正在扫描全片时钟…")
         jumps, samples = scan_clock_jumps(
             path, duration, anchor, reader=reader,
-            on_sample=lambda i, n: _say(f"正在扫描全片时钟 {i}/{n}…"))
+            on_sample=lambda i, n: _say(f"正在扫描全片时钟 {i}/{n}…"),
+            on_decode=lambda value: _say(
+                f"正在顺序扫描全片时钟 {int(value * 100)}%"))
         anchor.jumps = jumps
         anchor.scanned = True
         if samples:
@@ -879,13 +1208,16 @@ def find_pts_for_epoch(path: str, target: float, guess: float, duration: float,
         return None
     frame = 1.0 / fps
     guess = min(max(0.0, guess), duration)
+    last_pts = max(0.0, duration - frame)
 
+    injected_probe = (probe is not None
+                      and not getattr(probe, "_real_endpoint_probe", False))
     if probe is None:
         try:
             reader = _Ocr()
         except RuntimeError:
             return None
-        probe = _frame_probe(path, reader)
+        probe = _frame_probe(path, reader, frame, duration)
 
     def ask(x: float) -> tuple[float, float | None]:
         """返回 (实际抽到的那一帧的 pts, 该帧画面时间)。"""
@@ -894,15 +1226,33 @@ def find_pts_for_epoch(path: str, target: float, guess: float, duration: float,
             return float(value[0]), value[1]
         return x, value
 
-    lo = max(0.0, guess - 1.0)
-    hi = min(duration, guess + 1.0)
+    # 常见情况下锚点估算已经落在目标秒的第一帧附近。先检查当前帧和相邻帧，
+    # 能直接证明“前一帧早于目标、当前帧达到目标”就返回，省掉完整二分。
+    r_guess, o_guess = ask(guess)
+    if o_guess is not None:
+        if o_guess >= target:
+            if r_guess <= 1e-6:
+                return r_guess
+            r_prev, o_prev = ask(max(0.0, r_guess - frame))
+            if o_prev is not None and o_prev < target:
+                return r_guess
+        else:
+            r_next, o_next = ask(min(last_pts, r_guess + frame))
+            if o_next is not None and o_next >= target:
+                return r_next
+
+    # 真实探针返回实际帧 PTS，锚点估算通常已在半秒内，可先用窄窗口；
+    # 注入探针可能只返回连续估算值，保留 1 秒窗口以确保二分收敛精度。
+    radius = 1.0 if injected_probe else 0.5
+    lo = max(0.0, guess - radius)
+    hi = min(last_pts, guess + radius)
     r_lo, o_lo = ask(lo)
     r_hi, o_hi = ask(hi)
     if o_lo is None or o_hi is None:
         return None
 
     # 向左扩张：直到区间左端画面时间早于目标（或已到片头）
-    step = 2.0
+    step = radius
     moved = 0.0
     while o_lo >= target and lo > 0.0 and moved < max_span:
         lo = max(0.0, lo - step)
@@ -912,9 +1262,9 @@ def find_pts_for_epoch(path: str, target: float, guess: float, duration: float,
         moved += step
         step = min(step * 2.0, 120.0)
     # 向右扩张：直到区间右端画面时间不早于目标（或已到片尾）
-    step = 2.0
-    while o_hi < target and hi < duration and moved < max_span:
-        hi = min(duration, hi + step)
+    step = radius
+    while o_hi < target and hi < last_pts and moved < max_span:
+        hi = min(last_pts, hi + step)
         r_hi, o_hi = ask(hi)
         if o_hi is None:
             return None
@@ -928,7 +1278,7 @@ def find_pts_for_epoch(path: str, target: float, guess: float, duration: float,
 
     # 二分：保持 ask(lo).osd < target <= ask(hi).osd，最后返回 hi 那一侧的真实帧
     for _ in range(80):
-        if hi - lo <= frame * 0.5:
+        if hi - lo <= frame * 0.005:
             break
         mid = (lo + hi) / 2.0
         r_mid, v_mid = ask(mid)
@@ -944,25 +1294,111 @@ def find_pts_for_epoch(path: str, target: float, guess: float, duration: float,
     return r_hi
 
 
-def _frame_probe(path: str, reader: "_Ocr"):
-    """抽帧 + 识别 OSD 的探针，返回 (真实帧 pts, 画面时间)，同一位置只算一次。"""
+def _frame_probe(path: str, reader: "_Ocr", frame_seconds: float = 1.0 / 30.0,
+                 duration: float = 0.0):
+    """抽帧 + 识别 OSD 的探针，返回 (真实帧 pts, 画面时间)，同一位置只算一次。
+
+    曝光过重时单帧 OCR 可能偶发失败，向左右各复查两帧；返回的始终是实际抽到
+    的那一帧 PTS，不做插值或估算。真实视频优先一次连续解码约 2 秒窗口，
+    同一端点定位中的相邻询问复用 PNG，避免每次启动一个 ffmpeg。
+    """
     cache: dict[float, tuple[float, float | None]] = {}
+    frame_cache: dict[float, tuple[float, float | None]] = {}
+    windows: OrderedDict[int, tuple[float, float, list[tuple[float, bytes]]]] = (
+        OrderedDict())
+    frame_seconds = max(1e-6, float(frame_seconds))
+    last_pts = max(0.0, float(duration) - frame_seconds) if duration > 0 else None
+    window_frames = min(72, max(16, int(round(2.0 / frame_seconds))))
+    window_span = window_frames * frame_seconds
+
+    def direct_frame(pts: float) -> tuple[float, bytes]:
+        return grab_frame_at(path, pts)
+
+    def load_window(pts: float) -> tuple[float, float, list[tuple[float, bytes]]]:
+        if not path:
+            return pts, pts, []
+        for key, item in windows.items():
+            lo, hi, _frames = item
+            if lo - frame_seconds <= pts <= hi + frame_seconds:
+                windows.move_to_end(key)
+                return item
+        lo = max(0.0, pts - window_span / 2.0)
+        if duration > 0:
+            lo = min(lo, max(0.0, float(duration) - window_span))
+        hi = lo + window_span
+        try:
+            pts_list, png_list = grab_frames_window(path, lo, window_span)
+        except Exception:  # noqa: BLE001
+            pts_list, png_list = [], []
+        frames = sorted(
+            ((float(p), png) for p, png in zip(pts_list, png_list)),
+            key=lambda item: item[0],
+        )
+        item = (lo, hi, frames)
+        windows[round(pts, 3)] = item
+        while len(windows) > 3:
+            windows.popitem(last=False)
+        return item
+
+    def read_frame(real: float, png: bytes) -> tuple[float, float | None]:
+        key = round(real, 6)
+        if key in frame_cache:
+            return frame_cache[key]
+        scored = getattr(reader, "read_scored", None)
+        if callable(scored):
+            value, confidence = scored(png)
+        else:
+            value, confidence = reader.read(png), None
+        epoch = (value.timestamp() if value is not None
+                 and (confidence is None or confidence >= _MIN_OSD_CONFIDENCE)
+                 else None)
+        result = (real, epoch)
+        frame_cache[key] = result
+        frame_cache[round(real, 3)] = result
+        return result
+
+    def read_at(pts: float) -> tuple[float, float | None]:
+        key = round(pts, 3)
+        if key in frame_cache:
+            return frame_cache[key]
+        _lo, _hi, frames = load_window(pts)
+        for real, png in frames:
+            if real + 1e-4 >= pts:
+                return read_frame(real, png)
+        try:
+            real, png = direct_frame(pts)
+        except Exception:  # noqa: BLE001
+            frame_cache[key] = (pts, None)
+            return frame_cache[key]
+        if not png:
+            frame_cache[key] = (pts, None)
+            return frame_cache[key]
+        return read_frame(real, png)
+
+    def raw(pts: float) -> tuple[float, float | None]:
+        first = read_at(pts)
+        if first[1] is not None:
+            return first
+        for step in (-1.0, 1.0, -2.0, 2.0):
+            near = pts + step * frame_seconds
+            if last_pts is not None:
+                near = min(last_pts, max(0.0, near))
+            real, epoch = read_at(near)
+            if epoch is not None:
+                return real, epoch
+        return first[0], None
+
+    probe_lock = threading.Lock()
 
     def probe(pts: float) -> tuple[float, float | None]:
         key = round(pts, 3)
-        if key in cache:
+        # 窗口和帧缓存只在本探针内串行，其他源文件仍可继续。
+        with probe_lock:
+            if key not in cache:
+                cache[key] = raw(pts)
             return cache[key]
-        try:
-            real, png = grab_frame_at(path, pts)
-        except Exception:  # noqa: BLE001
-            return (pts, None)
-        if not png:
-            return (pts, None)
-        value = reader.read(png)
-        epoch = value.timestamp() if value is not None else None
-        cache[key] = (real, epoch)
-        return cache[key]
 
+    probe._real_endpoint_probe = True  # type: ignore[attr-defined]
     return probe
 
 
@@ -1009,10 +1445,29 @@ def _load_cache() -> dict:
         return {}
 
 
+def _cached_anchor_data(key: str) -> dict | None:
+    """进程内只解析一次；仍按路径+大小+mtime 的文件键失效。"""
+    memory_key = os.path.normcase(os.path.abspath(_cache_path())) + "|" + key
+    with _anchor_memory_lock:
+        cached = _anchor_memory.get(memory_key)
+    if isinstance(cached, dict):
+        return cached
+    data = _load_cache().get(key)
+    if not isinstance(data, dict):
+        return None
+    with _anchor_memory_lock:
+        _anchor_memory[memory_key] = data
+    return data
+
+
 def _save_cache(key: str, anchor: ClockAnchor) -> None:
+    payload = anchor.to_dict()
+    memory_key = os.path.normcase(os.path.abspath(_cache_path())) + "|" + key
+    with _anchor_memory_lock:
+        _anchor_memory[memory_key] = payload
     try:
         data = _load_cache()
-        data[key] = anchor.to_dict()
+        data[key] = payload
         os.makedirs(config_dir(), exist_ok=True)
         with open(_cache_path(), "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -1020,7 +1475,18 @@ def _save_cache(key: str, anchor: ClockAnchor) -> None:
         pass
 
 
+def load_cached_clock(path: str) -> ClockAnchor | None:
+    """只读已有缓存；未命中直接返回 None，不触发 OCR。"""
+    data = _cached_anchor_data(_cache_key(path))
+    if not isinstance(data, dict):
+        return None
+    anchor = ClockAnchor.from_dict(data)
+    return anchor if anchor.ok else None
+
+
 def clear_cache() -> None:
+    with _anchor_memory_lock:
+        _anchor_memory.clear()
     try:
         os.remove(_cache_path())
     except OSError:

@@ -1,29 +1,35 @@
-"""任务编号与名称：编号要稳定，名称只能来自「从拍摄表取名」这一个入口。
+"""任务编号与名称：编号要稳定，名称/时间段支持单元格内直接编辑。
 
-命名规则（锁死，防止以后又长出第二条命名途径）：
-  ① 唯一入口是 pick_task_names：读拍摄表 → 弹窗勾选 → 确定后一次性批量写回；
-  ② 勾选顺序 = 任务序列号的顺序（第 1 个勾的给 01，第 2 个给 02…）；
-  ③ 勾选数量必须等于目标任务数，否则不能确定（不会只改一半）；
-  ④ 名称列不可就地编辑，也没有「导入名称 / 按编号回填 / 复制任务行连名带抄」。
+命名规则：
+  ① 双击名称列后在单元格内直接修改；
+  ② pick_task_names 读拍摄表 → 弹窗逐条映射 → 确定后一次写回；
+  ② 弹窗始终列出全部任务，每条任务单独选择名称；
+  ③ 允许任务 1 和任务 2 选择同一个名称；
+  ④ 名称和时间段提交时统一校验，非法值恢复原值。
 """
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt                            # noqa: E402
-from PyQt6.QtWidgets import QApplication, QDialogButtonBox  # noqa: E402
+from PyQt6.QtWidgets import (QApplication, QDialog, QDialogButtonBox,  # noqa: E402
+                             QHeaderView)
 
 from src.clock import ClockAnchor                      # noqa: E402
+from src.config import load_settings                   # noqa: E402
 from src.paths import config_dir                       # noqa: E402
-from src.ui.main_window import MainWindow, _NamePickDialog  # noqa: E402
+from src.ui.main_window import (MainWindow, _NamePickDialog,
+                                _TaskSheetPickDialog)  # noqa: E402
 
 DAY0 = _dt.datetime(2026, 11, 8).timestamp()
 
@@ -57,6 +63,8 @@ class JobNamesTest(unittest.TestCase):
         isolate(self)
         self.w = MainWindow()
         w = self.w
+        w.settings.task_sheet_path = ""
+        w.settings.task_sheet_pinned = False
         w.cur_path = os.path.join(tempfile.gettempdir(), "fake.mp4")
         w.cur_info = _FakeInfo()
         w.cur_keys = []
@@ -87,22 +95,17 @@ class JobNamesTest(unittest.TestCase):
         self.assertEqual([j["no"] for j in self.w._jobs], [1, 3, 4])
         self.assertEqual(self.w.tbl_jobs.item(2, 0).text(), "04")
 
-    # ---------------------------------------------------------------- 只剩一个命名入口
-    def test_name_column_not_editable(self):
-        """名称列也要锁死：就地编辑等于绕过校验的第三条命名途径。"""
+    # ---------------------------------------------------------------- 命名入口
+    def test_name_and_time_columns_are_inline_editable(self):
+        """名称、时间段双击后直接在单元格编辑，其余列只读。"""
         w = self.w
-        for col in range(5):
-            self.assertFalse(w.tbl_jobs.item(0, col).flags() & Qt.ItemFlag.ItemIsEditable,
-                             f"第 {col} 列不该可编辑")
-
-    def test_no_other_naming_entry_exists(self):
-        w = self.w
-        for gone in ("import_task_names", "_apply_task_names", "_on_job_item_changed",
-                     "rename_job", "copy_job_name"):
-            self.assertFalse(hasattr(w, gone), f"{gone} 应该已经移除（多出来的命名途径）")
-        self.assertTrue(hasattr(w, "pick_task_names"), "拍摄表取名入口要在")
-        self.assertFalse(hasattr(w, "btn_import_tasks"))
-        self.assertTrue(hasattr(w, "btn_pick_names"))
+        for col in range(6):
+            editable = bool(w.tbl_jobs.item(0, col).flags()
+                            & Qt.ItemFlag.ItemIsEditable)
+            self.assertEqual(editable, col in (1, 2), f"第 {col} 列可编辑状态不符")
+        self.assertEqual(
+            [w.tbl_jobs.horizontalHeaderItem(i).text() for i in (1, 2)],
+            ["名称", "时间段"])
 
     def test_duplicate_jobs_drops_name(self):
         """复制一行不能连名称一起抄（否则等于绕过命名入口，还会撞同一个输出文件夹）。"""
@@ -111,6 +114,20 @@ class JobNamesTest(unittest.TestCase):
         self.assertEqual(len(self.w._jobs), 4)
         self.assertEqual(self.w._jobs[0]["name"], "东门")
         self.assertEqual(self.w._jobs[3]["name"], "", "复制出来的任务名称要清空")
+
+    def test_inline_name_edit_updates_job_and_undo(self):
+        w = self.w
+        w.tbl_jobs.item(0, 1).setText("  东门   进车  ")
+        self.assertEqual(w._jobs[0]["name"], "东门 进车")
+        self.assertEqual(w.tbl_jobs.item(0, 1).text(), "东门 进车")
+        w.undo_job()
+        self.assertEqual(w._jobs[0]["name"], "")
+
+    def test_inline_time_edit_updates_job(self):
+        w = self.w
+        w.tbl_jobs.item(0, 2).setText("18:04:00-18:04:10")
+        self.assertEqual(w._jobs[0]["ranges"], "18:04:00-18:04:10")
+        self.assertEqual(w._jobs[0]["count"], 1)
 
     # ---------------------------------------------------------------- 名称校验
     def test_check_name_normalizes(self):
@@ -150,6 +167,16 @@ class JobNamesTest(unittest.TestCase):
         self.assertEqual(got, 0, "数量不一致整批不写")
         self.assertEqual([j["name"] for j in self.w._jobs], ["", "", ""])
 
+    def test_apply_picked_names_skips_unselected_rows(self):
+        self.w._jobs[1]["name"] = "表格以外的旧名称"
+        got = self.w._apply_picked_names([0, 1, 2], ["新名称", "", ""], "拍摄表.xlsx")
+        self.assertEqual(got, 1)
+        self.assertEqual([j["name"] for j in self.w._jobs],
+                         ["新名称", "表格以外的旧名称", ""])
+        self.w.undo_job()
+        self.assertEqual([j["name"] for j in self.w._jobs],
+                         ["", "表格以外的旧名称", ""])
+
     def test_apply_picked_names_is_one_undo_step(self):
         """一次批量命名 = 一个撤销点（撤销一次全回到没名字）。"""
         self.w._apply_picked_names([0, 1], ["甲", "乙"], "x.xlsx")
@@ -157,38 +184,253 @@ class JobNamesTest(unittest.TestCase):
         self.w.undo_job()
         self.assertEqual([j["name"] for j in self.w._jobs], ["", "", ""])
 
-    # ---------------------------------------------------------------- 勾选窗口
-    def test_dialog_follows_check_order(self):
-        names = ["靠近_东门", "敲打_西侧", "走动_中庭"]
-        dlg = _NamePickDialog(None, names, [(1, "00:00:00 → 00:00:10"),
-                                            (2, "00:00:20 → 00:00:30")],
-                              "拍摄表.xlsx", "选中的 2 条任务")
-        ok = dlg.btn.button(QDialogButtonBox.StandardButton.Ok)
-        self.assertFalse(ok.isEnabled(), "一个都没勾时不能确定")
+    def test_apply_picked_names_allows_two_tasks_to_share_name(self):
+        got = self.w._apply_picked_names(
+            [0, 1, 2], ["同一任务名称", "同一任务名称", "另一个名称"], "x.xlsx")
+        self.assertEqual(got, 3)
+        self.assertEqual([j["name"] for j in self.w._jobs],
+                         ["同一任务名称", "同一任务名称", "另一个名称"])
 
-        dlg.lst.item(2).setCheckState(Qt.CheckState.Checked)      # 先勾第 3 个
-        dlg.lst.item(0).setCheckState(Qt.CheckState.Checked)      # 再勾第 1 个
-        self.assertEqual(dlg.picked_names(), ["走动_中庭", "靠近_东门"], "顺序＝勾选先后")
-        self.assertTrue(ok.isEnabled())
-        self.assertIn("任务 01  ←  走动_中庭", dlg.lbl_map.text())
-        self.assertIn("任务 02  ←  靠近_东门", dlg.lbl_map.text())
+    def test_naming_dialog_always_targets_all_task_rows(self):
+        """主表只选中一行时，命名窗口仍必须覆盖全部任务。"""
+        captured = {}
+        sheet_dir = tempfile.mkdtemp(prefix="remember_sheet_")
+        self.addCleanup(shutil.rmtree, sheet_dir, True)
+        sheet = os.path.join(sheet_dir, "remembered_sheet.xlsx")
+        with open(sheet, "wb") as f:
+            f.write(b"xlsx")
+        self.w.settings.task_sheet_path = sheet
 
-        dlg.lst.item(0).setCheckState(Qt.CheckState.Unchecked)    # 少一个 → 不能确定
-        self.assertFalse(ok.isEnabled())
-        self.assertEqual(dlg.picked_names(), ["走动_中庭"])
-        dlg.lst.item(1).setCheckState(Qt.CheckState.Checked)
-        self.assertEqual(dlg.picked_names(), ["走动_中庭", "敲打_西侧"],
-                         "取消再勾要排到末尾")
-        self.assertTrue(ok.isEnabled())
+        class FakeDialog:
+            def __init__(self, _parent, names, targets, sheet, scope,
+                         initial_names=None):
+                captured["names"] = list(names)
+                captured["targets"] = list(targets)
+                captured["scope"] = scope
+                captured["initial"] = list(initial_names or [])
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+            def picked_names(self):
+                return ["甲", "乙", "丙"]
+
+        self.w.tbl_jobs.selectRow(0)
+        with mock.patch(
+                    "src.ui.main_window.read_task_names",
+                    return_value=(["甲", "乙", "丙"], [])), \
+                mock.patch("src.ui.main_window._NamePickDialog", FakeDialog), \
+                mock.patch(
+                    "src.ui.main_window._TaskSheetPickDialog") as pick:
+            self.w.pick_task_names()
+
+        pick.assert_not_called()
+        self.assertEqual([no for no, _label in captured["targets"]], [1, 2, 3])
+        self.assertIn("共 3 条", captured["scope"])
+        self.assertEqual([j["name"] for j in self.w._jobs], ["甲", "乙", "丙"])
+
+    def test_task_sheet_path_can_be_saved_for_next_click(self):
+        root = tempfile.mkdtemp(prefix="sheet_remember_")
+        self.addCleanup(shutil.rmtree, root, True)
+        sheet = os.path.join(root, "拍摄表.xlsx")
+        with open(sheet, "wb") as f:
+            f.write(b"xlsx")
+
+        class FakePick:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+            def selected_path(self):
+                return sheet
+
+            def remember(self):
+                return True
+
+        class FakeName:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+            def picked_names(self):
+                return ["甲", "乙", "丙"]
+
+        with mock.patch("src.ui.main_window._TaskSheetPickDialog", FakePick), \
+                mock.patch("src.ui.main_window._NamePickDialog", FakeName), \
+                mock.patch(
+                    "src.ui.main_window.read_task_names",
+                    return_value=(["甲", "乙", "丙"], [])):
+            self.w.pick_task_names()
+        self.assertEqual(self.w.settings.task_sheet_path, sheet)
+
+    def test_task_sheet_path_is_cleared_when_not_remembered(self):
+        root = tempfile.mkdtemp(prefix="sheet_forget_")
+        self.addCleanup(shutil.rmtree, root, True)
+        sheet = os.path.join(root, "拍摄表.xlsx")
+        with open(sheet, "wb") as f:
+            f.write(b"xlsx")
+        self.w.settings.task_sheet_path = os.path.join(root, "old.xlsx")
+
+        class FakePick:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+            def selected_path(self):
+                return sheet
+
+            def remember(self):
+                return False
+
+        class FakeName:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+            def picked_names(self):
+                return ["甲", "乙", "丙"]
+
+        with mock.patch("src.ui.main_window._TaskSheetPickDialog", FakePick), \
+                mock.patch("src.ui.main_window._NamePickDialog", FakeName), \
+                mock.patch(
+                    "src.ui.main_window.read_task_names",
+                    return_value=(["甲", "乙", "丙"], [])):
+            self.w.pick_task_names()
+        self.assertEqual(self.w.settings.task_sheet_path, "")
+
+    def test_pinned_task_sheet_path_cannot_be_cleared_by_dialog(self):
+        root = tempfile.mkdtemp(prefix="sheet_pinned_")
+        self.addCleanup(shutil.rmtree, root, True)
+        sheet = os.path.join(root, "拍摄表.xlsx")
+        with open(sheet, "wb") as f:
+            f.write(b"xlsx")
+        self.w.settings.task_sheet_path = os.path.join(root, "old.xlsx")
+        self.w.settings.task_sheet_pinned = True
+
+        class FakePick:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+            def selected_path(self):
+                return sheet
+
+            def remember(self):
+                return False
+
+        class FakeName:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+            def picked_names(self):
+                return ["甲", "乙", "丙"]
+
+        with mock.patch("src.ui.main_window._TaskSheetPickDialog", FakePick), \
+                mock.patch("src.ui.main_window._NamePickDialog", FakeName), \
+                mock.patch(
+                    "src.ui.main_window.read_task_names",
+                    return_value=(["甲", "乙", "丙"], [])):
+            self.w.pick_task_names()
+        self.assertTrue(self.w.settings.task_sheet_pinned)
+        self.assertEqual(self.w.settings.task_sheet_path, sheet)
+
+    def test_task_sheet_picker_has_remember_checkbox(self):
+        dlg = _TaskSheetPickDialog(None)
+        self.assertTrue(hasattr(dlg, "ck_remember"))
+        self.assertIn("之后不能取消", dlg.ck_remember.text())
         dlg.deleteLater()
 
-    def test_dialog_list_shows_check_sequence(self):
-        dlg = _NamePickDialog(None, ["甲", "乙"], [(1, ""), (2, "")], "s.xlsx", "全部 2 条")
-        dlg.lst.item(1).setCheckState(Qt.CheckState.Checked)
-        dlg.lst.item(0).setCheckState(Qt.CheckState.Checked)
-        self.assertTrue(dlg.lst.item(1).text().startswith("1. "), dlg.lst.item(1).text())
-        self.assertTrue(dlg.lst.item(0).text().startswith("2. "), dlg.lst.item(0).text())
+    def test_old_saved_sheet_path_migrates_as_pinned(self):
+        path = os.path.join(tempfile.mkdtemp(prefix="sheet_migrate_"), "settings.json")
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"task_sheet_path": r"D:\表.xlsx"}, f)
+        with mock.patch("src.config.config_path", return_value=path):
+            loaded = load_settings()
+        self.assertTrue(loaded.task_sheet_pinned)
+
+    def test_once_task_sheet_is_pinned_checkbox_cannot_be_unchecked(self):
+        dlg = _TaskSheetPickDialog(None)
+        dlg.ck_remember.setChecked(True)
+        self.assertFalse(dlg.ck_remember.isEnabled())
+        dlg.deleteLater()
+
+    # ---------------------------------------------------------------- 逐条映射窗口
+    def test_dialog_maps_each_task_and_allows_shared_name(self):
+        names = ["拉车门_地上停车场_晴天", "划车破坏_地上停车场_晴天"]
+        dlg = _NamePickDialog(
+            None, names,
+            [(1, "17:04:40 → 17:05:05"), (2, "17:05:15 → 17:05:40"),
+             (3, "17:05:56 → 17:06:21"), (4, "17:06:30 → 17:06:55")],
+            "拍摄表格.xlsx", "当前任务列表共 4 条")
+        ok = dlg.btn.button(QDialogButtonBox.StandardButton.Ok)
+        self.assertFalse(ok.isEnabled(), "没有选择名称时不能确定")
+        dlg._combos[0].setCurrentIndex(dlg._combos[0].findData(names[0]))
+        self.assertTrue(ok.isEnabled(), "只选择一条也可以提交")
+        self.assertIn("3 条未选择，保留原名", dlg.lbl_map.text())
+        self.assertEqual(dlg.picked_names(), [names[0], "", "", ""])
+        repeated = dlg._combos[1].findData(names[0])
+        self.assertIn("已选", dlg._combos[1].itemText(repeated))
+        self.assertIsNotNone(dlg._combos[1].itemData(
+            repeated, Qt.ItemDataRole.ForegroundRole))
+        dlg._combos[1].setCurrentIndex(dlg._combos[1].findData(names[0]))
+        dlg._combos[2].setCurrentIndex(dlg._combos[2].findData(names[1]))
+        self.assertTrue(ok.isEnabled())
+        dlg._combos[3].setCurrentIndex(dlg._combos[3].findData(names[1]))
+        self.assertEqual(dlg.picked_names(), [names[0], names[0], names[1], names[1]])
+        self.assertTrue(ok.isEnabled())
+        self.assertEqual(dlg.tbl.columnCount(), 4)
+        self.assertEqual(
+            [dlg.tbl.horizontalHeaderItem(i).text() for i in range(4)],
+            ["编号", "时间段", "名称", "状态"])
+        self.assertEqual(dlg.tbl.item(0, 3).text(), "已选")
+        self.assertIn("已选择 4 / 4", dlg.lbl_map.text())
+        self.assertNotIn("任务 01  ←", dlg.lbl_map.text())
+        dlg.deleteLater()
+
+    def test_dialog_filter_keeps_one_scrollable_table(self):
+        dlg = _NamePickDialog(
+            None, ["甲", "乙"],
+            [(1, "17:04:40 → 17:05:20"), (2, "17:05:25 → 17:06:05")],
+            "拍摄表格.xlsx", "当前任务列表共 2 条")
+        dlg.ed_filter.setText("02")
+        self.assertTrue(dlg.tbl.isRowHidden(0))
+        self.assertFalse(dlg.tbl.isRowHidden(1))
+        self.assertEqual(dlg.tbl.rowCount(), 2)
+        dlg.deleteLater()
+
+    def test_dialog_prefills_existing_names_per_task(self):
+        dlg = _NamePickDialog(
+            None, ["甲", "乙"], [(1, ""), (2, "")], "s.xlsx", "当前任务列表共 2 条",
+            ["乙", "甲"])
+        self.assertEqual(dlg.picked_names(), ["乙", "甲"])
         self.assertTrue(dlg.btn.button(QDialogButtonBox.StandardButton.Ok).isEnabled())
+        dlg.deleteLater()
+
+    def test_dialog_name_column_expands_for_long_names(self):
+        long_name = "贴条_地上停车场_晴天_东入口_长名称完整显示"
+        dlg = _NamePickDialog(
+            None, [long_name], [(1, "17:04:40 → 17:05:20")],
+            "拍摄表格.xlsx", "当前任务列表共 1 条", [long_name])
+        self.assertGreaterEqual(dlg.width(), 1000)
+        self.assertEqual(
+            dlg.tbl.horizontalHeader().sectionResizeMode(2),
+            QHeaderView.ResizeMode.Stretch)
+        self.assertEqual(dlg._combos[0].minimumContentsLength(), 40)
+        self.assertEqual(dlg._combos[0].toolTip(), long_name)
         dlg.deleteLater()
 
     # ---------------------------------------------------------------- 编号+名称持久化
