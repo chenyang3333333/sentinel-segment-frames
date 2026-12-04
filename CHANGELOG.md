@@ -1,5 +1,22 @@
 # 开发日志
 
+## 2026-12-04 Windows 发行版 1.0.42
+
+- 应用从 1.0.41 升至 1.0.42，包含无方向后缀的图片命名、单段补抽、多区间独立输出和原片逐帧预览。
+- 打包环境为 Windows x64、Python 3.11.9、pip 24.0、PyInstaller 6.22.3、PyQt6 6.12.1 和 FFmpeg/FFprobe `N-126497-g5b614efc7e-20260911`。依赖版本沿用 Windows x64 锁定清单，打包配置为 `sentinel.spec`。
+- 打包版自检通过，已确认使用包内的 FFmpeg 和 FFprobe。
+
+## 2026-12-04 简化抽帧图片命名
+
+- 应用版本仍为 1.0.41。新抽出的图片由 `任务名_方向_序号` 改为 `任务名_序号`，镜头由目录区分。补抽兼容旧文件名和续号。
+- 验证环境为 Windows x64、Python 3.11.9、PyQt6 6.12.1 和 FFmpeg `N-126497-g5b614efc7e-20260911`。[依赖版本](requirements-windows-x64.lock.txt)
+- 45 项相关回归通过。合成四路分别作为主镜头，16 个镜头目录合计生成 32 张 JPG，文件名逐一核对通过。
+
+## 2026-12-04 记录发行包同步规则
+
+- 应用版本仍为 1.0.41。在项目规则中记录源码推送和 Windows 发行包发布方式。完整可运行 ZIP 作为私有 GitHub Release 附件同步，打包前核对运行依赖和本地数据范围。
+- 本机核对了现有 EXE 和完整目录体积，本次为文档变更。运行、构建和打包环境沿用 [Windows x64 锁定清单](requirements-windows-x64.lock.txt) 和 [交接文档](HANDOFF.md)。
+
 ## 2026-12-03 补录换机环境
 
 - 应用版本保持 1.0.41。新增 Windows x64、Python 3.11.9、pip 24.0 的实测依赖清单，原运行依赖下限继续保留。记录了 PyQt6 6.12.1、Pillow 13.0.0、PyInstaller 6.22.3 及 FFmpeg/FFprobe 构建 `N-126497-g5b614efc7e-20260911`。[锁定清单](requirements-windows-x64.lock.txt) · [换机配置和验证命令](HANDOFF.md#另一台-windows-电脑接手)

@@ -321,9 +321,9 @@ def build_seg_name(action_prefix: str, seg: Segment, ext: str, variant: int = 0)
     return f"{name}.{ext}"
 
 
-def build_frame_prefix(camera_prefix: str) -> str:
-    """图片名前缀：<任务名>_<镜头>，后面接「序号_画面时间」（序号动作内连续）。"""
-    return camera_prefix
+def build_frame_prefix(task_name: str) -> str:
+    """图片名前缀为任务名，镜头由输出目录区分。"""
+    return task_name
 
 
 def task_segment_name(action: str, ext: str, index: int, total: int) -> str:

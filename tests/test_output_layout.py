@@ -276,7 +276,7 @@ class DirLayoutTest(unittest.TestCase):
         src = inspect.getsource(JobWorker._extract_one)
         self.assertIn("frames_dir = frames_root", src)
         self.assertIn("index_dir=meta_dir", src)
-        self.assertIn("seq_start=self._next_seq(frames_dir, prefix, ext)", src)
+        self.assertIn("seq_start=max(self._next_seq(frames_dir, prefix, ext)", src)
 
 
 class ManifestRootTest(unittest.TestCase):

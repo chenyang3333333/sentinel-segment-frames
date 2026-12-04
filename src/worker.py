@@ -230,7 +230,7 @@ class JobWorker(QThread):
         self._rec_name = ""                       # _记录 里的任务文件夹名（同名加 _2 防互覆）
         self._storage_name = ""                   # 当前任务实际落盘名；同名不同任务会稳定加 _2
         self._job_identity = ""                   # 任务编号+名称+时间段+主镜头+源文件签名
-        self._cam_name = ""                       # 当前图片名前缀（动作名_镜头）
+        self._cam_name = ""                       # 旧图片名前缀，补抽时兼容续号
         self._cam_tag = ""                        # 当前镜头文件夹名（左置/右对应）
         self._used_task_dirs: set[str] = set()     # 本次运行已占用的记录目录（防重名互覆）
         self._used_seg_names: dict[str, set[str]] = {}   # 段目录 → 已占用段名（同名动作第 2 条起加 _2）
@@ -1409,7 +1409,7 @@ class JobWorker(QThread):
         dir_name = base_dir
         cam_name = clean_component(f"{action}_{tag}", 60)
         self._tags[cam_name] = path
-        self._cam_name = cam_name          # 图片名前缀（动作名_镜头）
+        self._cam_name = cam_name          # 旧图片名前缀（动作名_镜头）
         self._cam_tag = dir_name           # 镜头文件夹名（前置主镜头/前置左对应）
         lens_dir = os.path.join(root, direction, dir_name)
         rec_dir = os.path.join(root, DIR_RECORD, dir_name, self._rec_name or action)
@@ -3008,7 +3008,7 @@ class JobWorker(QThread):
         meta_dir = meta_dir or task_dir
         frame_log_dir = log_dir or os.path.join(meta_dir, "logs")
         os.makedirs(frame_log_dir, exist_ok=True)
-        prefix = build_frame_prefix(self._cam_name or self._task_name or "任务")
+        prefix = build_frame_prefix(self._task_name or self._storage_name or "任务")
         arg = sampling_arg(s)
         ext = "." + (s.image_format or "jpg")
         # 换个模式 / 参数 / 格式就得重抽，但只认「上次也是同一套口径」的完成记录
@@ -3051,7 +3051,9 @@ class JobWorker(QThread):
                 failures_name=f"_failures_seg{seg.idx:04d}.csv",
                 index_dir=meta_dir,
                 workers=max(1, min(4, limit())),
-                seq_start=self._next_seq(frames_dir, prefix, ext),
+                seq_start=max(self._next_seq(frames_dir, prefix, ext),
+                              self._next_seq(frames_dir, self._cam_name, ext)
+                              if self._cam_name else 0),
                 on_note=lambda msg: self.log_signal.emit("info", msg),
                 dense_source=seg_path,
                 dense_start=0.0,

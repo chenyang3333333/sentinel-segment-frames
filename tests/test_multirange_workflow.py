@@ -121,5 +121,7 @@ class MultiRangeWorkflowTest(unittest.TestCase):
             self.assertTrue(results and results[-1][0], results)
             self.assertTrue(all(sha256(p.read_bytes()).digest() == digest
                                 for p, digest in preserved.items()))
-            self.assertEqual(len(list((recovered.parent / "动作").glob("*.png"))), 4)
+            self.assertEqual(
+                sorted(p.name for p in (recovered.parent / "动作").glob("*.png")),
+                [f"动作_{i:04d}.png" for i in range(1, 5)])
             self.assertEqual(read_descriptor(left2)["status"], "resolved")
