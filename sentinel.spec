@@ -8,6 +8,7 @@ import os
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = os.path.abspath(os.getcwd())
+APP_ICON = os.path.join(ROOT, "assets", "sentinel.ico")
 FF_DIR = os.path.join(ROOT, "third_party", "ffmpeg")
 FF_FILES = sorted(os.listdir(FF_DIR))
 FF_NAMES = {n.lower() for n in FF_FILES}
@@ -22,7 +23,7 @@ a = Analysis(
     ["main.py"],
     pathex=[ROOT],
     binaries=binaries,
-    datas=ocr_datas,
+    datas=[*ocr_datas, (APP_ICON, "assets")],
     hiddenimports=["cv2", "openpyxl", "openpyxl.styles", "openpyxl.utils",
                    "onnxruntime", "onnxruntime.capi._pybind_state"] + ocr_hidden,
     hookspath=[],
@@ -71,6 +72,7 @@ gui = EXE(
     [],
     exclude_binaries=True,
     name="哨兵分段抽帧",
+    icon=APP_ICON,
     debug=False,
     strip=False,
     upx=False,
@@ -94,6 +96,7 @@ onefile = EXE(
     a.datas,
     [],
     name="哨兵分段抽帧_单文件",
+    icon=APP_ICON,
     debug=False,
     strip=False,
     upx=False,

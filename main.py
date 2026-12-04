@@ -115,7 +115,7 @@ def main() -> int:
 
     # 界面模块按需导入：命令行模式下不加载 QtWidgets
     from PyQt6.QtCore import QSharedMemory, Qt
-    from PyQt6.QtGui import QFont
+    from PyQt6.QtGui import QFont, QIcon
     from PyQt6.QtWidgets import QApplication, QMessageBox
 
     _install_excepthook()
@@ -125,6 +125,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(TOOL_VERSION)
+    app.setWindowIcon(QIcon(os.path.join(resource_dir(), "assets", "sentinel.ico")))
     # 字体统一走 pt：QSS 里混用 px/pt 会让不同控件大小不一；全字距 + 全提示
     # 让中文在 100%~150% 缩放下都清晰，不出现糊边和粗细突变
     font = QFont()

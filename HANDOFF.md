@@ -1,5 +1,11 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-04 Windows 发行版 1.0.45
+
+- 窗口和 EXE 使用同一份项目图标 `assets/sentinel.ico`。用下方 Windows x64 环境按 `sentinel.spec` 打包，锁定依赖沿用。
+- 本机目录版为 `dist/哨兵分段抽帧_1.0.45/`，单文件为 `dist/哨兵分段抽帧_单文件.exe`。上一版目录中保留本机设置与任务快照，并将配置复制到新版目录版。GitHub Release 只同步单文件 EXE。[私有仓库发行版 v1.0.45](https://github.com/chenyang3333333/sentinel-segment-frames/releases/tag/v1.0.45)
+- 两种产物通过自检，单文件已在独立目录启动并确认窗口图标。单文件 SHA256 为 `fd424ed45d9fc9a9ccda8f2b6479235f6cfd62050f2efdd42c04d70f0dbd9a61`。
+
 ## 2026-12-04 Windows 发行版 1.0.44
 
 1.0.44 包含界面样式、按套任务快照与合并缺口处理。源码、依赖和打包配置按下方 Windows x64 环境复现。GitHub 发行附件为单文件 EXE，可在可写目录独立运行。[私有仓库发行版 v1.0.44](https://github.com/chenyang3333333/sentinel-segment-frames/releases/tag/v1.0.44)
