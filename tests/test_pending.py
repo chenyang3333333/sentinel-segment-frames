@@ -74,6 +74,8 @@ class PendingShortTest(unittest.TestCase):
             pending_row.frames_extracted = 1
             pending_row.frames_dir = "图片"
 
+        issues = []
+        self.worker.segment_issue.connect(lambda *issue: issues.append(issue))
         with mock.patch("src.worker.run_segment", fake_segment), \
                 mock.patch.object(self.worker, "_extract_one", fake_extract):
             folder = self.worker._write_pending_short(
@@ -81,6 +83,8 @@ class PendingShortTest(unittest.TestCase):
 
         self.assertEqual(folder, os.path.join(
             self.tmp, "_记录_待调整", "前置左对应_待调整", "靠近_待调整"))
+        self.assertEqual(issues, [(self.source, exc.segment_index, exc.reason,
+                                   folder, True, exc.segment.start)])
         self.assertEqual(find_descriptors(self.tmp), [folder])
         self.assertIn(folder, manifest_dirs(self.tmp))
         with open(os.path.join(folder, "待调整.json"), encoding="utf-8") as f:

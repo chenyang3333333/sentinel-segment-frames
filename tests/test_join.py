@@ -36,13 +36,14 @@ class _Anchor:
 
 
 class JoinPlanTest(unittest.TestCase):
-    def _plan(self, specs, audio=True):
+    def _plan(self, specs, audio=True, *, direct=False):
         infos = {name: _info(name, dur, audio=audio) for name, dur, _start in specs}
         anchors = {name: _Anchor(start) for name, _dur, start in specs}
         return plan_join(
             list(infos),
             probe=lambda path: infos[path],
             clock=lambda path, _duration: anchors[path],
+            direct=direct,
         )
 
     def test_sorted_by_osd_and_gaps_kept(self):
@@ -66,6 +67,18 @@ class JoinPlanTest(unittest.TestCase):
         self.assertAlmostEqual(plan.clips[1].trim, 10.0)
         self.assertAlmostEqual(plan.clips[1].usable, 10.0)
         self.assertAlmostEqual(plan.duration, 30.0)
+
+    def test_direct_join_keeps_complete_clips_across_overlap_and_gap(self):
+        plan = self._plan([
+            ("late.mp4", 5.0, 140.0),
+            ("overlap.mp4", 4.0, 106.0),
+            ("first.mp4", 12.0, 100.0),
+        ], direct=True)
+        self.assertEqual([c.path for c in plan.clips],
+                         ["first.mp4", "overlap.mp4", "late.mp4"])
+        self.assertEqual(plan.gaps, [])
+        self.assertTrue(all(c.trim == c.fill_before == 0 for c in plan.clips))
+        self.assertAlmostEqual(plan.duration, 21.0)
 
     def test_fast_boundaries_avoid_full_clock_scan(self):
         infos = {
@@ -385,7 +398,7 @@ class JoinPlanTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "不能覆盖"):
                 run_join([source], source)
 
-    def test_confirmed_gap_fills_black_and_unconfirmed_gap_is_only_marked(self):
+    def test_automatic_gap_fills_black_and_unfilled_gap_is_only_marked(self):
         with tempfile.TemporaryDirectory(prefix="join_gap_smoke_") as folder:
             files = []
             for i, color in enumerate(("red", "blue")):
@@ -409,9 +422,12 @@ class JoinPlanTest(unittest.TestCase):
 
             with mock.patch("src.joiner.plan_join", return_value=make_plan()):
                 filled = os.path.join(folder, "filled.mp4")
-                run_join(files, filled, confirm_gap=lambda _: True)
+                confirm = mock.Mock(side_effect=AssertionError("自动补空白不应询问"))
+                run_join(files, filled, auto_fill_gaps=True, confirm_gap=confirm)
+                confirm.assert_not_called()
             gap, = read_join_gaps(filled)
             self.assertTrue(gap["filled"])
+            self.assertIn("自动补空白", gap["reason"])
             self.assertAlmostEqual(gap["start"], 1.0, delta=0.04)
             self.assertAlmostEqual(gap["end"], 2.0, delta=0.04)
             self.assertAlmostEqual(probe_media(filled).duration, 3.0, delta=0.12)

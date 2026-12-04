@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt                                # noqa: E402
 from PyQt6.QtTest import QTest                             # noqa: E402
-from PyQt6.QtWidgets import QApplication                   # noqa: E402
+from PyQt6.QtWidgets import QApplication, QDialog, QPushButton, QTextEdit  # noqa: E402
 
 from src.config import Settings, load_settings            # noqa: E402
 from src.planner import Segment                            # noqa: E402
@@ -95,6 +95,37 @@ class JobProgressUiTest(unittest.TestCase):
             seek.assert_called_once_with(3.5, immediate=True)
             start.assert_not_called()
             self.assertEqual(w.mark_in, 2.0)
+
+    def test_pending_result_summary_and_details(self):
+        w = self.w
+        w._last_batch = self.tmp
+        source = w._active_paths[0]
+        w._on_task_started(0, 2)
+        w._on_segment_issue(source, 1, "对应镜头少两帧", self.tmp, True, 2.5)
+        w._on_segment_issue(source, 1, "输出校验未通过", self.tmp, False, 3.0)
+        w._on_file_done(0, False, "未通过")
+        w._on_task_finished(0, "failed")
+        w._on_task_started(1, 2)
+        w._on_task_finished(1, "completed")
+        w._refresh_task_summary()
+        self.assertEqual(w.tbl_jobs.item(0, 5).text(), "待调整")
+        self.assertIn("已完成 1 条 · 待调整 1 条 · 失败 0 条", w.lbl_task_summary.text())
+        self.assertTrue(w.btn_summary_output.isEnabled())
+        self.assertTrue(w.btn_summary_issues.isEnabled())
+
+        def inspect(dialog):
+            self.assertIn("对应镜头少两帧", dialog.findChild(QTextEdit).toPlainText())
+            buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
+            self.assertTrue(buttons["打开对应目录"].isEnabled())
+            self.assertTrue(buttons["定位预览"].isEnabled())
+            buttons["定位预览"].click()
+
+        w.rows[source] = 0
+        with mock.patch.object(QDialog, "exec", inspect), \
+                mock.patch.object(w, "_select_job"), \
+                mock.patch.object(w, "_seek_task_issue_source") as seek:
+            w.tbl_jobs.cellClicked.emit(0, 5)
+        seek.assert_called_once_with(source, 2.5)
 
     def test_row_and_total_progress_follow_task_processing(self):
         self.w._on_task_started(0, 2)

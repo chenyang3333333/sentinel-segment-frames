@@ -44,6 +44,25 @@ class FramePreviewTest(unittest.TestCase):
                 raise RuntimeError(result.stderr.decode("utf-8", "replace")[-500:])
             cls.sources[label] = path
 
+    def test_preview_options_move_to_popup_when_narrow(self):
+        player = VideoPlayer()
+        self.addCleanup(player.close)
+        player.resize(570, 320)
+        player.show()
+        self.app.processEvents()
+        self.assertTrue(player._options_button.isVisible())
+        self.assertTrue(player.btn_prev_frame.isVisible())
+        self.assertTrue(player.btn_next_frame.isVisible())
+        self.assertTrue(player.lbl_time.isVisible())
+        player._options_button.click()
+        self.assertTrue(player.sld_vol.isVisible())
+        player.sld_vol.setValue(45)
+        player.resize(1200, 320)
+        self.app.processEvents()
+        self.assertFalse(player._options_button.isVisible())
+        self.assertTrue(player.sld_vol.isVisible())
+        self.assertEqual(player.sld_vol.value(), 45)
+
     def test_original_frame_and_mark_move_forward_and_back(self):
         for label, steps in (("cfr", (6, 7)), ("vfr", (6, 9))):
             with self.subTest(label=label):

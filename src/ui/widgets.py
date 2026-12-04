@@ -9,7 +9,7 @@ import datetime as _dt
 from PyQt6.QtCore import (QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt,
                           QThreadPool, QTimer, QUrl, QRunnable, QVariantAnimation, pyqtSignal)
 from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QTransform
-from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QLabel,
+from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QGridLayout, QHBoxLayout, QLabel,
                              QLineEdit, QListWidget, QListWidgetItem, QProgressBar, QPushButton,
                              QSizePolicy, QSlider, QStackedWidget, QStyle, QStyleOptionProgressBar, QTableWidget,
                              QVBoxLayout, QWidget)
@@ -214,7 +214,7 @@ class TimelineWidget(QWidget):
     viewChanged = pyqtSignal()  # 缩放视窗变了（主窗口据此同步下方滚动条）
 
     PAD = 10
-    LEFT = 62                               # 多轨时左侧镜头名栏的宽度
+    LEFT = 72                               # 多轨时左侧镜头名栏的宽度
     JUMP_FORWARD = QColor("#ff6b5a")        # 画面时钟前跳：那段时间的画面不存在
     JUMP_BACKWARD = QColor("#ffb020")       # 画面时钟回退：那段时间的画面会重复
     DEFECT = QColor("#c07bff")              # 码流丢帧：这几帧真的没录上
@@ -480,7 +480,7 @@ class TimelineWidget(QWidget):
 
     def _want_height(self) -> int:
         n = len(self.tracks)
-        return 96 if n <= 1 else 20 + 34 * n
+        return 96 if n <= 1 else 20 + 30 * n
 
     # -------------------------------------------------- 缩放视窗
     def _view(self) -> tuple[float, float]:
@@ -767,14 +767,7 @@ class TimelineWidget(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
-        # 底色按圆角画，外面一圈细边，和分组框区分开
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#191c20"))
-        p.drawRoundedRect(QRectF(0, 0, w, h), 6, 6)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor("#2e333a"), 1))
-        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 6, 6)
-
+        p.fillRect(self.rect(), QColor("#1b222c"))
         if self.duration <= 0:
             p.setPen(QColor("#6b737b"))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "载入视频后显示时间轴")
@@ -797,7 +790,7 @@ class TimelineWidget(QWidget):
 
         if multi:
             # 轨道之间的细分隔线，让人一眼看出是四路
-            p.setPen(QPen(QColor("#2c333b"), 1))
+            p.setPen(QPen(QColor("#283341"), 1))
             for y0, _y1 in rows[1:]:
                 p.drawLine(left + 4, y0 - 4, w - 4, y0 - 4)
 
@@ -829,23 +822,22 @@ class TimelineWidget(QWidget):
         f.setPointSize(8)
         f.setBold(active)
         p.setFont(f)
-        p.drawText(QRect(cx + 7, cy - 8, self.LEFT - 20, 16),
+        name_width = self.LEFT - 22 - (19 if track.master else 0)
+        name = p.fontMetrics().elidedText(track.label, Qt.TextElideMode.ElideRight, name_width)
+        p.drawText(QRect(cx + 7, cy - 8, name_width, 16),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   track.label)
+                   name)
         if track.master:
             # 主镜头标记：段块上的任务编号只写在这一路，名字旁挂个「主」字眼
-            tw = p.fontMetrics().horizontalAdvance(track.label)
-            bx = cx + 7 + tw + 4
-            if bx + 15 <= self.LEFT:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor("#ffb020"))
-                p.drawRoundedRect(QRectF(bx, cy - 6, 15, 12), 3, 3)
-                p.setPen(QColor("#14171a"))
-                fm = QFont()
-                fm.setPointSize(6)
-                p.setFont(fm)
-                p.drawText(QRectF(bx, cy - 6, 15, 12),
-                           Qt.AlignmentFlag.AlignCenter, "主")
+            badge = QRectF(self.LEFT - 19, cy - 6, 15, 12)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#ffb020"))
+            p.drawRoundedRect(badge, 3, 3)
+            p.setPen(QColor("#14171a"))
+            fm = QFont()
+            fm.setPointSize(6)
+            p.setFont(fm)
+            p.drawText(badge, Qt.AlignmentFlag.AlignCenter, "主")
 
         if track.sub:
             p.setPen(QColor("#6b737b"))
@@ -871,7 +863,7 @@ class TimelineWidget(QWidget):
         p.drawRoundedRect(QRectF(self._left() + self.PAD, top + 1,
                                  max(1, self.width() - self._left() - 2 * self.PAD),
                                  bottom - top - 2), 3, 3)
-        # 段块：选中的一段描白边、序号写中间，撤之前能确认删的是哪一段
+        # 段块：选中区用半透明蓝色叠在轨道上。
         if track.segments:
             for i, seg in enumerate(track.segments):
                 if not self._in_view(seg.start, seg.end):
@@ -898,6 +890,7 @@ class TimelineWidget(QWidget):
                 p.setPen(Qt.PenStyle.NoPen)
                 if chosen:
                     color = QColor(self.SEL_TINT)
+                    color.setAlpha(184)
                 p.setBrush(color)
                 p.drawRoundedRect(QRectF(x1c, top + 1, max(1, x2c - x1c - 1),
                                          bottom - top - 2), 3, 3)
@@ -1677,6 +1670,21 @@ class VideoPlayer(QWidget):
 
         self.fallback = PreviewPane(self)
         self.stack = QStackedWidget(self)
+        self._idle_preview = QWidget()
+        self._idle_preview.setObjectName("previewIdle")
+        idle_layout = QVBoxLayout(self._idle_preview)
+        idle_layout.setSpacing(7)
+        idle_layout.addStretch(1)
+        frame = QLabel("▭")
+        frame.setObjectName("previewIdleGlyph")
+        frame.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        idle_layout.addWidget(frame)
+        self._idle_message = QLabel("拖入视频开始")
+        self._idle_message.setObjectName("previewIdleMessage")
+        self._idle_message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        idle_layout.addWidget(self._idle_message)
+        idle_layout.addStretch(1)
+        self.stack.addWidget(self._idle_preview)
         if HAS_MM:
             self.video = QVideoWidget(self)
             self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
@@ -1693,27 +1701,36 @@ class VideoPlayer(QWidget):
         self._frame_view.setStyleSheet("background:#000000")
         self._frame_view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.stack.addWidget(self._frame_view)
-        self.stack.setCurrentWidget(self.fallback if not HAS_MM else self.video)
+        self.stack.setCurrentWidget(self._idle_preview)
 
         # ---- 控制条
+        transport = QWidget()
+        transport.setObjectName("previewTransport")
+        grid = QGridLayout(transport)
+        grid.setContentsMargins(6, 3, 6, 4)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(2, 1)
         bar = QHBoxLayout()
-        bar.setContentsMargins(0, 0, 0, 0)
         bar.setSpacing(6)
-        self.btn_back = QPushButton("◀ 5s")
-        self.btn_back.setFixedSize(58, 30)
-        self.btn_play = QPushButton("▶ 播放")
-        self.btn_play.setFixedSize(76, 30)
+        self.btn_back = QPushButton("−5s")
+        self.btn_back.setFixedSize(64, 30)
+        self.btn_play = QPushButton("▶")
+        self.btn_play.setFixedSize(44, 30)
         self.btn_play.setObjectName("primary")
-        self.btn_fwd = QPushButton("5s ▶")
-        self.btn_fwd.setFixedSize(58, 30)
+        self.btn_play.setProperty("previewPlay", True)
+        self.btn_play.setAccessibleName("播放")
+        self.btn_play.setToolTip("播放（空格）")
+        self.btn_fwd = QPushButton("+5s")
+        self.btn_fwd.setFixedSize(64, 30)
         self.slider = MarkSlider()
+        self.slider.setObjectName("previewSeek")
         self.slider.setRange(0, 0)
         self.lbl_time = QLabel("00:00:00 / 00:00:00")
-        self.lbl_time.setMinimumWidth(240)
+        self.lbl_time.setMinimumWidth(190)
         self.lbl_time.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_time.setStyleSheet(
-            "color:#c9ced4; font-family:'Cascadia Mono',Consolas,monospace;"
-            " font-size:10pt;")
+        self.lbl_time.setObjectName("previewTimecode")
         self.cmb_speed = QComboBox()
         for text, val in self.SPEEDS:
             self.cmb_speed.addItem(text, val)
@@ -1727,7 +1744,7 @@ class VideoPlayer(QWidget):
         self.cmb_quality = QComboBox()
         for text, h in QUALITY_CHOICES:
             self.cmb_quality.addItem(text, h)
-        self.cmb_quality.setFixedWidth(140)
+        self.cmb_quality.setFixedWidth(124)
         self.cmb_quality.setToolTip(
             "预览画质。选低画质时，程序会在后台按目标高度转一份小文件用来播放，"
             "4K 素材的 seek 与倍速会明显更顺。\n"
@@ -1738,22 +1755,60 @@ class VideoPlayer(QWidget):
         self.sld_vol.setValue(80)
         self.sld_vol.setFixedWidth(76)
 
-        bar.addWidget(self.btn_back)
         bar.addWidget(self.btn_play)
-        bar.addWidget(self.btn_fwd)
-        bar.addWidget(self.slider, 1)
-        bar.addWidget(self.lbl_time)
-        bar.addWidget(self.cmb_speed)
-        bar.addWidget(QLabel("画质"))
-        bar.addWidget(self.cmb_quality)
-        bar.addWidget(QLabel("音量"))
-        bar.addWidget(self.sld_vol)
+        self.btn_prev_frame = QPushButton("上一帧")
+        self.btn_prev_frame.setToolTip("向前看一帧（←）")
+        self.btn_next_frame = QPushButton("下一帧")
+        self.btn_next_frame.setToolTip("向后看一帧（→）")
+        for button in (self.btn_prev_frame, self.btn_next_frame):
+            button.setFixedSize(58, 30)
+            button.setProperty("frameStep", True)
+            bar.addWidget(button)
+        self.btn_prev_frame.clicked.connect(lambda: self.step_frame(-1))
+        self.btn_next_frame.clicked.connect(lambda: self.step_frame(1))
+        bar.addStretch(1)
+        grid.addWidget(self.slider, 0, 0, 1, 3)
+        grid.addLayout(bar, 1, 0)
+        grid.addWidget(self.lbl_time, 1, 1)
+        self._preview_options = QWidget()
+        options = QHBoxLayout(self._preview_options)
+        options.setContentsMargins(0, 0, 0, 0)
+        options.setSpacing(6)
+        options.addWidget(self.btn_back)
+        options.addWidget(self.btn_fwd)
+        options.addWidget(self.cmb_speed)
+        quality_label = QLabel("画质")
+        options.addWidget(quality_label)
+        options.addWidget(self.cmb_quality)
+        volume_label = QLabel("音量")
+        options.addWidget(volume_label)
+        options.addWidget(self.sld_vol)
+        self._preview_bar = QHBoxLayout()
+        self._preview_bar.addStretch(1)
+        self._preview_bar.addWidget(self._preview_options)
+        grid.addLayout(self._preview_bar, 1, 2)
+        self._options_button = QPushButton("更多 ▾")
+        self._options_button.setObjectName("previewMore")
+        self._options_button.setToolTip("跳转 5 秒、播放倍速、预览画质和音量")
+        self._options_button.clicked.connect(self._open_preview_options)
+        self._options_button.hide()
+        self._preview_bar.addWidget(self._options_button)
+        self._options_popup = QDialog(self, Qt.WindowType.Popup)
+        self._options_popup.setObjectName("previewOptions")
+        popup_layout = QVBoxLayout(self._options_popup)
+        popup_layout.setContentsMargins(12, 10, 12, 10)
+        # 预览选项需要能移到弹窗，行内尺寸由可用宽度决定。
+        self._preview_options.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._secondary_controls = (
+            self.cmb_speed, quality_label, self.cmb_quality, volume_label, self.sld_vol)
+        for control in self._secondary_controls:
+            control.setProperty("previewSecondary", True)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(6)
+        lay.setSpacing(0)
         lay.addWidget(self.stack, 1)
-        lay.addLayout(bar)
+        lay.addWidget(transport)
 
         self.btn_play.clicked.connect(self.toggle)
         self.btn_back.clicked.connect(lambda: self.step(-5.0))
@@ -1784,7 +1839,41 @@ class VideoPlayer(QWidget):
             self._degraded = True
             self._disable_transport()
 
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        bar = self._preview_bar
+        options = self._preview_options
+        required = 2 * options.sizeHint().width() + self.lbl_time.minimumWidth() + 24
+        compact = event.size().width() < required
+        self._options_button.setVisible(compact)
+        if compact:
+            if options.parentWidget() is not self._options_popup:
+                bar.removeWidget(options)
+                self._options_popup.layout().addWidget(options)
+                options.show()
+        elif options.parentWidget() is self._options_popup:
+            self._options_popup.hide()
+            self._options_popup.layout().removeWidget(options)
+            bar.insertWidget(bar.indexOf(self._options_button), options)
+            options.show()
+
+    def _open_preview_options(self) -> None:
+        popup = self._options_popup
+        margins = popup.layout().contentsMargins()
+        width = self._preview_options.sizeHint().width() + margins.left() + margins.right()
+        height = self._preview_options.sizeHint().height() + margins.top() + margins.bottom()
+        popup.resize(width, height)
+        anchor = self._options_button.mapToGlobal(QPoint(self._options_button.width(), 0))
+        screen = self._options_button.screen().availableGeometry()
+        popup.move(max(screen.left(), anchor.x() - width),
+                   max(screen.top(), anchor.y() - height - 4))
+        popup.show()
+
     # ---------------------------------------------------------------- 对外
+    def show_probe_pending(self) -> None:
+        if self.stack.currentWidget() is self._idle_preview:
+            self._idle_message.setText("正在探测…")
+
     def set_clock(self, anchor) -> None:
         """传入 ClockAnchor：进度条悬停/拖动的时间标签才带上画面内置时间。"""
         self.clock = anchor
@@ -1831,6 +1920,7 @@ class VideoPlayer(QWidget):
             else:
                 self.proxyRequested.emit(path, want)
         if self.player is None:
+            self.stack.setCurrentWidget(self.fallback)
             self.fallback.open(path, self._fps, rotation, start=self._start_at)
             self.lbl_time.setText(f"{format_tc(self._start_at)} / 00:00:00")
             return
@@ -1854,9 +1944,12 @@ class VideoPlayer(QWidget):
         if self.player is not None:
             self.player.stop()
             self.player.setSource(QUrl())
-        self.btn_play.setText("▶ 播放")
+        self._on_state(QMediaPlayer.PlaybackState.StoppedState)
         self.slider.setRange(0, 0)
         self.slider.setValue(0)
+        self.lbl_time.setText("00:00:00 / 00:00:00")
+        self._idle_message.setText("拖入视频开始")
+        self.stack.setCurrentWidget(self._idle_preview)
 
     def toggle(self) -> None:
         if self.player is None:
@@ -2074,7 +2167,15 @@ class VideoPlayer(QWidget):
 
     def _on_state(self, state) -> None:
         playing = state == QMediaPlayer.PlaybackState.PlayingState
-        self.btn_play.setText("⏸ 暂停" if playing else "▶ 播放")
+        action = "暂停" if playing else "播放"
+        self.btn_play.setText("Ⅱ" if playing else "▶")
+        self.btn_play.setAccessibleName(action)
+        self.btn_play.setToolTip(f"{action}（空格）")
+        for control in self._secondary_controls:
+            if bool(control.property("previewPlaying")) != playing:
+                control.setProperty("previewPlaying", playing)
+                control.style().unpolish(control)
+                control.style().polish(control)
 
     def _on_status(self, status) -> None:
         if status == QMediaPlayer.MediaStatus.InvalidMedia:

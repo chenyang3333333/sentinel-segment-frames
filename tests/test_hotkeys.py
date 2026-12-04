@@ -231,11 +231,12 @@ class JobEditTest(HotkeyBase):
         self.assertEqual(job["no"], self.w._jobs[0]["no"])   # 编号不变，Excel 配对不乱
 
     def test_bad_ranges_is_rejected(self):
-        with mock.patch(
-                "src.ui.main_window.QMessageBox.warning") as warning:
-            self.w.tbl_jobs.item(0, 2).setText("乱写的一行")
+        item = self.w.tbl_jobs.item(0, 2)
+        previous_label = item.text()
+        item.setText("乱写的一行")
         self.assertEqual(self.w._jobs[0]["ranges"], "00:00:00-00:00:10")
-        warning.assert_called_once()
+        self.assertEqual(item.text(), previous_label)
+        self.assertEqual(item.toolTip(), self.w.status_label.text())
 
     def test_batch_master(self):
         self.w.set_jobs_master([0, 1], "/x/008右.mp4")

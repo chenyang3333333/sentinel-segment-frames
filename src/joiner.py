@@ -51,8 +51,8 @@ def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None
               probe: Callable[[str], MediaInfo] = probe_media,
               clock: Callable | None = None,
               boundaries: Callable | None = None,
-              max_workers: int = 4) -> JoinPlan:
-    """读取首尾 OSD，按起点排序；后段与前一时刻重叠的头部按主时间线裁掉。"""
+              max_workers: int = 4, *, direct: bool = False) -> JoinPlan:
+    """按画面时间排序，按所选模式紧接或处理接缝。"""
     clips: list[JoinClip] = []
     total = max(1, len(paths))
     infos: list[MediaInfo] = []
@@ -121,6 +121,9 @@ def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None
     base = clips[0].info
     width, height = base.width, base.height
     fps = base.fps_float or 25.0
+    if direct:
+        return JoinPlan(clips, [], width, height, fps,
+                        all(c.info.has_audio for c in clips))
     cursor: float | None = None
     gaps: list[float] = []
     rounded: list[JoinClip] = []
@@ -331,14 +334,14 @@ def join_set_root(path: str) -> str:
     return ""
 
 
-def write_join_report(plan: JoinPlan, out_path: str) -> str:
+def write_join_report(plan: JoinPlan, out_path: str, *, auto_fill_gaps: bool = False) -> str:
     path = join_report_path(out_path)
     with open(path, "x", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(["顺序", "源文件", "画面起点", "画面终点",
                     "源时长(s)", "与前段间隔(s)", "裁掉头部(s)", "实际拼接(s)",
                     "接缝位置(s)", "补黑帧(s)", "接缝处理",
-                    "缺口起点(epoch)", "缺口终点(epoch)"])
+                    "缺口起点(epoch)", "缺口终点(epoch)", "填补方式"])
         offset = 0.0
         for i, c in enumerate(plan.clips, 1):
             w.writerow([
@@ -350,6 +353,7 @@ def write_join_report(plan: JoinPlan, out_path: str) -> str:
                 "已确认缺画面" if c.fill_before else ("待核对" if c.gap_before else ""),
                 f"{c.start - c.gap_before:.6f}" if c.gap_before else "",
                 f"{c.start:.6f}" if c.gap_before else "",
+                "自动补空白" if c.fill_before and auto_fill_gaps else "",
             ])
             offset += c.usable + c.fill_before
     return path
@@ -378,7 +382,7 @@ def read_join_gaps(path: str) -> list[dict]:
                 result.append({"start": start, "end": start + span, "join_gap": True,
                                "filled": kind == "已确认缺画面" and span > 0,
                                "wall_start": wall_start, "wall_end": wall_end,
-                               "reason": f"{kind}｜片段「{row.get('源文件', '')}」前"
+                               "reason": f"{row.get('填补方式') or kind}｜片段「{row.get('源文件', '')}」前"
                                          f"画面时间间隔 {gap:.2f} 秒\n"
                                          f"{_clock_text(wall_start)} → {_clock_text(wall_end)}"
                                          + (f"，已补黑帧 {span:.2f} 秒" if span else "，未补画面")})
@@ -414,21 +418,24 @@ def run_join(paths: list[str], out_path: str,
              crf: int = 20, threads: int = 0,
              settings: Settings | None = None,
              cancel: threading.Event | None = None,
-             confirm_gap: Callable[[JoinClip], bool] | None = None) -> dict:
+             confirm_gap: Callable[[JoinClip], bool] | None = None,
+             direct: bool = False, auto_fill_gaps: bool = False) -> dict:
     output_key = os.path.normcase(os.path.abspath(out_path))
     if any(os.path.normcase(os.path.abspath(p)) == output_key for p in paths):
         raise RuntimeError("输出文件不能覆盖任何一个输入视频，请换一个文件名")
     if os.path.lexists(out_path) or os.path.lexists(join_report_path(out_path)):
         raise RuntimeError(f"已有同名合并结果或记录，请更换输出目录：{out_path}")
-    plan = plan_join(paths, on_progress=on_progress)
+    plan = plan_join(paths, on_progress=on_progress, direct=direct)
     for clip in plan.clips:
         if clip.gap_before <= 0:
             continue
-        if on_progress:
+        if on_progress and not auto_fill_gaps:
             on_progress(f"接缝待核对：{os.path.basename(clip.path)} 前 "
                         f"{clip.gap_before:.2f}s")
-        if confirm_gap is not None and confirm_gap(clip):
+        if auto_fill_gaps or (confirm_gap is not None and confirm_gap(clip)):
             clip.fill_before = max(1, round(clip.gap_before * plan.fps)) / plan.fps
+            if auto_fill_gaps and on_progress:
+                on_progress(f"自动补空白：{os.path.basename(clip.path)} 前 {clip.fill_before:.2f}s")
         if cancel is not None and cancel.is_set():
             raise RuntimeError("已取消合并")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
@@ -550,7 +557,7 @@ def run_join(paths: list[str], out_path: str,
     try:
         if mode != "copy":
             _check_join_duration(part, plan)
-        report = write_join_report(plan, out_path)
+        report = write_join_report(plan, out_path, auto_fill_gaps=auto_fill_gaps)
         if os.name == "nt":
             os.rename(part, out_path)
         else:

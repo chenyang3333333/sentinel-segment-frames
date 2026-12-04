@@ -199,6 +199,7 @@ class JobWorker(QThread):
     plan_ready = pyqtSignal(int, list, dict)     # row, segments, stats
     seg_started = pyqtSignal(int, int, str)      # row, seg_idx, name
     seg_done = pyqtSignal(int, int, dict)        # row, seg_idx, row_dict
+    segment_issue = pyqtSignal(str, int, str, str, bool, float)  # 素材、段号、原因、目录、待调整、原片位置
     seg_progress = pyqtSignal(int, int, int)     # row, 已完成段数, 总段数
     frames_done = pyqtSignal(int, int, list)     # row, seg_idx, [paths]
     file_done = pyqtSignal(int, bool, str)       # row, ok, message
@@ -1587,6 +1588,8 @@ class JobWorker(QThread):
                 "请在待调整目录中检查并挑选，合格后放回正式目录或重新处理该任务。\n")
 
         msg = f"时长不足，已放待调整：{folder}"
+        start = exc.segment.start if exc.segment is not None else exc.start_pts
+        self.segment_issue.emit(path, exc.segment_index, exc.reason, folder, True, start)
         if notify:
             self.file_done.emit(row, False, msg)
         self.log_signal.emit("error", f"{os.path.basename(path)}：{exc.reason}")
@@ -1690,6 +1693,7 @@ class JobWorker(QThread):
                 f"图片：{data['pending_images']}（已移入 {len(moved_images)} 张）\n"
                 "请检查并挑选合格文件后手动放回正式目录。\n")
         self.log_signal.emit("warn", f"段 {r.seg_index:04d} 已加入待调整：{folder}")
+        self.segment_issue.emit(path, r.seg_index, reason, folder, True, seg.start)
         return folder
 
     def _process_file(self, row: int, path: str, job_dir: str = "",
@@ -2052,6 +2056,10 @@ class JobWorker(QThread):
             self.log_signal.emit("ok", f"完成：{job_dir}")
         else:
             failed = [r for r in rows if r.status not in ("done", "skipped")]
+            for entry in failed:
+                if entry.status != "cancelled":
+                    self.segment_issue.emit(path, entry.seg_index, entry.error or "输出校验未通过",
+                                            job_dir, False, entry.actual_start)
             detail = "；".join(
                 f"段 {r.seg_index:04d} {r.error or r.status}" for r in failed[:4])
             msg = "有段失败或抽帧张数不一致" + (f"：{detail}" if detail else "")

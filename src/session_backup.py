@@ -94,6 +94,13 @@ def load_session_snapshot(*, batch_dir: str = "") -> dict | None:
     return None
 
 
+def has_batch_snapshot(batch_dir: str) -> bool:
+    """用于界面提示。点击恢复时仍由读取逻辑验证快照。"""
+    return bool(batch_dir) and (
+        os.path.isfile(_path(batch_dir=batch_dir))
+        or os.path.isfile(_path(bak=True, batch_dir=batch_dir)))
+
+
 def marks_are_compatible(data: dict | None) -> bool:
     """旧版快照的首尾标记是 OSD 横轴秒数，不能直接用于主镜头 PTS 轴。"""
     return bool(data and data.get("timeline_axis") == TIMELINE_AXIS)

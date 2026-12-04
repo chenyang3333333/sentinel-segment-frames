@@ -122,6 +122,17 @@ QGroupBox {
     padding-top: 10px;
     background: #1e2126;
 }
+QGroupBox[workPanel="true"] { border: 0; background: #1c1f24; }
+QLabel[previewSecondary="true"][previewPlaying="true"],
+QComboBox[previewSecondary="true"][previewPlaying="true"] { color: #a0adbd; }
+QComboBox[previewSecondary="true"][previewPlaying="true"]:hover,
+QComboBox[previewSecondary="true"][previewPlaying="true"]:focus { color: #e4eaf2; }
+QSlider[previewSecondary="true"][previewPlaying="true"]::handle:horizontal {
+    background: #8292a8;
+}
+QSlider[previewSecondary="true"][previewPlaying="true"]::handle:horizontal:hover {
+    background: #65a3ff;
+}
 QGroupBox::title {
     subcontrol-origin: margin;
     left: 12px;
@@ -316,6 +327,81 @@ QTextEdit {
     font-size: 10pt;
     selection-background-color: #2f6fd0;
 }
+QFrame#taskSummary {
+    background: #222a35;
+    border: 1px solid #344253;
+    border-radius: 8px;
+}
+QLabel#taskSummaryText { color: #dbe5f2; font-weight: 600; }
+QPushButton[resultAction="true"]:enabled {
+    background: #294b76; border-color: #41699b; color: #edf5ff;
+}
+QPushButton[resultAction="true"]:enabled:hover {
+    background: #365f92; border-color: #6696ce;
+}
+QPushButton[resultAction="true"]:enabled:pressed { background: #254469; }
+QListWidget#taskIssueList { padding: 3px; }
+QListWidget#taskIssueList::item { padding: 7px 8px; border-radius: 4px; }
+QLabel#taskIssueHeading { color: #b8c7da; font-weight: 600; }
+QTextEdit#taskIssueReason {
+    background: #20252e;
+    color: #d9e3f0;
+    padding: 8px;
+    font-family: "Microsoft YaHei UI", "Segoe UI";
+}
+QPushButton#previewMore { background: #27313d; border-color: #354353; }
+QPushButton#previewMore:hover { background: #303f50; border-color: #4a6079; }
+QPushButton#previewMore:pressed { background: #263645; }
+QDialog#previewOptions { background: #252e3a; border: 1px solid #435873; }
+QGroupBox#previewWorkspace, QWidget#previewVideoPane, QWidget#previewTrackPane,
+QSplitter#previewSplitter { background: #1b222c; }
+QGroupBox#previewWorkspace::title { color: #c1cedf; }
+QSplitter#previewSplitter::handle { background: #202935; }
+QSplitter#previewSplitter::handle:hover { background: #374c66; }
+QWidget#previewIdle {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #151b24,stop:1 #1b222c);
+}
+QGroupBox#previewWorkspace QLabel, QGroupBox#workspaceLog QLabel,
+QGroupBox#workspaceLog QCheckBox { background: transparent; }
+QLabel#previewIdleGlyph { color: #7590ae; font-size: 28pt; }
+QLabel#previewIdleMessage { color: #b2c1d4; }
+QWidget#previewTransport, QWidget#previewMarkStrip { background: #1e2631; }
+QWidget#previewMarkStrip QPushButton { padding-left: 6px; padding-right: 6px; }
+QPushButton[frameStep="true"] { padding-left: 5px; padding-right: 5px; }
+QWidget#previewMarkStrip QPushButton:enabled, QPushButton[frameStep="true"]:enabled,
+QGroupBox#workspaceLog QPushButton:enabled {
+    background: #27303a; border-color: #34404d;
+}
+QWidget#previewMarkStrip QPushButton:enabled:hover, QPushButton[frameStep="true"]:enabled:hover,
+QGroupBox#workspaceLog QPushButton:enabled:hover { background: #303c49; border-color: #495b70; }
+QWidget#previewMarkStrip QPushButton:enabled:pressed, QPushButton[frameStep="true"]:enabled:pressed,
+QGroupBox#workspaceLog QPushButton:enabled:pressed { background: #222b36; }
+QPushButton#primary[previewPlay="true"] {
+    padding: 1px 5px; background: #325782; border-color: #496c94;
+}
+QPushButton#primary[previewPlay="true"]:hover { background: #3c6899; border-color: #6588ae; }
+QPushButton#primary[previewPlay="true"]:pressed { background: #2b4b72; }
+QLabel#previewTimecode {
+    color: #d1deef;
+    font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+    font-size: 10pt;
+}
+QFrame#suiteHeader {
+    background: #202832; border: 1px solid #303d4c; border-radius: 7px;
+}
+QLabel#suiteName { color: #e0e9f4; font-weight: 600; }
+QTableWidget#workspaceTasks { color: #e0e7f0; }
+QPushButton[rowAction="true"]:enabled {
+    background: #242e3b; border-color: #3a4a5d;
+    padding: 2px 6px;
+}
+QPushButton[rowAction="true"]:enabled:hover { background: #30445d; border-color: #5b7ead; }
+QPushButton[rowAction="true"]:enabled:pressed { background: #1e3047; }
+QPushButton:focus { border-color: #5987bd; }
+QPushButton#primary:focus, QPushButton[resultAction="true"]:focus { border-color: #85b2eb; }
+QGroupBox#workspaceLog { background: #1b2027; }
+QGroupBox#workspaceLog::title { color: #a3aec0; }
+QTextEdit#workspaceLogText { background: #161b22; border-color: #29323e; }
 QScrollBar:vertical { background: transparent; width: 9px; margin: 2px 1px 2px 1px; }
 QScrollBar::handle:vertical { background: #3d434c; border-radius: 4px; min-height: 28px; }
 QScrollBar::handle:vertical:hover { background: #4d5560; }
@@ -382,6 +468,18 @@ QSlider::handle:horizontal:hover { background: #ffffff; border-color: #5b9dff; }
 QSlider::handle:horizontal:pressed { background: #3d8bfd; }
 QSlider:disabled::sub-page:horizontal { background: #3d434c; }
 QSlider:disabled::handle:horizontal { background: #5d646c; border-color: #3d434c; }
+QSlider#previewSeek { background: transparent; }
+QSlider#previewSeek::groove:horizontal, QSlider#previewSeek::add-page:horizontal {
+    height: 3px; background: #303d4d; border-radius: 1px;
+}
+QSlider#previewSeek::sub-page:horizontal { background: #547aab; border-radius: 1px; }
+QSlider#previewSeek::handle:horizontal {
+    width: 9px; height: 9px; margin: -3px 0; border-radius: 5px;
+    background: #8fa8c5; border: 1px solid #627e9f;
+}
+QSlider#previewSeek::handle:horizontal:hover { background: #b0c3d9; }
+QSlider#previewSeek:disabled::sub-page:horizontal { background: #303d4d; }
+QSlider#previewSeek:disabled::handle:horizontal { background: #526275; border-color: #526275; }
 QPushButton#primary:checked { background: #2456a3; }
 QVideoWidget { background: #000000; }
 QStackedWidget { background: #000000; }

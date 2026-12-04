@@ -86,10 +86,50 @@ class TaskGuardTest(unittest.TestCase):
                 os.path.join(self.tmp, label, "_记录", "任务快照.json")))
 
     def test_merge_does_not_start_while_repair_is_running(self):
+        self.w.cmb_merge_mode.setCurrentIndex(0)
         self.w._repair_task = object()
         self.w._merge_tasks = [{"folder": self.tmp}]
         self.w.start_merge_all()
         self.assertEqual(self.w._merge_queue, [])
+
+    def test_merge_requires_explicit_mode_selection(self):
+        w = self.w
+        w._merge_tasks = [{"folder": self.tmp}]
+        w.ed_merge_root.setText(self.tmp)
+        self.assertEqual(w.cmb_merge_mode.count(), 2)
+        self.assertEqual(w.cmb_merge_mode.currentIndex(), -1)
+        self.assertFalse(w.btn_join.isEnabled())
+        with mock.patch.object(w, "_run_next_merge") as run:
+            w.start_merge_all()
+            w.start_merge_one(self.tmp)
+            run.assert_not_called()
+        for index in range(2):
+            w.cmb_merge_mode.setCurrentIndex(index)
+            self.assertTrue(w.btn_join.isEnabled())
+        w.cmb_merge_mode.setCurrentIndex(-1)
+        self.assertFalse(w.btn_join.isEnabled())
+
+    def test_switch_set_reloads_material_and_tasks_without_starting(self):
+        source = os.path.join(self.tmp, "前.mp4")
+        with open(source, "wb") as f:
+            f.write(b"fixture")
+        self.w.ed_out.setText(self.tmp)
+        self.w.files = [source]
+        self.w._jobs = [{"no": 1, "name": "靠近", "master": source,
+                         "ranges": "00:00:01-00:00:02"}]
+        self.assertTrue(self.w.save_current_tasks())
+        self.w.clear_queue()
+        self.w._jobs = []
+        with mock.patch("src.ui.main_window.QFileDialog.getExistingDirectory",
+                        return_value=os.path.join(self.tmp, "第一套")), \
+                mock.patch.object(self.w, "_start_probe"), \
+                mock.patch.object(self.w, "_prefetch_siblings"), \
+                mock.patch.object(self.w, "_start_task") as start:
+            self.w.choose_source_set()
+        start.assert_not_called()
+        self.assertEqual(self.w.files, [source])
+        self.assertEqual(self.w._jobs[0]["name"], "靠近")
+        self.assertIn("第一套", self.w.lbl_source_set.text())
 
     def test_merge_pause_requires_current_task_then_resumes_queue(self):
         self.w._merge_queue = ["a", "b"]

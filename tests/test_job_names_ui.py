@@ -21,9 +21,9 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import Qt                            # noqa: E402
+from PyQt6.QtCore import QPoint, Qt                    # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QDialog, QDialogButtonBox,  # noqa: E402
-                             QHeaderView)
+                             QHeaderView, QMenu)
 
 from src.clock import ClockAnchor                      # noqa: E402
 from src.config import load_settings                   # noqa: E402
@@ -128,6 +128,52 @@ class JobNamesTest(unittest.TestCase):
         w.tbl_jobs.item(0, 2).setText("18:04:00-18:04:10")
         self.assertEqual(w._jobs[0]["ranges"], "18:04:00-18:04:10")
         self.assertEqual(w._jobs[0]["count"], 1)
+
+    def test_segment_navigation_from_task_context_menu(self):
+        w = self.w
+        w.tbl_jobs.selectRow(1)
+        parts = w._job_segment_indices(1)
+        self.assertTrue(parts)
+
+        def choose_segment(menu, _pos):
+            submenu = next(a.menu() for a in menu.actions() if a.text() == "定位到分段")
+            action = submenu.actions()[0]
+            self.assertIn("第 1 段", action.text())
+            self.assertEqual(action.text().count("段"), 1)
+            action.trigger()
+            return action
+
+        with mock.patch.object(QMenu, "exec", choose_segment), \
+                mock.patch.object(w, "_on_segment_clicked") as seek:
+            w._jobs_context_menu(QPoint())
+        seek.assert_called_once_with(parts[0])
+
+    def test_invalid_inline_edit_restores_display_and_shows_error(self):
+        w = self.w
+        item = w.tbl_jobs.item(0, 2)
+        label = item.text()
+        old_ranges = w._jobs[0]["ranges"]
+        item.setText("")
+        self.assertEqual(item.text(), label)
+        self.assertEqual(w._jobs[0]["ranges"], old_ranges)
+        self.assertEqual(item.toolTip(), "请输入时间段。")
+        item.setText("18:04:00-18:04:10")
+        self.assertEqual(w._jobs[0]["ranges"], "18:04:00-18:04:10")
+        self.assertNotEqual(w.tbl_jobs.item(0, 2).toolTip(), "请输入时间段。")
+
+    def test_log_details_can_be_shown_without_hiding_warnings(self):
+        w = self.w
+        w.log("info", "文件耗时 1s")
+        w.log("warn", "后路缺画面")
+        self.assertNotIn("文件耗时 1s", w.log_view.toPlainText())
+        self.assertIn("后路缺画面", w.log_view.toPlainText())
+        self.assertIn("文件耗时 1s", w._full_log_text())
+        w.chk_log_details.setChecked(True)
+        self.assertIn("文件耗时 1s", w.log_view.toPlainText())
+        w.log("ok", "导出完成")
+        w.chk_log_details.setChecked(False)
+        self.assertIn("导出完成", w.log_view.toPlainText())
+        self.assertNotIn("文件耗时 1s", w.log_view.toPlainText())
 
     # ---------------------------------------------------------------- 名称校验
     def test_check_name_normalizes(self):
