@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,13 +10,13 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.ffmpeg_bin import run_ffmpeg                         # noqa: E402
+from src.ffmpeg_bin import ffmpeg_path, run_ffmpeg            # noqa: E402
 from src.config import Settings                                # noqa: E402
 from src.probe import probe_media                               # noqa: E402
 from src.joiner import (JoinClip, JoinPlan, build_join_cmd,            # noqa: E402
                         _write_concat_cut_list, _write_concat_list,
                         build_concat_reencode_cmd, build_streamcopy_join_cmd,
-                        plan_join, run_join)
+                        plan_join, read_join_gaps, run_join)
 from unittest import mock                                    # noqa: E402
 
 
@@ -255,7 +256,8 @@ class JoinPlanTest(unittest.TestCase):
                 return 0, ""
 
             def fake_probe(path):
-                duration = 1.0 if ".part" in path else 20.0
+                self.assertIn(".part", path)
+                duration = 1.0 if len(calls) == 1 else 20.0
                 return SimpleNamespace(duration=duration)
 
             with mock.patch("src.joiner.plan_join", return_value=plan), \
@@ -382,6 +384,45 @@ class JoinPlanTest(unittest.TestCase):
                 f.write(b"input")
             with self.assertRaisesRegex(RuntimeError, "不能覆盖"):
                 run_join([source], source)
+
+    def test_confirmed_gap_fills_black_and_unconfirmed_gap_is_only_marked(self):
+        with tempfile.TemporaryDirectory(prefix="join_gap_smoke_") as folder:
+            files = []
+            for i, color in enumerate(("red", "blue")):
+                path = os.path.join(folder, f"{i}.mp4")
+                rc, err = run_ffmpeg([
+                    "-f", "lavfi", "-i", f"color=c={color}:s=160x96:r=25:d=1",
+                    "-c:v", "libx264", "-threads", "1", path,
+                ], hard_timeout=20)
+                self.assertEqual(rc, 0, err[-500:])
+                files.append(path)
+
+            def make_plan():
+                return plan_join(files, clock=lambda path, _: _Anchor(
+                    100.0 if path == files[0] else 102.0))
+
+            with mock.patch("src.joiner.plan_join", return_value=make_plan()):
+                pending = os.path.join(folder, "pending.mp4")
+                run_join(files, pending)
+            self.assertAlmostEqual(probe_media(pending).duration, 2.0, delta=0.12)
+            self.assertFalse(read_join_gaps(pending)[0]["filled"])
+
+            with mock.patch("src.joiner.plan_join", return_value=make_plan()):
+                filled = os.path.join(folder, "filled.mp4")
+                run_join(files, filled, confirm_gap=lambda _: True)
+            gap, = read_join_gaps(filled)
+            self.assertTrue(gap["filled"])
+            self.assertAlmostEqual(gap["start"], 1.0, delta=0.04)
+            self.assertAlmostEqual(gap["end"], 2.0, delta=0.04)
+            self.assertAlmostEqual(probe_media(filled).duration, 3.0, delta=0.12)
+            pixel = subprocess.check_output([
+                ffmpeg_path(), "-v", "error", "-ss", "1.5", "-i", filled,
+                "-frames:v", "1", "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                "-f", "rawvideo", "-",
+            ], timeout=20)
+            self.assertEqual(pixel, b"\0\0\0")
+            with self.assertRaisesRegex(RuntimeError, "已有同名合并结果"):
+                run_join(files, filled)
 
 
 if __name__ == "__main__":

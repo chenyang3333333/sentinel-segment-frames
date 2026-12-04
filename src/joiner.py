@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
 import tempfile
 import threading
@@ -25,6 +26,7 @@ class JoinClip:
     trim: float = 0.0
     duration: float = 0.0
     gap_before: float = 0.0
+    fill_before: float = 0.0
 
     @property
     def usable(self) -> float:
@@ -42,7 +44,7 @@ class JoinPlan:
 
     @property
     def duration(self) -> float:
-        return sum(c.usable for c in self.clips)
+        return sum(c.usable + c.fill_before for c in self.clips)
 
 
 def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None,
@@ -57,8 +59,12 @@ def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None
     for i, path in enumerate(paths, 1):
         if on_progress:
             on_progress(f"读取视频信息 {i}/{total}：{os.path.basename(path)}")
-        info = probe(path)
+        try:
+            info = probe(path)
+        except Exception as exc:
+            raise RuntimeError(f"{_clip_label(path, i, total)} 探测失败：{exc}") from exc
         infos.append(info)
+    indices = {info.path: i for i, info in enumerate(infos, 1)}
 
     if clock is not None:
         # 单元测试和旧调用可注入完整 anchor 读取函数。
@@ -69,7 +75,7 @@ def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None
             anchor = clock(info.path, info.duration)
             if not getattr(anchor, "ok", False):
                 raise RuntimeError(
-                    f"{os.path.basename(info.path)} 读不到画面内置时间："
+                    f"{_clip_label(info.path, i, total)} 读不到画面内置时间："
                     f"{getattr(anchor, 'message', '')}")
             start = anchor.osd_epoch_at(0.0)
             end = anchor.osd_epoch_at(max(0.0, info.duration))
@@ -85,8 +91,8 @@ def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None
                 anchor = read_clock(info.path, info.duration)
                 if not getattr(anchor, "ok", False):
                     raise RuntimeError(
-                        f"{os.path.basename(info.path)} 读不到画面内置时间："
-                        f"{error}；完整扫描：{getattr(anchor, 'message', '')}")
+                        f"{_clip_label(info.path, indices[info.path], total)} "
+                        f"读不到首尾画面时间：{error}；完整扫描：{getattr(anchor, 'message', '')}")
                 start = anchor.osd_epoch_at(0.0)
                 end = anchor.osd_epoch_at(max(0.0, info.duration))
             return JoinClip(
@@ -136,6 +142,11 @@ def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None
     return JoinPlan(rounded, gaps, width, height, fps, with_audio)
 
 
+def _clip_label(path: str, index: int, total: int) -> str:
+    folder, name = os.path.split(path)
+    return f"镜头「{os.path.basename(folder)}」第 {index}/{total} 个片段「{name}」"
+
+
 def build_join_cmd(plan: JoinPlan, out_path: str, *, preset: str = "medium",
                    crf: int = 20, threads: int = 0,
                    settings: Settings | None = None,
@@ -148,24 +159,34 @@ def build_join_cmd(plan: JoinPlan, out_path: str, *, preset: str = "medium",
 
     parts: list[str] = []
     labels: list[str] = []
-    for i, _clip in enumerate(plan.clips):
+    for i, clip in enumerate(plan.clips):
+        if clip.fill_before:
+            duration = f"{clip.fill_before:.9f}"
+            parts.append(f"color=c=black:s={plan.width}x{plan.height}:"
+                         f"r={plan.fps:.6f}:d={duration},setsar=1,format=yuv420p[gap{i}]")
+            labels.append(f"[gap{i}]")
+            if plan.with_audio:
+                parts.append("anullsrc=r=44100:cl=stereo,"
+                             f"atrim=duration={duration},"
+                             f"aformat=sample_fmts=fltp[gap_a{i}]")
+                labels.append(f"[gap_a{i}]")
         parts.append(
-            f"[{i}:v:0]fps={plan.fps:.6f},"
+            f"[{i}:v:0]setpts=PTS-STARTPTS,fps={plan.fps:.6f},"
             f"scale={plan.width}:{plan.height}:force_original_aspect_ratio=decrease,"
             f"pad={plan.width}:{plan.height}:(ow-iw)/2:(oh-ih)/2,"
             f"setsar=1,format=yuv420p[v{i}]")
         labels.append(f"[v{i}]")
         if plan.with_audio:
             parts.append(
-                f"[{i}:a:0]aresample=44100,"
+                f"[{i}:a:0]asetpts=PTS-STARTPTS,aresample=44100,"
                 f"aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]")
+            labels.append(f"[a{i}]")
+    count = sum(1 + bool(clip.fill_before) for clip in plan.clips)
     if plan.with_audio:
-        pairs = "".join(f"[v{i}][a{i}]" for i in range(len(plan.clips)))
-        parts.append(pairs
-                     + f"concat=n={len(plan.clips)}:v=1:a=1[outv][outa]")
+        parts.append("".join(labels) + f"concat=n={count}:v=1:a=1[outv][outa]")
         audio_args = ["-map", "[outa]", "-c:a", "aac", "-b:a", "128k"]
     else:
-        parts.append("".join(labels) + f"concat=n={len(plan.clips)}:v=1:a=0[outv]")
+        parts.append("".join(labels) + f"concat=n={count}:v=1:a=0[outv]")
         audio_args = ["-an"]
 
     codec_settings = settings or Settings(preset=preset, crf=crf)
@@ -183,7 +204,7 @@ def _can_stream_copy(plan: JoinPlan, out_path: str) -> bool:
     """仅在容器和视频流参数完全一致、且无需裁头时走快速拼接。"""
     if not plan.clips or not out_path.lower().endswith(".mp4"):
         return False
-    if any(c.trim > 1e-6 for c in plan.clips):
+    if any(c.trim > 1e-6 or c.fill_before for c in plan.clips):
         return False
     first = plan.clips[0].info
     fields = (
@@ -295,20 +316,95 @@ def build_concat_reencode_cmd(plan: JoinPlan, list_path: str,
     return [*args, "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_path]
 
 
+def join_report_path(path: str) -> str:
+    return os.path.splitext(path)[0] + "_拼接记录.csv"
+
+
+def join_set_root(path: str) -> str:
+    """识别由合并页生成的分套产物所属根目录。"""
+    folder = os.path.dirname(os.path.abspath(path))
+    root = os.path.dirname(folder)
+    if (os.path.basename(path) == f"{os.path.basename(folder)}_合并.mp4"
+            and os.path.isfile(os.path.join(root, ".source-set"))
+            and os.path.isfile(join_report_path(path))):
+        return os.path.normcase(root)
+    return ""
+
+
 def write_join_report(plan: JoinPlan, out_path: str) -> str:
-    path = os.path.splitext(out_path)[0] + "_拼接记录.csv"
-    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+    path = join_report_path(out_path)
+    with open(path, "x", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(["顺序", "源文件", "画面起点", "画面终点",
-                    "源时长(s)", "与前段间隔(s)", "裁掉头部(s)", "实际拼接(s)"])
+                    "源时长(s)", "与前段间隔(s)", "裁掉头部(s)", "实际拼接(s)",
+                    "接缝位置(s)", "补黑帧(s)", "接缝处理",
+                    "缺口起点(epoch)", "缺口终点(epoch)"])
+        offset = 0.0
         for i, c in enumerate(plan.clips, 1):
             w.writerow([
                 i, os.path.basename(c.path),
                 _clock_text(c.start), _clock_text(c.end),
                 f"{c.duration:.3f}", f"{c.gap_before:.3f}",
                 f"{c.trim:.3f}", f"{c.usable:.3f}",
+                f"{offset:.6f}", f"{c.fill_before:.6f}",
+                "已确认缺画面" if c.fill_before else ("待核对" if c.gap_before else ""),
+                f"{c.start - c.gap_before:.6f}" if c.gap_before else "",
+                f"{c.start:.6f}" if c.gap_before else "",
             ])
+            offset += c.usable + c.fill_before
     return path
+
+
+def read_join_gaps(path: str) -> list[dict]:
+    """读取合并记录里的接缝位置，供轨道展示以及避开已补画面。"""
+    result = []
+    try:
+        with open(join_report_path(path), encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
+                kind = row.get("接缝处理")
+                if kind not in ("待核对", "已确认缺画面"):
+                    continue
+                try:
+                    start = float(row["接缝位置(s)"])
+                    span = float(row["补黑帧(s)"])
+                    gap = float(row["与前段间隔(s)"])
+                    wall_start = float(row["缺口起点(epoch)"])
+                    wall_end = float(row["缺口终点(epoch)"])
+                except (KeyError, ValueError, TypeError):
+                    continue
+                if not all(math.isfinite(x) and x >= 0 for x in (
+                        start, span, gap, wall_start, wall_end)):
+                    continue
+                result.append({"start": start, "end": start + span, "join_gap": True,
+                               "filled": kind == "已确认缺画面" and span > 0,
+                               "wall_start": wall_start, "wall_end": wall_end,
+                               "reason": f"{kind}｜片段「{row.get('源文件', '')}」前"
+                                         f"画面时间间隔 {gap:.2f} 秒\n"
+                                         f"{_clock_text(wall_start)} → {_clock_text(wall_end)}"
+                                         + (f"，已补黑帧 {span:.2f} 秒" if span else "，未补画面")})
+    except (OSError, UnicodeError, csv.Error):
+        return []
+    return result
+
+
+def overlaps_filled_gap(gaps: list[dict], start: float, end: float,
+                        wall_range: tuple[float, float] | None = None) -> bool:
+    """判断切段范围是否会碰到已确认的补黑帧区间。"""
+    return any(
+        gap["filled"] and (
+            (start < gap["end"] - 1e-6 and end > gap["start"] + 1e-6)
+            or (wall_range is not None
+                and wall_range[0] < gap["wall_end"] - 1e-6
+                and wall_range[1] > gap["wall_start"] + 1e-6))
+        for gap in gaps)
+
+
+def _check_join_duration(path: str, plan: JoinPlan) -> None:
+    duration = probe_media(path).duration
+    if (not math.isfinite(duration) or duration <= 0
+            or abs(duration - plan.duration) > max(0.2, 2.0 / plan.fps)):
+        raise RuntimeError(
+            f"拼接输出时长 {duration:.3f}s 与计划 {plan.duration:.3f}s 偏差过大")
 
 
 def run_join(paths: list[str], out_path: str,
@@ -317,19 +413,28 @@ def run_join(paths: list[str], out_path: str,
              log_path: str | None = None, *, preset: str = "medium",
              crf: int = 20, threads: int = 0,
              settings: Settings | None = None,
-             cancel: threading.Event | None = None) -> dict:
+             cancel: threading.Event | None = None,
+             confirm_gap: Callable[[JoinClip], bool] | None = None) -> dict:
     output_key = os.path.normcase(os.path.abspath(out_path))
     if any(os.path.normcase(os.path.abspath(p)) == output_key for p in paths):
         raise RuntimeError("输出文件不能覆盖任何一个输入视频，请换一个文件名")
+    if os.path.lexists(out_path) or os.path.lexists(join_report_path(out_path)):
+        raise RuntimeError(f"已有同名合并结果或记录，请更换输出目录：{out_path}")
     plan = plan_join(paths, on_progress=on_progress)
+    for clip in plan.clips:
+        if clip.gap_before <= 0:
+            continue
+        if on_progress:
+            on_progress(f"接缝待核对：{os.path.basename(clip.path)} 前 "
+                        f"{clip.gap_before:.2f}s")
+        if confirm_gap is not None and confirm_gap(clip):
+            clip.fill_before = max(1, round(clip.gap_before * plan.fps)) / plan.fps
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("已取消合并")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
-    part = os.path.splitext(out_path)[0] + ".part" + (
-        os.path.splitext(out_path)[1] or ".mp4")
-    try:
-        if os.path.exists(part):
-            os.remove(part)
-    except OSError:
-        pass
+    fd, part = tempfile.mkstemp(prefix=".join_video_", suffix=".part.mp4",
+                                dir=os.path.dirname(os.path.abspath(out_path)))
+    os.close(fd)
     if on_progress:
         on_progress(f"开始拼接：{len(plan.clips)} 段，预计 {plan.duration:.1f}s")
     rc, err = -1, ""
@@ -354,10 +459,7 @@ def run_join(paths: list[str], out_path: str,
         )
         if rc == 0 and os.path.isfile(part) and os.path.getsize(part) > 0:
             try:
-                copied = probe_media(part)
-                if abs(copied.duration - plan.duration) > max(
-                        1.0, 2.0 / plan.fps):
-                    raise RuntimeError("流复制输出时长偏差过大")
+                _check_join_duration(part, plan)
             except Exception as exc:  # noqa: BLE001
                 if on_progress:
                     on_progress(f"快速复制校验失败（{exc}），自动回退重编码")
@@ -385,7 +487,7 @@ def run_join(paths: list[str], out_path: str,
                 break
             if on_progress:
                 on_progress(f"合并重编码：{candidate}")
-            if _same_video_params(plan):
+            if _same_video_params(plan) and not any(c.fill_before for c in plan.clips):
                 fd, cut_list = tempfile.mkstemp(
                     prefix=".join_cut_", suffix=".ffconcat",
                     dir=os.path.dirname(os.path.abspath(out_path)) or ".")
@@ -444,13 +546,22 @@ def run_join(paths: list[str], out_path: str,
         except OSError:
             pass
         raise RuntimeError(f"拼接失败（退出码 {rc}）：{tail}")
-    os.replace(part, out_path)
-    output_info = probe_media(out_path)
-    if abs(output_info.duration - plan.duration) > max(1.0, 2.0 / plan.fps):
-        raise RuntimeError(
-            f"拼接输出时长 {output_info.duration:.3f}s 与计划 "
-            f"{plan.duration:.3f}s 偏差过大")
-    report = write_join_report(plan, out_path)
+    report = ""
+    try:
+        if mode != "copy":
+            _check_join_duration(part, plan)
+        report = write_join_report(plan, out_path)
+        if os.name == "nt":
+            os.rename(part, out_path)
+        else:
+            os.link(part, out_path)
+    except Exception:
+        if report == join_report_path(out_path):
+            os.unlink(report)
+        raise
+    finally:
+        if os.path.isfile(part):
+            os.unlink(part)
     return {
         "output": out_path,
         "report": report,

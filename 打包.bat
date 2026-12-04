@@ -9,7 +9,11 @@ if not exist "third_party\ffmpeg\ffmpeg.exe" (
     exit /b 1
 )
 "D:\开发环境\Python311\python.exe" -m PyInstaller sentinel.spec --noconfirm --clean
+if errorlevel 1 (
+    pause
+    exit /b 1
+)
 echo.
-echo Build finished: dist\sentinel
+echo Build finished: dist
 pause
 endlocal

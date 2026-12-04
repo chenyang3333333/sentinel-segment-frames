@@ -23,6 +23,7 @@ from .config import Settings, params_fingerprint, sampling_arg
 from .clock import (_Ocr, _frame_probe, clock_ranges_to_pts, clock_stamp,
                     find_pts_for_epoch, load_cached_clock, read_clock)
 from .extractor import extract_segment
+from .joiner import overlaps_filled_gap, read_join_gaps
 from .landing_cache import LandingCache
 from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_META, DIR_PENDING, DIR_RECORD,
                        DIR_SEGMENTS, DIR_VIDEO, RunState, SegmentRow,
@@ -1730,6 +1731,7 @@ class JobWorker(QThread):
         follow = (self._master is not None and not is_master
                   and s.segment_mode == "ranges" and s.time_base == "clock")
         shortages: list[FollowerShortageError] = []
+        join_gaps = read_join_gaps(path)
 
         if follow:
             segs, stats, clock_day0, clock_pairs, precision = self._follow_master(
@@ -1737,6 +1739,14 @@ class JobWorker(QThread):
             total = len(self._master["ranges"])
             for exc in shortages:
                 if not self.cancelled:
+                    segment = exc.segment
+                    if (exc.segment_index in self._master.get("skip_filled", ())
+                            or overlaps_filled_gap(
+                                join_gaps, segment.start if segment else exc.start_pts,
+                                segment.end if segment else exc.start_pts,
+                                (clock_day0 + exc.pair[0], clock_day0 + exc.pair[1]))):
+                        self.log_signal.emit("warn", f"段 {exc.segment_index:04d} 缺画面，跳过切分")
+                        continue
                     self._write_pending_short(row, path, info, ctx, exc, s, total,
                                               notify=False)
             # 跟随镜头只按自己的 OSD 定位源起点；实际输出统一按主镜头
@@ -1792,6 +1802,16 @@ class JobWorker(QThread):
             raise RuntimeError("没有可切分的段，请检查时间段/段长设置")
         if requested_segments > 1 and len(segs) != requested_segments:
             raise RuntimeError("有区间未能定位或切出完整段，请调整区间后重试；未写入本镜头")
+        skip_filled = set()
+        for seg in segs:
+            pair = clock_sec.get(seg.idx)
+            if pair is None and seg.ts_offset >= 0 and seg.ts_end >= 0:
+                pair = (seg.ts_offset, seg.ts_end)
+            wall = (clock_day0 + pair[0], clock_day0 + pair[1]) if pair else None
+            if overlaps_filled_gap(join_gaps, seg.start, seg.end, wall):
+                skip_filled.add(seg.idx)
+        if follow:
+            skip_filled.update(self._master.get("skip_filled", ()))
         # 写盘前先算账：段文件 + 抽帧图，空间不够就别开跑
         self._ensure_space(info, segs, job_dir, path)
         # 主镜头定下的切点：其余镜头照此切（帧数、时长、文件名时间完全一致）
@@ -1803,6 +1823,7 @@ class JobWorker(QThread):
                 "ranges": [(seg.start, seg.end) for seg in segs],
                 "frames": [seg.frames for seg in segs],
                 "fps": info.fps,
+                "skip_filled": skip_filled,
                 "pairs": [clock_sec.get(seg.idx,
                                         (seg.ts_offset, seg.ts_offset + seg.dur))
                           for seg in segs],
@@ -1842,18 +1863,19 @@ class JobWorker(QThread):
         names = [task_segment_name(action, ext, seg.idx, total) for seg in segs]
         if len({os.path.normcase(name) for name in names}) != len(names):
             raise RuntimeError("段编号重复，无法安全写入输出")
-        if total > 1 or re.search(r"_段[0-9]{4,}$", action):
-            prior = load_payload(meta_dir) or {}
-            prior_identity = (prior.get("params") or {}).get("task_identity")
-            recorded_paths = {
-                os.path.normcase(os.path.abspath(os.path.join(job_dir, old.rel_path)))
-                for old in rows_from_payload(prior) if old.rel_path
-            } if prior and (not prior_identity or prior_identity == self._job_identity) else set()
-            for name in names:
-                target = os.path.join(seg_dir, name)
-                if (os.path.exists(target)
-                        and os.path.normcase(os.path.abspath(target)) not in recorded_paths):
-                    raise RuntimeError(f"段文件名与已有输出冲突：{target}")
+        prior = load_payload(meta_dir) or {}
+        prior_identity = (prior.get("params") or {}).get("task_identity")
+        if prior_identity and prior_identity != self._job_identity:
+            raise RuntimeError(f"该镜头已有同名任务，请更换任务名：{action}")
+        recorded_paths = {
+            os.path.normcase(os.path.abspath(os.path.join(job_dir, old.rel_path)))
+            for old in rows_from_payload(prior) if old.rel_path
+        }
+        for name in names:
+            target = os.path.join(seg_dir, name)
+            if (os.path.exists(target)
+                    and os.path.normcase(os.path.abspath(target)) not in recorded_paths):
+                raise RuntimeError(f"段文件名与已有输出冲突：{target}")
         if s.extract_frames and self.task != "segment":
             os.makedirs(frames_root, exist_ok=True)
             check_writable(frames_root, "抽帧目录")
@@ -1912,7 +1934,11 @@ class JobWorker(QThread):
                 r.clock_start = clock_anchor.osd_text_at(seg.start)
                 r.clock_end = clock_anchor.osd_text_at(seg.end)
 
-            if state.is_seg_done(
+            if seg.idx in skip_filled:
+                r.status = "failed"
+                r.error = "区间与已确认的缺画面重叠，跳过切分和抽帧"
+                self.log_signal.emit("warn", f"段 {seg.idx:04d}：{r.error}")
+            elif state.is_seg_done(
                     seg.idx, out_path, expected_plan_id=plan_id,
                     job_identity=self._job_identity):
                 r.status = "skipped"
@@ -2425,9 +2451,15 @@ class JobWorker(QThread):
         used_pairs: list[tuple[float, float]] = []
         fixed = 0
         self._clock_errors = []
+        join_gaps = read_join_gaps(path)
         for (p0, p1), (sb, sf) in zip(ranges, pairs):
             target_s = day0 + sb
             target_e = day0 + sf
+            if overlaps_filled_gap(join_gaps, p0, p1, (target_s, target_e)):
+                # 保留段编号，交由写盘前的检查标记为跳过。
+                out.append((p0, p1))
+                used_pairs.append((sb, sf))
+                continue
             if target_s < head - 1.0 / fps:
                 landed = 0.0
             else:

@@ -27,14 +27,17 @@ _VERSION = 1
 TIMELINE_AXIS = "master_pts_v1"
 
 
-def _path(bak: bool = False) -> str:
+def _path(bak: bool = False, *, batch_dir: str = "") -> str:
+    if batch_dir:
+        return os.path.join(batch_dir, "_记录", "任务快照.bak" if bak else "任务快照.json")
     return os.path.join(config_dir(), _BAK if bak else _NAME)
 
 
 def save_session_snapshot(jobs: list[dict], marks: dict,
                           files: list[str], clean: bool = False,
                           manual: bool = False,
-                          context: dict | None = None) -> tuple[bool, str]:
+                          context: dict | None = None, *,
+                          batch_dir: str = "") -> tuple[bool, str]:
     """原子写入任务快照。jobs/marks/files 由主窗口整理好传入。
 
     clean=True 表示正常退出：下次启动不再恢复（任务列表从空开始）；
@@ -53,16 +56,17 @@ def save_session_snapshot(jobs: list[dict], marks: dict,
     }
     if isinstance(context, dict):
         data.update(context)
-    tmp = _path() + ".tmp"
+    path = _path(batch_dir=batch_dir)
+    tmp = path + ".tmp"
     try:
-        os.makedirs(config_dir(), exist_ok=True)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, _path())
+        os.replace(tmp, path)
         # 新快照落定后同步一份到 .bak：主文件下次写坏时兜底
         # （尽力而为，失败不影响主流程；坏在这一步时 .bak 还是上一版，也安全）
         try:
-            shutil.copy2(_path(), _path(bak=True))
+            shutil.copy2(path, _path(bak=True, batch_dir=batch_dir))
         except OSError:
             pass
         return True, ""
@@ -75,9 +79,9 @@ def save_session_snapshot(jobs: list[dict], marks: dict,
         return False, str(exc)
 
 
-def load_session_snapshot() -> dict | None:
+def load_session_snapshot(*, batch_dir: str = "") -> dict | None:
     """读快照：主文件坏了退 .bak，版本不认也当没有。读不到返回 None。"""
-    for path in (_path(), _path(bak=True)):
+    for path in (_path(batch_dir=batch_dir), _path(bak=True, batch_dir=batch_dir)):
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)

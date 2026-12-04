@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.config import Settings, params_fingerprint    # noqa: E402
 from src.manifest import RunState                      # noqa: E402
+from src.paths import source_set_dir                   # noqa: E402
 from src.worker import JobWorker                       # noqa: E402
 
 
@@ -34,6 +35,16 @@ class OutputIdentityTest(unittest.TestCase):
             batch_dir=self.tmp)
         self.addCleanup(worker.deleteLater)
         return worker
+
+    def test_source_sets_get_separate_output_directories(self) -> None:
+        first = source_set_dir(self.tmp, [self.front, self.back], create=True)
+        self.assertEqual(os.path.basename(first), "第一套")
+        self.assertEqual(source_set_dir(self.tmp, [self.back, self.front]), first)
+        other = os.path.join(self.tmp, "第二组_前.mp4")
+        shutil.copyfile(self.front, other)
+        second = source_set_dir(self.tmp, [other, self.back], create=True)
+        self.assertEqual(os.path.basename(second), "第二套")
+        self.assertEqual(source_set_dir(self.tmp, [self.front, self.back], create=True), first)
 
     def test_same_task_reuses_storage_name_after_restart(self) -> None:
         worker = self._worker()

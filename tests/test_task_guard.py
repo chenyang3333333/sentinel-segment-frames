@@ -11,7 +11,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication                    # noqa: E402
+from PyQt6.QtWidgets import QApplication, QMessageBox        # noqa: E402
 
 from src.config import Settings                            # noqa: E402
 from src.ui.main_window import MainWindow                   # noqa: E402
@@ -55,6 +55,35 @@ class TaskGuardTest(unittest.TestCase):
         self.w.worker = current
         self.w._start_frame_dirs([self.tmp])
         self.assertIs(self.w.worker, current)
+
+    def test_save_and_restore_tasks_for_separate_source_sets(self):
+        first, second = [os.path.join(self.tmp, name) for name in ("前.mp4", "后.mp4")]
+        for path in first, second:
+            with open(path, "wb") as f:
+                f.write(b"fixture")
+        self.w.ed_out.setText(self.tmp)
+        for no, path, name in ((3, first, "靠近"), (7, second, "离开")):
+            self.w.files = [path]
+            self.w._jobs = [{"no": no, "name": name, "master": path,
+                             "ranges": "00:00:01-00:00:02"}]
+            self.assertTrue(self.w.save_current_tasks())
+
+        self.w.files = [first]
+        self.w.mark_in = 1.0
+        with mock.patch.object(QMessageBox, "question",
+                               return_value=QMessageBox.StandardButton.No):
+            self.w.restore_set_tasks()
+        self.assertEqual(self.w._jobs[0]["name"], "离开")
+        with mock.patch.object(QMessageBox, "question",
+                               return_value=QMessageBox.StandardButton.Yes):
+            self.w.restore_set_tasks()
+        job = self.w._jobs[0]
+        self.assertEqual((job["no"], job["name"], job["master"], job["ranges"]),
+                         (3, "靠近", first, "00:00:01-00:00:02"))
+        self.assertIsNone(self.w.mark_in)
+        for label in ("第一套", "第二套"):
+            self.assertTrue(os.path.isfile(
+                os.path.join(self.tmp, label, "_记录", "任务快照.json")))
 
     def test_merge_does_not_start_while_repair_is_running(self):
         self.w._repair_task = object()

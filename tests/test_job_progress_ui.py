@@ -18,6 +18,7 @@ from PyQt6.QtTest import QTest                             # noqa: E402
 from PyQt6.QtWidgets import QApplication                   # noqa: E402
 
 from src.config import Settings, load_settings            # noqa: E402
+from src.planner import Segment                            # noqa: E402
 from src.ui.main_window import MainWindow                 # noqa: E402
 
 
@@ -81,6 +82,19 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertEqual(w.tbl_merge_tasks.horizontalHeaderItem(4).text(), "总进度")
         self.assertEqual(w.tbl_merge_tasks.item(0, 4).text(), "100%")
         self.assertEqual(w.tbl_merge_tasks.item(1, 4).text(), "75%")
+
+    def test_job_row_click_seeks_without_editing_marks_or_starting(self):
+        w = self.w
+        seg = Segment(idx=1, start=3.0, end=4.0, target_start=3.0, frames=30)
+        with mock.patch.multiple(w, cur_path="前.mp4", cur_info=object(),
+                                 cur_segments=[seg], _seg_owner=[1], mark_in=2.0), \
+                mock.patch.object(w, "_display_from_local", return_value=3.5), \
+                mock.patch.object(w, "seek_preview") as seek, \
+                mock.patch.object(w, "start_job_one") as start:
+            w.tbl_jobs.cellClicked.emit(1, 2)
+            seek.assert_called_once_with(3.5, immediate=True)
+            start.assert_not_called()
+            self.assertEqual(w.mark_in, 2.0)
 
     def test_row_and_total_progress_follow_task_processing(self):
         self.w._on_task_started(0, 2)
@@ -174,7 +188,28 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertFalse(running.isEnabled())
         self.assertEqual(completed.text(), "完成")
         self.assertFalse(completed.isEnabled())
-        self.assertIn("#717983", completed.styleSheet())
+        self.assertEqual(completed.styleSheet(), "")
+
+    def test_completed_row_opens_its_own_result_directory(self):
+        w = self.w
+        lens = os.path.join(self.tmp, "前置主镜头")
+        os.mkdir(lens)
+        movie = os.path.join(lens, "任务2.mp4")
+        with open(movie, "wb") as f:
+            f.write(b"fixture")
+        meta = os.path.join(self.tmp, "_记录")
+        os.mkdir(meta)
+        with open(os.path.join(meta, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump({"segments": [{"rel_path": os.path.relpath(movie, self.tmp)}]}, f)
+        w._task_results[1] = "completed"
+        w._task_output_locations[1] = [(self.tmp, meta)]
+        w._sync_job_buttons()
+        button = w.tbl_jobs.cellWidget(1, 6)
+        self.assertEqual(button.text(), "查看")
+        with mock.patch("src.ui.main_window.QDesktopServices.openUrl") as open_url:
+            button.pressed.emit()
+            self.assertEqual(open_url.call_args.args[0].toLocalFile(),
+                             lens.replace("\\", "/"))
 
     def test_failed_task_can_retry_after_run(self):
         w = self.w
@@ -281,6 +316,8 @@ class JobProgressUiTest(unittest.TestCase):
     def test_segment_worker_reports_preplan_and_learns_completed_duration(self):
         w = self.w
         w.files = [w._active_paths[0]]
+        with open(w.files[0], "wb") as media:
+            media.write(b"mock source")
         w.ed_out.setText(self.tmp)
         with mock.patch("src.worker.LandingCache"), \
                 mock.patch("src.ui.main_window.JobWorker.start"):

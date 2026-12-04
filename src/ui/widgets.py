@@ -7,17 +7,50 @@ import time
 import datetime as _dt
 
 from PyQt6.QtCore import (QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt,
-                          QThreadPool, QTimer, QUrl, QRunnable, pyqtSignal)
+                          QThreadPool, QTimer, QUrl, QRunnable, QVariantAnimation, pyqtSignal)
 from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QTransform
 from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QLabel,
-                             QLineEdit, QListWidget, QListWidgetItem, QPushButton,
-                             QSizePolicy, QSlider, QStackedWidget, QStyle, QTableWidget,
+                             QLineEdit, QListWidget, QListWidgetItem, QProgressBar, QPushButton,
+                             QSizePolicy, QSlider, QStackedWidget, QStyle, QStyleOptionProgressBar, QTableWidget,
                              QVBoxLayout, QWidget)
 
 from ..paths import long_path
 from ..preview_frames import FrameWindow, load_frame_window
 from ..preview_proxy import QUALITY_CHOICES, ready as proxy_ready
 from ..timecode import format_tc, format_tc_short, parse_timecode
+
+
+class SmoothProgressBar(QProgressBar):
+    """只过渡进度条填充，数值、文字和完成状态始终使用实际进度。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._paint_value = 0
+        self._fill_animation = QVariantAnimation(self)
+        self._fill_animation.setDuration(120)
+        self._fill_animation.valueChanged.connect(self._update_fill)
+        self.valueChanged.connect(self._set_fill_target)
+
+    def _update_fill(self, value) -> None:
+        self._paint_value = int(value)
+        self.update()
+
+    def _set_fill_target(self, value: int) -> None:
+        self._fill_animation.stop()
+        if not self.isVisible() or value <= self._paint_value:
+            self._update_fill(value)
+        else:
+            self._fill_animation.setStartValue(self._paint_value)
+            self._fill_animation.setEndValue(value)
+            self._fill_animation.start()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        option = QStyleOptionProgressBar()
+        self.initStyleOption(option)
+        option.progress = max(self.minimum(), min(self.maximum(), self._paint_value))
+        painter = QPainter(self)
+        self.style().drawControl(QStyle.ControlElement.CE_ProgressBar, option, painter, self)
+        painter.end()
 
 try:
     import cv2  # type: ignore
@@ -170,6 +203,7 @@ class TimelineWidget(QWidget):
     """
 
     seekRequested = pyqtSignal(float)
+    anomalyRequested = pyqtSignal(str, float)
     markMoved = pyqtSignal(str, float)      # "in"/"out", 视频内秒数（拖动中）
     markReleased = pyqtSignal(str, float)   # 松手时再发一次，用于提交区间
     trackActivated = pyqtSignal(str)        # 双击另一条轨道（传该轨道的 key）
@@ -184,7 +218,7 @@ class TimelineWidget(QWidget):
     JUMP_FORWARD = QColor("#ff6b5a")        # 画面时钟前跳：那段时间的画面不存在
     JUMP_BACKWARD = QColor("#ffb020")       # 画面时钟回退：那段时间的画面会重复
     DEFECT = QColor("#c07bff")              # 码流丢帧：这几帧真的没录上
-    SEL_TINT = "#4a7fb5"                    # 选中片段：四轨统一的一档小亮度
+    SEL_TINT = "#477ed2"                    # 蓝色强调当前片段
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -615,6 +649,16 @@ class TimelineWidget(QWidget):
             except (TypeError, ValueError):
                 continue
             reason = str(ev.get("reason") or "曝光过重，画面时间不可读")
+            if ev.get("join_gap"):
+                filled = bool(ev.get("filled"))
+                marks.append({
+                    "pts": pts, "span": span, "anchor": "start", "width": 1,
+                    "alpha": 150, "dash": False,
+                    "color": QColor("#e44c57" if filled else "#cf9749"),
+                    "text": "", "tip": reason + ("\n分段将跳过该区间" if filled else ""),
+                    "rank": 3e9, "kind": "join_gap" if filled else "jump",
+                })
+                continue
             marks.append({
                 "pts": pts, "span": span, "anchor": "start", "width": 4,
                 "alpha": 72, "dash": True, "color": QColor("#ff4fa3"),
@@ -848,9 +892,9 @@ class TimelineWidget(QWidget):
                 if active:
                     color = QColor("#2c4a6e") if i % 2 == 0 else QColor("#273f5c")
                     if seg.start <= self.playhead < seg.end:
-                        color = QColor("#3a6a99")
+                        color = QColor("#34465b")
                 else:
-                    color = QColor("#31465e") if i % 2 == 0 else QColor("#2a3d52")
+                        color = QColor("#34465b")
                 p.setPen(Qt.PenStyle.NoPen)
                 if chosen:
                     color = QColor(self.SEL_TINT)
@@ -917,7 +961,11 @@ class TimelineWidget(QWidget):
                 right = left + m["width"]
                 if m["span"] > 0:
                     right = max(right, self._x(m["pts"] + m["span"]))
-                if m["kind"] == "jump":
+                if m["kind"] == "join_gap":
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(m["color"])
+                    p.drawRect(QRectF(left, bottom - 4, max(1.0, right - left), 3))
+                elif m["kind"] == "jump":
                     # 色带只在本轨内画（上下各缩 2px）：四路同一处跳变时，四条带子
                     # 各自独立，不会被看成一整条贯穿全屏的长竖线
                     multi = len(self.tracks) > 1
@@ -1195,6 +1243,16 @@ class TimelineWidget(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return
 
+        if row is not None and x >= self._left() and self._hit(x) is None:
+            track = self.tracks[row]
+            mark = self._mark_at(x, track)
+            if mark is not None and (mark["kind"] != "join_gap"
+                                     or y >= self._rows()[row][1] - 9):
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
+                self.anomalyRequested.emit(track.key, mark["pts"])
+                event.accept()
+                return
+
         if len(self.tracks) > 1 and row is not None and row != self.active:
             # 单点不切换：四条轨道上下紧挨着，一下点偏就把播放器换走了。
             # 改成双击才切（见 mouseDoubleClickEvent），第一次点偏时给一句提示。
@@ -1291,7 +1349,7 @@ class TimelineWidget(QWidget):
         mark = self._mark_at(x, track) if self._hit(x) is None else None
         if mark is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            tip = mark["tip"]
+            tip = mark["tip"] + "\n点击定位到异常前"
             if len(self.tracks) > 1:
                 tip = f"【{track.label}】\n{tip}"
             self._set_tip(tip)
@@ -1642,12 +1700,12 @@ class VideoPlayer(QWidget):
         bar.setContentsMargins(0, 0, 0, 0)
         bar.setSpacing(6)
         self.btn_back = QPushButton("◀ 5s")
-        self.btn_back.setFixedSize(58, 28)
+        self.btn_back.setFixedSize(58, 30)
         self.btn_play = QPushButton("▶ 播放")
-        self.btn_play.setFixedSize(76, 28)
+        self.btn_play.setFixedSize(76, 30)
         self.btn_play.setObjectName("primary")
         self.btn_fwd = QPushButton("5s ▶")
-        self.btn_fwd.setFixedSize(58, 28)
+        self.btn_fwd.setFixedSize(58, 30)
         self.slider = MarkSlider()
         self.slider.setRange(0, 0)
         self.lbl_time = QLabel("00:00:00 / 00:00:00")

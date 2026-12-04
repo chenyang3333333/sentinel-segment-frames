@@ -5,11 +5,15 @@ APP_DIR 在源码模式指向项目根目录，在 PyInstaller 打包后指向 e
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 import sys
+from pathlib import Path
 
 APP_NAME = "哨兵分段抽帧"
-TOOL_VERSION = "1.0.42"
+TOOL_VERSION = "1.0.44"
 
 _ALLOWED: set[str] = set()
 
@@ -46,6 +50,46 @@ def logs_dir() -> str:
 
 def output_root() -> str:
     return _ensure(os.path.join(app_dir(), "output"))
+
+
+def source_set_dir(root: str, files: list[str], *, create: bool = False) -> str:
+    """按素材组合找到对应的「第几套」目录，必要时分配新目录。"""
+    if not files:
+        return root
+    signatures = []
+    for path in files:
+        info = os.stat(path)
+        signatures.append((os.path.normcase(os.path.realpath(path)),
+                           info.st_size, info.st_mtime_ns))
+    payload = json.dumps(sorted(set(signatures)), ensure_ascii=True)
+    identity = hashlib.sha256(payload.encode("ascii")).hexdigest()
+    parent = Path(root)
+    if create:
+        parent.mkdir(parents=True, exist_ok=True)
+    if not parent.is_dir():
+        return root
+    marker = ".source-set"
+    for folder in parent.iterdir():
+        if not re.fullmatch(r"第[一二三四五六七八九十0-9]+套", folder.name):
+            continue
+        try:
+            if (folder / marker).read_text(encoding="ascii").strip() == identity:
+                return str(folder)
+        except (OSError, UnicodeError):
+            continue
+    if not create:
+        return root
+    number = 1
+    while True:
+        label = "一二三四五六七八九十"[number - 1] if number <= 10 else str(number)
+        folder = parent / f"第{label}套"
+        try:
+            folder.mkdir()
+        except FileExistsError:
+            number += 1
+            continue
+        (folder / marker).write_text(identity, encoding="ascii")
+        return str(folder)
 
 
 def allow_run(name: str) -> bool:

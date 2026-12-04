@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 打包配置：onedir 模式，内置 ffmpeg 全套运行库与 OCR 模型。
+"""PyInstaller 打包配置：同时生成目录版和单文件版，内置 FFmpeg 与 OCR 模型。
 
 仅打包客户端（双击开窗，console=False），无命令行入口。
 """
@@ -85,4 +85,18 @@ coll = COLLECT(
     strip=False,
     upx=False,
     name="哨兵分段抽帧",
+)
+
+onefile = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="哨兵分段抽帧_单文件",
+    debug=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
 )

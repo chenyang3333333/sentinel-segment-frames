@@ -14,6 +14,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication                      # noqa: E402
+from PyQt6.QtCore import QPoint, Qt                           # noqa: E402
+from PyQt6.QtTest import QTest                                # noqa: E402
 
 from src.planner import Segment                               # noqa: E402
 from src.ui.widgets import TimelineTrack, TimelineWidget      # noqa: E402
@@ -105,6 +107,28 @@ class TrackMarkPaintTest(unittest.TestCase):
             self.assertGreaterEqual(b0 - a1, 5,
                                     f"轨道之间只隔 {b0 - a1}px，标记会看成一条长竖线")
         self.assertLessEqual(rows[-1][1], w.height() - 1)
+
+    def test_confirmed_merge_gap_is_a_thin_bounded_red_line(self):
+        w = TimelineWidget()
+        track = TimelineTrack(key="front", label="前", duration=10.0)
+        track.clock_errors = [{"start": 2.0, "end": 4.0, "join_gap": True,
+                               "filled": True, "reason": "已确认缺画面"}]
+        w.set_tracks([track])
+        w.resize(1000, w.minimumHeight())
+        w.show()
+        self.app.processEvents()
+        hits = self._scan(w, lambda r, g, b: r == 228 and g == 76 and b == 87)
+        self.assertTrue(hits)
+        self.assertLessEqual(len({y for _, y in hits}), 3)
+        self.assertGreaterEqual(min(x for x, _ in hits), w._x(2.0))
+        self.assertLessEqual(max(x for x, _ in hits), w._x(4.0))
+        tip = w._mark_at(w._x(3.0), track)["tip"]
+        self.assertIn("分段将跳过", tip)
+        events = []
+        w.anomalyRequested.connect(lambda key, start: events.append((key, start)))
+        QTest.mouseClick(w, Qt.MouseButton.LeftButton,
+                         pos=QPoint(w._x(3.0), w._rows()[0][1] - 3))
+        self.assertEqual(events, [("front", 2.0)])
 
     def test_each_master_track_shows_its_own_task_badge(self):
         w = TimelineWidget()
