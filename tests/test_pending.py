@@ -81,31 +81,17 @@ class PendingShortTest(unittest.TestCase):
             folder = self.worker._write_pending_short(
                 0, self.source, info, self.ctx, exc, self.worker.settings)
 
-        self.assertEqual(folder, os.path.join(
-            self.tmp, "_记录_待调整", "前置左对应_待调整", "靠近_待调整"))
+        self.assertEqual(folder, self.ctx["meta"])
+        marker = os.path.join(folder, f"段{exc.segment_index:04d}_待调整.json")
         self.assertEqual(issues, [(self.source, exc.segment_index, exc.reason,
-                                   folder, True, exc.segment.start)])
-        self.assertEqual(find_descriptors(self.tmp), [folder])
-        self.assertIn(folder, manifest_dirs(self.tmp))
-        with open(os.path.join(folder, "待调整.json"), encoding="utf-8") as f:
+                                   marker, True, exc.segment.start)])
+        self.assertEqual(find_descriptors(self.tmp), [marker])
+        with open(marker, encoding="utf-8") as f:
             data = json.load(f)
-        self.assertEqual(data["required_frames"], 300)
-        self.assertEqual(data["available_frames"], 270)
-        self.assertEqual(data["missing_frames"], 30)
-        video = os.path.normpath(os.path.join(folder, data["pending_file"]))
-        self.assertEqual(video, os.path.join(
-            self.tmp, "前_待调整", "前置左对应_待调整", "靠近_待调整.mp4"))
-        self.assertTrue(os.path.isfile(video))
+        self.assertEqual((data["required_frames"], data["available_frames"]), (300, 270))
+        self.assertTrue(os.path.isfile(data["formal_file"]))
         self.assertTrue(os.path.isdir(os.path.join(folder, data["pending_images"])))
-        self.assertEqual(
-            os.path.normpath(os.path.join(folder, data["pending_images"])),
-            os.path.join(self.tmp, "前_待调整", "前置左对应_待调整", "靠近_待调整"))
-        self.assertTrue(os.path.isfile(
-            os.path.join(folder, data["pending_manifest"])))
-        self.assertTrue(os.path.isfile(
-            os.path.join(folder, "清单", "_index_seg0001.csv")) or
-            os.path.isfile(os.path.join(folder, data["pending_images"], "_index.csv")))
-        self.assertFalse(os.path.isfile(data["formal_file"]))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "_记录_待调整")))
 
     def test_repaired_file_is_verified_and_promoted(self):
         folder = os.path.join(self.tmp, DIR_PENDING, "靠近", "03_前置左对应")
@@ -190,42 +176,24 @@ class PendingShortTest(unittest.TestCase):
         folder = self.worker._write_frame_pending(
             self.source, row, seg, 300, self.ctx["meta"],
             frames, self.tmp)
-        with open(os.path.join(folder, "待调整.json"), encoding="utf-8") as f:
+        marker = os.path.join(folder, "段0002_待调整.json")
+        with open(marker, encoding="utf-8") as f:
             data = json.load(f)
         self.assertEqual(data["kind"], "frame_extract")
-        self.assertEqual(data["expected_images"], 300)
-        self.assertEqual(data["actual_images"], 287)
-        self.assertEqual(data["task_no"], 3)
-        self.assertEqual(data["task_name"], "靠近")
-        self.assertEqual(data["camera"], "前置左对应")
+        self.assertEqual((data["expected_images"], data["actual_images"]), (300, 287))
         self.assertEqual(data["status"], "needs_adjustment")
-        video = os.path.normpath(os.path.join(folder, data["pending_file"]))
-        self.assertEqual(video, os.path.join(
-            self.tmp, "前_待调整", "前置左对应_待调整", "靠近_待调整.mp4"))
-        self.assertTrue(os.path.isfile(video))
-        self.assertEqual(
-            os.path.normpath(os.path.join(folder, data["pending_images"])),
-            os.path.join(self.tmp, "前_待调整", "前置左对应_待调整", "靠近_待调整"))
-        self.assertFalse(os.path.isfile(formal_video))
-        self.assertTrue(os.path.isfile(os.path.join(
-            folder, data["pending_images"], "靠近_前置左对应_0001.jpg")))
-        self.assertTrue(os.path.isfile(os.path.join(
-            folder, data["pending_manifest"])))
-
+        self.assertTrue(os.path.isfile(formal_video))
+        self.assertTrue(os.path.isfile(os.path.join(frames, "靠近_前置左对应_0001.jpg")))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "前_待调整")))
         self.assertEqual(mark_frame_fixed(self.tmp, self.ctx["meta"], [2]), 1)
-        with open(os.path.join(folder, "待调整.json"), encoding="utf-8") as f:
+        with open(marker, encoding="utf-8") as f:
             self.assertEqual(json.load(f)["status"], "resolved")
-
         legacy = os.path.join(self.tmp, DIR_PENDING, "旧版")
         os.makedirs(legacy)
         result = archive_pending(self.tmp)
-        self.assertEqual(result["moved"], 4)
-        self.assertTrue(os.path.isfile(os.path.join(
-            result["archive"], "前_待调整", "前置左对应_待调整", "靠近_待调整.mp4")))
-        self.assertTrue(os.path.isdir(os.path.join(result["archive"], DIR_PENDING, "旧版")))
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "前_待调整")))
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "_记录_待调整")))
-        self.assertTrue(os.path.isdir(self.ctx["video"]))
+        self.assertTrue(result["ok"])
+        self.assertTrue(os.path.isfile(formal_video))
+        self.assertTrue(os.path.isfile(marker))
 
     def test_pending_counts_match_only_the_requested_manifest(self):
         wanted = os.path.join(self.tmp, "_记录", "镜头A", "任务")

@@ -484,6 +484,13 @@ class TestScanJumps(unittest.TestCase):
         self.assertFalse([j for j in jumps if j[2]], jumps)   # 无突变
         self.assertTrue(all(s[3] for s in samples), samples)
 
+    def test_small_jump_before_large_jump_in_same_sample_interval(self):
+        jumps, _ = self._scan(180.0, [(45.0, 6), (80.0, 62)], 2)
+        positions = [item[0] for item in jumps if item[2]]
+        self.assertEqual(len(positions), 2, jumps)
+        self.assertAlmostEqual(positions[0], 45.0, delta=0.2)
+        self.assertAlmostEqual(positions[1], 80.0, delta=0.2)
+
     def test_long_scan_reuses_sequential_keyframe_batch(self):
         """长片采样一次顺序读取关键帧，不再为每个采样点随机 seek。"""
         base = ClockAnchor(ok=True, offset=DAY0)

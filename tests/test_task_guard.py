@@ -50,6 +50,24 @@ class TaskGuardTest(unittest.TestCase):
         self.w._start_task("both")
         self.assertIsNone(self.w.worker)
 
+    def test_remove_outputs_only_preserves_job(self):
+        from pathlib import Path
+
+        w = self.w
+        w._jobs = [{"no": 1, "name": "测试"}]
+        output = Path(self.tmp, "clip.mp4")
+        output.touch()
+        with mock.patch("src.ui.main_window.QMessageBox.question",
+                        return_value=QMessageBox.StandardButton.No), \
+                mock.patch("src.ui.main_window.collect_task_outputs",
+                           return_value=([output], [])), \
+                mock.patch("src.ui.main_window.QFile.moveToTrash",
+                           return_value=(True, "")) as trash, \
+                mock.patch.object(w, "_sync_jobs"), mock.patch.object(w, "_select_job"):
+            self.assertFalse(w._confirm_remove_jobs([0], "测试删除"))
+        trash.assert_called_once_with(str(output))
+        self.assertEqual(len(w._jobs), 1)
+
     def test_frames_do_not_start_while_segment_is_running(self):
         current = object()
         self.w.worker = current

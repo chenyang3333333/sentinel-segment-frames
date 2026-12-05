@@ -33,7 +33,7 @@ from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_META, DIR_PENDING, DIR_RECORD,
                        task_identity, task_segment_name, task_storage_name,
                        update_frames, update_row_from_file, write_manifest)
 from .paths import logs_dir  # noqa: F401  (保留给日志路径扩展)
-from .pending import frame_retry_records, mark_frame_fixed, read_descriptor
+from .pending import descriptor_base, frame_retry_records, mark_frame_fixed, read_descriptor, resolve_in_place
 from .planner import (PlanStats, Segment, parse_ranges, plan, plan_ranges,
                       resolve_targets)
 from .preflight import PreflightError, check_writable, free_gb
@@ -1235,10 +1235,15 @@ class JobWorker(QThread):
             source_video = formal_path
             if retry is not None and not os.path.isfile(source_video):
                 folder, data = retry
-                candidate = os.path.abspath(os.path.join(folder, str(data.get("pending_file") or "")))
+                candidate = os.path.abspath(os.path.join(descriptor_base(folder), str(data.get("pending_file") or "")))
                 if (os.path.normcase(os.path.commonpath((candidate, source_root)))
                         == os.path.normcase(source_root) and os.path.isfile(candidate)):
                     source_video = candidate
+            if retry and retry[1].get("kind") != "frame_extract":
+                r.status = "failed"
+                r.error = str(retry[1].get("reason") or "请重新分段并验收")
+                self.seg_progress.emit(row, i, len(selected))
+                continue
             if seg is None:
                 r.status = "failed"
                 r.error = "清单里缺少对应段落"
@@ -1335,19 +1340,6 @@ class JobWorker(QThread):
         """段名直接使用任务名；名称冲突由用户自行避免。"""
         return build_seg_name(action, None, ext)
 
-    @staticmethod
-    def _pending_path(root: str, path: str, *, is_file: bool = False) -> str:
-        """输出根之下的各级目录加待调整后缀，保留正常的成品文件名。"""
-        relative = os.path.relpath(path, root)
-        parts = relative.split(os.sep)
-        if parts[0] in (os.curdir, os.pardir):
-            raise ValueError(f"待调整路径必须在输出根内：{path}")
-        if is_file:
-            parts[:-1] = [part + DIR_PENDING for part in parts[:-1]]
-        else:
-            parts = [part + DIR_PENDING for part in parts]
-        return os.path.join(root, *parts)
-
     def _range_label(self, text: str) -> str:
         """把时间段文本变成显示用的内置时间标签，如 18:03:30 → 18:03:40。"""
         try:
@@ -1427,25 +1419,21 @@ class JobWorker(QThread):
         action = self._storage_name or self._task_name or "任务"
         camera = camera_short(path)
         root = ctx["task"]
-        folder = self._pending_path(root, ctx["meta"])
-        image_dir = self._pending_path(
-            root, ctx.get("image") or os.path.join(ctx["video"], action))
-        if total > 1:
-            segment_folder = f"段{exc.segment_index:04d}{DIR_PENDING}"
-            folder = os.path.join(folder, segment_folder)
-        meta_dir = folder
+        folder = meta_dir = ctx["meta"]
+        image_dir = ctx.get("image") or os.path.join(ctx["video"], action)
+        descriptor = os.path.join(folder, f"段{exc.segment_index:04d}_待调整.json")
         logs = os.path.join(meta_dir, "logs")
         os.makedirs(logs, exist_ok=True)
 
         ext = container_for(path, s.container_mode)
         formal_name = task_segment_name(action, ext, exc.segment_index, total)
         formal_path = os.path.join(ctx["video"], formal_name)
-        target = self._pending_path(root, formal_path, is_file=True)
+        target = formal_path
         pending_rel = os.path.relpath(target, folder)
         cut_ok = True
         cut_error = ""
         pending_row = None
-        if exc.segment is not None:
+        if exc.segment is not None and not os.path.exists(target):
             os.makedirs(os.path.dirname(target), exist_ok=True)
             rc, err = run_segment(
                 info, exc.segment, target, ext, s, absolute_ts=True,
@@ -1498,17 +1486,10 @@ class JobWorker(QThread):
                 pending_row.status = "failed"
                 pending_row.error = (
                     f"{exc.reason}；完整流程已生成，待人工挑选回迁")
-                stats = PlanStats(mode="encode", policy="frame", targets=1)
-                write_manifest(
-                    meta_dir, [pending_row], {**asdict(s), "task_identity": self._job_identity}, info.to_dict(),
-                    stats, {}, root=ctx["task"])
-                if total == 1:
-                    self._write_frames_index_all(image_dir, meta_dir, [pending_row])
-                self._write_range_report(meta_dir, [pending_row], path, info, s)
-
         data = {
             "version": 1,
             "status": "needs_adjustment",
+            "in_place": True,
             "root": ctx["task"],
             "source": path,
             "master": self._master.get("path", "") if self._master else "",
@@ -1553,9 +1534,9 @@ class JobWorker(QThread):
             "images_actual": pending_row.frames_extracted
             if pending_row is not None else 0,
         }
-        with open(os.path.join(folder, "待调整.json"), "w", encoding="utf-8") as f:
+        with open(descriptor, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        with open(os.path.join(folder, "_index.csv"), "w",
+        with open(os.path.join(folder, f"段{exc.segment_index:04d}_待调整.csv"), "w",
                   encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
             w.writerow(["段号", "主镜头画面起", "主镜头画面止", "要求帧数",
@@ -1566,9 +1547,9 @@ class JobWorker(QThread):
                 data["missing_frames"], pending_rel, data["formal_file"],
                 exc.reason,
             ])
-        with open(os.path.join(folder, "说明.txt"), "w", encoding="utf-8") as f:
+        with open(os.path.join(folder, f"段{exc.segment_index:04d}_待调整.txt"), "w", encoding="utf-8") as f:
             f.write(
-                "该镜头时长不足，未进入正式输出；待调整目录内已完整执行"
+                "该镜头时长不足，未进入正式输出；原目录中已执行"
                 "切段、抽帧、清单与报表流程。\n"
                 f"主镜头时间：{data['master_clock_start']} → "
                 f"{data['master_clock_end']}\n"
@@ -1577,11 +1558,11 @@ class JobWorker(QThread):
                 f"视频：{pending_rel}\n"
                 f"图片：{data['pending_images']}\\（{data['images_actual']} 张，"
                 f"按可用段预计 {data['images_expected']} 张）\n"
-                "请在待调整目录中检查并挑选，合格后放回正式目录或重新处理该任务。\n")
+                "请在原目录核对后复验或重新处理该任务。\n")
 
         msg = f"时长不足，已放待调整：{folder}"
         start = exc.segment.start if exc.segment is not None else exc.start_pts
-        self.segment_issue.emit(path, exc.segment_index, exc.reason, folder, True, start)
+        self.segment_issue.emit(path, exc.segment_index, exc.reason, descriptor, True, start)
         if notify:
             self.file_done.emit(row, False, msg)
         self.log_signal.emit("error", f"{os.path.basename(path)}：{exc.reason}")
@@ -1595,70 +1576,21 @@ class JobWorker(QThread):
         """把抽帧或输出验收异常的产物移到带待调整标记的目录分支。"""
         action = self._storage_name or self._task_name or "任务"
         cam = self._cam_tag or camera_short(path)
-        folder = self._pending_path(root, meta_dir)
-        image_dir = self._pending_path(root, frames_root)
-        if total > 1:
-            segment_folder = f"段{r.seg_index:04d}{DIR_PENDING}"
-            folder = os.path.join(folder, segment_folder)
-        pending_meta = folder
-        os.makedirs(pending_meta, exist_ok=True)
+        folder = meta_dir
+        image_dir = frames_root
+        descriptor = os.path.join(folder, f"段{r.seg_index:04d}_待调整.json")
+        os.makedirs(folder, exist_ok=True)
         reason = r.error or "抽帧失败或数量不符合预期"
         formal_video = os.path.join(root, r.rel_path) if r.rel_path else ""
-        pending_video = ""
-        if formal_video and os.path.isfile(formal_video):
-            pending_video = self._pending_path(root, formal_video, is_file=True)
-            os.makedirs(os.path.dirname(pending_video), exist_ok=True)
-            os.replace(formal_video, pending_video)
-
-        moved_images = []
-        renamed_images = {}
-        for name in self._index_names(meta_dir, frames_root, r.seg_index):
-            if os.path.basename(name) != name:
-                continue
-            source = os.path.join(frames_root, name)
-            if not os.path.isfile(source):
-                continue
-            target_name = f"段{r.seg_index:04d}_{name}" if total > 1 else name
-            os.makedirs(image_dir, exist_ok=True)
-            os.replace(source, os.path.join(image_dir, target_name))
-            moved_images.append(target_name)
-            renamed_images[name] = target_name
-        for name in (f"_index_seg{r.seg_index:04d}.csv",
-                     f"_failures_seg{r.seg_index:04d}.csv"):
-            source = os.path.join(meta_dir, name)
-            if os.path.isfile(source):
-                target = os.path.join(pending_meta, name)
-                if total > 1 and name.startswith("_index") and renamed_images:
-                    with open(source, encoding="utf-8-sig", newline="") as f:
-                        index = list(csv.reader(f))
-                    if index and "文件名" in index[0]:
-                        column = index[0].index("文件名")
-                        for entry in index[1:]:
-                            if len(entry) > column:
-                                entry[column] = renamed_images.get(entry[column], entry[column])
-                    with open(target, "w", encoding="utf-8-sig", newline="") as f:
-                        csv.writer(f).writerows(index)
-                    os.unlink(source)
-                else:
-                    shutil.move(source, target)
-
-        payload = payload or load_payload(meta_dir) or {}
-        row_copy = SegmentRow(**asdict(r))
-        if pending_video:
-            row_copy.rel_path = os.path.relpath(pending_video, root)
-        row_copy.frames_dir = os.path.relpath(image_dir, root)
-        stats = PlanStats(mode="encode", policy="frame", targets=1)
-        write_manifest(
-            pending_meta, [row_copy],
-            payload.get("params") or asdict(self.settings),
-            payload.get("media") or {}, stats, {}, root=root)
-        if total == 1:
-            self._write_frames_index_all(image_dir, pending_meta, [row_copy])
-
+        pending_video = formal_video if os.path.isfile(formal_video) else ""
+        moved_images = [name for name in self._index_names(meta_dir, frames_root, r.seg_index)
+                        if os.path.basename(name) == name
+                        and os.path.isfile(os.path.join(frames_root, name))]
         data = {
             "version": 1,
             "kind": "video_verify" if video_error else "frame_extract",
             "status": "needs_adjustment",
+            "in_place": True,
             "root": root,
             "source": path,
             "task_no": int(self._job_meta.get("no") or 1),
@@ -1686,25 +1618,10 @@ class JobWorker(QThread):
             "frames_dir": image_dir,
             "moved_images": moved_images,
         }
-        with open(os.path.join(folder, "待调整.json"), "w", encoding="utf-8") as f:
+        with open(descriptor, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        with open(os.path.join(folder, "_index.csv"), "w",
-                  encoding="utf-8-sig", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["段号", "段帧数", "预期图片数", "实际图片数",
-                        "清单目录", "原因"])
-            w.writerow([r.seg_index, r.frames, want, r.frames_extracted,
-                        meta_dir, reason])
-        with open(os.path.join(folder, "说明.txt"), "w", encoding="utf-8") as f:
-            f.write(
-                "该段同时抽帧未通过，已将正式段、图片和清单移入待调整完整包。\n"
-                f"段 {r.seg_index}：预期 {want} 张，实际 {r.frames_extracted} 张。\n"
-                f"原因：{reason}\n"
-                f"视频：{data['pending_video'] or '未生成'}\n"
-                f"图片：{data['pending_images']}（已移入 {len(moved_images)} 张）\n"
-                "请检查并挑选合格文件后手动放回正式目录。\n")
         self.log_signal.emit("warn", f"段 {r.seg_index:04d} 已加入待调整：{folder}")
-        self.segment_issue.emit(path, r.seg_index, reason, folder, True, seg.start)
+        self.segment_issue.emit(path, r.seg_index, reason, descriptor, True, seg.start)
         return folder
 
     def _process_file(self, row: int, path: str, job_dir: str = "",
@@ -2087,6 +2004,7 @@ class JobWorker(QThread):
         rows.sort(key=lambda item: item.seg_index)
         file_ok = file_ok and not shortages
         write_manifest(meta_dir, rows, params, info_dict, stats, kstats, root=job_dir)
+        resolve_in_place(meta_dir, self._job_identity, rows)
         self._write_range_report(meta_dir, rows, path, info, s)
         self._write_frames_index_all(frames_root, meta_dir, rows)
         self._record_mapping(rows, path)

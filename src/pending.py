@@ -16,6 +16,13 @@ from .report import write_job_report
 DESCRIPTOR = "待调整.json"
 ARCHIVE_DIR = "_待调整归档"
 
+def descriptor_base(location: str) -> str:
+    return os.path.dirname(location) if location.endswith(".json") else location
+
+
+def descriptor_path(location: str) -> str:
+    return location if location.endswith(".json") else os.path.join(location, DESCRIPTOR)
+
 
 def _task_label(data: dict, folder: str) -> str:
     """给待调整项生成稳定、可读的任务标识；同名任务靠编号和清单路径区分。"""
@@ -42,7 +49,7 @@ def _task_label(data: dict, folder: str) -> str:
 
 def find_descriptors(target: str) -> list[str]:
     """target 可以是单个待调整目录，也可以是其上级目录。"""
-    if os.path.isfile(os.path.join(target, DESCRIPTOR)):
+    if os.path.isfile(target) and target.endswith(".json"):
         return [target]
     bases = [target]
     candidate = os.path.join(target, "_待调整")
@@ -56,12 +63,14 @@ def find_descriptors(target: str) -> list[str]:
             dirs[:] = [d for d in dirs if d != ARCHIVE_DIR]
             if DESCRIPTOR in files:
                 found.append(root)
+            found.extend(os.path.join(root, name) for name in files
+                         if name.startswith("段") and name.endswith("_待调整.json"))
     return sorted(set(found))
 
 
 def read_descriptor(folder: str) -> dict:
     try:
-        with open(os.path.join(folder, DESCRIPTOR), encoding="utf-8") as f:
+        with open(descriptor_path(folder), encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -81,7 +90,7 @@ def pending_output_dir(folder: str) -> str:
         value = data.get(key)
         if not isinstance(value, str) or not value:
             continue
-        path = os.path.realpath(os.path.join(folder, value))
+        path = os.path.realpath(os.path.join(descriptor_base(folder), value))
         try:
             if os.path.commonpath((root, path)) != root or path == root:
                 continue
@@ -106,7 +115,7 @@ def frame_retry_records(root: str, meta_dir: str) -> dict[int, tuple[str, dict]]
     out = {}
     for folder in find_descriptors(root):
         data = read_descriptor(folder)
-        if data.get("kind") != "frame_extract" or data.get("status") != "needs_adjustment":
+        if (data.get("kind") != "frame_extract" and not data.get("in_place")) or data.get("status") != "needs_adjustment":
             continue
         formal = data.get("formal_meta")
         if not isinstance(formal, str) or os.path.normcase(os.path.abspath(formal)) != wanted:
@@ -157,7 +166,7 @@ def archive_pending(target: str) -> dict:
                 return {"ok": True, "archive": archive, "moved": len(entries)}
 
     # 清单、视频和图片分别按相对路径归档。
-    folders = find_descriptors(target)
+    folders = [item for item in find_descriptors(target) if not item.endswith(".json")]
     if not folders:
         if moved:
             return {"ok": True, "archive": archive, "moved": moved}
@@ -218,7 +227,7 @@ def pending_counts(target: str, meta_dir: str,
     want_meta = os.path.normcase(os.path.abspath(meta_dir))
     wanted = {int(i) for i in seg_indices} if seg_indices is not None else None
     for folder in find_descriptors(target):
-        path = os.path.join(folder, DESCRIPTOR)
+        path = descriptor_path(folder)
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -250,7 +259,7 @@ def repair_pending(target: str) -> dict:
     repaired = 0
     skipped = 0
     for folder in folders:
-        path = os.path.join(folder, DESCRIPTOR)
+        path = descriptor_path(folder)
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if data.get("status") in ("repaired", "resolved"):
@@ -279,7 +288,7 @@ def repair_pending(target: str) -> dict:
 
 
 def _check_one(folder: str, data: dict) -> str:
-    path = os.path.join(folder, data.get("pending_file") or "")
+    path = os.path.join(descriptor_base(folder), data.get("pending_file") or "")
     if not data.get("pending_file") or not os.path.isfile(path):
         return "待调整视频不存在"
     info = probe_media(path)
@@ -303,7 +312,7 @@ def _check_one(folder: str, data: dict) -> str:
     target = str(data.get("formal_file") or "")
     if not target:
         return "缺少正式目标路径"
-    if os.path.exists(target):
+    if os.path.exists(target) and os.path.normcase(os.path.abspath(target)) != os.path.normcase(os.path.abspath(path)):
         return f"正式目标已存在，不能覆盖：{target}"
     return ""
 
@@ -316,7 +325,7 @@ def mark_frame_fixed(root: str, meta_dir: str, seg_indices: list[int]) -> int:
     wanted = set(int(i) for i in seg_indices)
     fixed = 0
     for folder in find_descriptors(root):
-        path = os.path.join(folder, DESCRIPTOR)
+        path = descriptor_path(folder)
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -335,11 +344,27 @@ def mark_frame_fixed(root: str, meta_dir: str, seg_indices: list[int]) -> int:
     return fixed
 
 
+def resolve_in_place(meta_dir: str, identity: str, rows) -> None:
+    """重跑通过后解除原目录中的段级待调整标记。"""
+    for row in rows:
+        if row.status not in ("done", "skipped"):
+            continue
+        path = os.path.join(meta_dir, f"段{row.seg_index:04d}_待调整.json")
+        data = read_descriptor(path)
+        if data.get("status") != "needs_adjustment" or data.get("task_identity") != identity:
+            continue
+        data["status"] = "resolved"
+        data["resolved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+
+
 def _promote(folder: str, data: dict) -> None:
-    source = os.path.join(folder, data["pending_file"])
+    source = os.path.join(descriptor_base(folder), data["pending_file"])
     target = data["formal_file"]
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    shutil.move(source, target)
+    if os.path.normcase(os.path.abspath(source)) != os.path.normcase(os.path.abspath(target)):
+        shutil.move(source, target)
 
     root = os.path.abspath(data["root"])
     meta = data["formal_meta"]
@@ -397,5 +422,5 @@ def _promote(folder: str, data: dict) -> None:
     data["status"] = "repaired"
     data["repaired_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     data["formal_file"] = target
-    with open(os.path.join(folder, DESCRIPTOR), "w", encoding="utf-8") as f:
+    with open(descriptor_path(folder), "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)

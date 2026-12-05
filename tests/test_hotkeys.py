@@ -20,7 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QEvent, Qt                          # noqa: E402
 from PyQt6.QtGui import QKeyEvent                            # noqa: E402
-from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox, QPushButton  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox, QPushButton, QTableWidgetItem  # noqa: E402
 
 from src.clock import ClockAnchor                            # noqa: E402
 from src.paths import APP_NAME, TOOL_VERSION, config_dir     # noqa: E402
@@ -193,6 +193,19 @@ class TrackAndJumpTest(HotkeyBase):
     def test_ctrl_tab_cycles(self):
         self.press(Qt.Key.Key_Tab, Qt.KeyboardModifier.ControlModifier)
         self.assertEqual(self.calls, ["cam1"])
+
+    def test_digit_also_updates_selected_master(self):
+        self.w.rows["cam2"] = 2
+        self.w.tbl_jobs.setRowCount(1)
+        self.w.tbl_jobs.setItem(0, 0, QTableWidgetItem("01"))
+        self.w.tbl_jobs.blockSignals(True)
+        self.w.tbl_jobs.setCurrentCell(0, 0)
+        self.w.tbl_jobs.selectRow(0)
+        self.w.tbl_jobs.blockSignals(False)
+        with mock.patch.object(self.w, "_task_is_running", return_value=False), \
+                mock.patch.object(self.w, "_apply_master_to_current_job") as apply:
+            self.press(Qt.Key.Key_3)
+        apply.assert_called_once_with("cam2")
 
     def test_digit_beyond_track_count_takes_modulo(self):
         self.press(Qt.Key.Key_4)          # 第 4 路（索引 3）

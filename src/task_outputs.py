@@ -155,7 +155,13 @@ def read_task_output_status(ref, sources: list[str], segment_count: int) -> Task
                 video = None
             if entry.get("status") not in ("done", "skipped") or video is None:
                 reason = str(entry.get("error") or "正式成品不存在或未通过校验")
-                issues[key, index] = (source, index, reason, str(record), False, -1.0)
+                marker = record / f"段{index:04d}_待调整.json"
+                descriptor = _object(marker)
+                pending = (descriptor.get("status") == "needs_adjustment"
+                           and descriptor.get("task_identity") == identity
+                           and _inside(root, marker))
+                issues[key, index] = (
+                    source, index, reason, str(marker if pending else record), pending, -1.0)
                 continue
             count = entry.get("frames_extracted")
             if isinstance(count, int) and count > 0:

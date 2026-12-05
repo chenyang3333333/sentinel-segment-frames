@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
                              QLabel, QLineEdit, QListWidget, QListWidgetItem,
                              QMainWindow, QMenu, QMessageBox,
-                             QPushButton, QScrollBar, QSpinBox, QSplitter,
+                             QPushButton, QScrollArea, QScrollBar, QSpinBox, QSplitter,
                              QStyle, QStyledItemDelegate, QTabWidget, QTableWidget,
                              QTableWidgetItem, QTextEdit, QToolTip,
                              QVBoxLayout, QWidget)
@@ -942,7 +942,7 @@ class MainWindow(QMainWindow):
         if key in digit:
             if self._editing_focus():
                 return False
-            return self._switch_track(digit[key])
+            return self._switch_track(digit[key], set_master=True)
         if key == Qt.Key.Key_Tab:
             # 只在预览区/时间轴上抢 Tab（那里本来也没有需要 Tab 切换的控件）
             fw = QApplication.focusWidget()
@@ -978,18 +978,21 @@ class MainWindow(QMainWindow):
             float(self.timeline.duration or self.cur_info.duration)))
         self.seek_preview(target, immediate=True)
 
-    def _switch_track(self, index: int) -> bool:
-        """按序号切到第几路轨道（0 基）；已有任务的横轴保持不变。"""
+    def _switch_track(self, index: int, *, set_master: bool = False) -> bool:
+        """切换预览。数字键还会更新当前选中任务的主镜头。"""
         tracks = self.timeline.tracks
         if len(tracks) < 2:
             return False
         index %= len(tracks)
-        if index == self.timeline.active:
-            return True
         key = tracks[index].key
         if not key:
             return False
-        self._on_track_clicked(key)
+        if index != self.timeline.active:
+            self._on_track_clicked(key)
+        if (set_master and key in self.rows and not self._task_is_running()
+                and any(index.row() == self.tbl_jobs.currentRow()
+                        for index in self.tbl_jobs.selectedIndexes())):
+            self._apply_master_to_current_job(key)
         return True
 
     def _jump_segment(self, forward: bool) -> bool:
@@ -1834,10 +1837,11 @@ class MainWindow(QMainWindow):
         # -------------------------------------------- 右栏下部：运行日志
         # 抽出的图片直接在输出文件夹里看（原图、可归档），缩略图网格冗余已移除；
         # 释放的整行空间给视频/轨道与日志
-        box_log = QGroupBox("运行日志")
+        box_log = QGroupBox()
         box_log.setProperty("workPanel", True)
         box_log.setObjectName("workspaceLog")
-        ll = QVBoxLayout(box_log)
+        log_body = QWidget()
+        ll = QVBoxLayout(log_body)
         ll.setContentsMargins(8, 6, 8, 8)
         ll.setSpacing(4)
         # 当前文件的小段进度：纯数字百分比，就跟日志放一处，长任务不用去猜跑到几成；
@@ -1873,6 +1877,7 @@ class MainWindow(QMainWindow):
         self.log_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.log_view.customContextMenuRequested.connect(self._log_menu)
         ll.addWidget(self.log_view)
+        self._log_fold = self._fold_panel(box_log, log_body, "运行日志")
         right.addWidget(box_log)
 
         right.setChildrenCollapsible(False)
@@ -1968,7 +1973,7 @@ class MainWindow(QMainWindow):
             "当前选中任务的主镜头定下横轴和画面内置时间（如 18:03:30-18:03:40），"
             "其余镜头各自读自己的画面时间，在各自的视频里找同一段内置时间再切，"
             "因此每段画面上的秒数与主镜头一致；读不到本镜头画面时间时改按主镜头的切点切。\n"
-            "双击时间轴轨道、按 1~4 或 Ctrl+Tab 只切换预览，不改变已有任务的主镜头；"
+            "按 1~4 切换预览并更新当前选中任务的主镜头。双击轨道或按 Ctrl+Tab 只切换预览；"
             "新建任务时使用当前预览轨道作为主镜头。")
         self._refresh_master_combo()
         # 换主镜头后编号与「主」字标要立刻换到那一路，别等下次重排
@@ -2006,7 +2011,8 @@ class MainWindow(QMainWindow):
             "或重命名表 C 列的新文件名），弹窗里为每条任务单独选择名称。\n"
             "允许任务 1 和任务 2 选用同一个名称；确定后一次性写回。\n"
             "名称就是输出文件夹名：输出根\\<名称>\\视频|图片|清单\\<镜头>")
-        self.btn_pick_names.clicked.connect(self.pick_task_names)
+        self.btn_pick_names.setToolTip("统一选择天气和场景，再逐条选择动作。")
+        self.btn_pick_names.clicked.connect(self.pick_structured_task_names)
         self.btn_export_tasks = QPushButton("导出表格")
         self.btn_export_tasks.setToolTip(
             "把任务列表导出成 Excel（存档、核对用）：每行一条任务，带固定编号。\n"
@@ -2082,12 +2088,12 @@ class MainWindow(QMainWindow):
         self.task_summary.hide()
         bv.addWidget(self.task_summary)
 
-        outbox = QGroupBox("切段输出")
+        outbox = QGroupBox()
         outbox.setProperty("workPanel", True)
-        outv = QVBoxLayout(outbox)
-        outv.setContentsMargins(8, 6, 8, 6)
-        outv.addWidget(self._tab_output())
-        outbox.setMaximumHeight(330)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self._tab_output())
+        self._output_fold = self._fold_panel(outbox, scroll, "切段输出", 330)
 
         section = QSplitter(Qt.Orientation.Vertical)
         section.setChildrenCollapsible(False)
@@ -2099,6 +2105,33 @@ class MainWindow(QMainWindow):
         g.addWidget(section, 1)
 
         return w
+
+    @staticmethod
+    def _fold_panel(box, body, title, expanded_height=16777215):
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(6, 4, 6, 6)
+        layout.setSpacing(3)
+        toggle = QPushButton(title)
+        toggle.setCheckable(True)
+        layout.addWidget(toggle)
+        layout.addWidget(body, 1)
+
+        def show_content(expanded):
+            body.setVisible(expanded)
+            toggle.setText(title + (" ▾" if expanded else " ▸"))
+            box.setMaximumHeight(expanded_height if expanded else toggle.sizeHint().height() + 14)
+
+        toggle.toggled.connect(show_content)
+        toggle.setChecked(True)
+        return toggle
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        compact = event.size().height() < 820 or event.size().width() < 1250
+        if hasattr(self, "_log_fold") and compact != getattr(self, "_compact_folds", None):
+            self._compact_folds = compact
+            self._output_fold.setChecked(not compact)
+            self._log_fold.setChecked(not compact)
 
     def _tab_frames(self) -> QWidget:
         w = QWidget()
@@ -5751,14 +5784,12 @@ class MainWindow(QMainWindow):
         buttons = QMessageBox.StandardButton
         answer = QMessageBox.question(
             self, title,
-            f"是否同步删除这 {len(rows)} 条任务的输出？\n\n"
-            "是：将对应的视频、抽帧图片、清单、日志和待调整产物移入回收站。\n"
-            "否：只删除任务，保留输出。\n"
+            f"如何处理这 {len(rows)} 条任务及其输出？\n\n"
+            "是：删除任务，将对应输出移入回收站。\n"
+            "否：保留任务，只将对应输出移入回收站。\n"
             "取消：保留任务和输出。",
-            buttons.Yes | buttons.No | buttons.Cancel, buttons.No)
-        if answer == buttons.No:
-            return True
-        if answer != buttons.Yes:
+            buttons.Yes | buttons.No | buttons.Cancel, buttons.Cancel)
+        if answer not in (buttons.Yes, buttons.No):
             return False
 
         refs = []
@@ -5793,6 +5824,11 @@ class MainWindow(QMainWindow):
                     + "\n".join(failures[:8]) + ("\n……" if len(failures) > 8 else ""))
                 return False
         self.log("info", f"任务输出已移入回收站 {removed} 项" if removed else "未找到可确认归属的任务输出")
+        if answer == buttons.No:
+            current = self.tbl_jobs.currentRow()
+            self._sync_jobs()
+            self._select_job(current if current >= 0 else rows[0])
+            return False
         return True
 
     # ------------------------------------------------------ 任务表：改时间 / 批量主镜头 / 复制行
@@ -6131,6 +6167,95 @@ class MainWindow(QMainWindow):
         self.log("ok", f"已逐条命名 {len(real)} 条任务（来源：{sheet}）")
         self.status_label.setText(f"已命名 {len(real)} 条任务")
         return len(real)
+
+    def pick_structured_task_names(self) -> None:
+        if self._task_is_running() or self._pending_job_rows:
+            QMessageBox.information(self, "批量取名", "请等处理结束再改名。")
+            return
+        rows = sorted({index.row() for index in self.tbl_jobs.selectedIndexes()})
+        rows = rows or list(range(len(self._jobs)))
+        if not rows:
+            QMessageBox.information(self, "批量取名", "请先添加任务。")
+            return
+        names = [str(job.get("name") or "").split("_", 2) for job in self._jobs]
+        dlg = QDialog(self)
+        dlg.setWindowTitle("批量取名")
+        dlg.resize(720, 460)
+        layout = QVBoxLayout(dlg)
+        shared = QHBoxLayout()
+        layout.addLayout(shared)
+
+        def editable(values, initial):
+            combo = QComboBox()
+            combo.setEditable(True)
+            combo.addItems(list(dict.fromkeys(values)))
+            combo.setEditText(initial)
+            return combo
+
+        first = names[rows[0]]
+        weather = editable(
+            [n[1] for n in names if len(n) == 3] + ["晴天", "阴天", "雨天"],
+            first[1] if len(first) == 3 else "")
+        scene = editable(
+            [n[2] for n in names if len(n) == 3] + ["室外停车场", "地下停车场"],
+            first[2] if len(first) == 3 else "")
+        for text, combo in (("天气", weather), ("场景", scene)):
+            shared.addWidget(QLabel(text))
+            shared.addWidget(combo, 1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        grid = QGridLayout(body)
+        grid.setColumnStretch(2, 1)
+        grid.setColumnStretch(3, 2)
+        scroll.setWidget(body)
+        layout.addWidget(scroll, 1)
+        choices = [n[0] for n in names if n[0]] + [
+            "靠近", "徘徊", "拉车门", "划车", "拍照", "踹车", "拍打", "倚靠",
+            "贴条卡片", "轮胎放气", "窥视", "拔枪"]
+        edits, previews, result = [], [], []
+        for col, label in enumerate(("编号", "时间段", "动作", "名称预览")):
+            grid.addWidget(QLabel(label), 0, col)
+        for i, row in enumerate(rows, 1):
+            job = self._jobs[row]
+            grid.addWidget(QLabel(f"{self._job_no(job, row + 1):02d}"), i, 0)
+            grid.addWidget(QLabel(str(job.get("label") or job.get("ranges") or "")), i, 1)
+            action = editable(choices, names[row][0])
+            preview = QLabel()
+            preview.setTextFormat(Qt.TextFormat.PlainText)
+            preview.setWordWrap(True)
+            grid.addWidget(action, i, 2)
+            grid.addWidget(preview, i, 3)
+            edits.append(action)
+            previews.append(preview)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        confirm.setText("确认取名")
+        confirm.setAutoDefault(False)
+        confirm.setDefault(False)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+
+        def refresh():
+            result.clear()
+            valid = True
+            for action, preview in zip(edits, previews):
+                parts = [widget.currentText().strip() for widget in (action, weather, scene)]
+                name, error = self._check_job_name("_".join(parts)) if all(parts) else ("", "请填写完整")
+                preview.setText(error or name)
+                valid = valid and not error
+                result.append(name)
+            confirm.setEnabled(valid)
+
+        for combo in [weather, scene, *edits]:
+            combo.editTextChanged.connect(refresh)
+        for i, edit in enumerate(edits[:-1]):
+            edit.lineEdit().returnPressed.connect(lambda i=i: edits[i + 1].lineEdit().setFocus())
+        refresh()
+        if dlg.exec() == QDialog.DialogCode.Accepted and confirm.isEnabled():
+            self._apply_picked_names(rows, result, "动作、天气、场景")
 
     def pick_task_names(self) -> None:
         """从拍摄表批量取名。

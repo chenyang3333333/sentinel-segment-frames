@@ -908,8 +908,8 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
         except Exception:  # noqa: BLE001
             sample_pts, sample_pngs = [], []
 
-    def read_at(t: float):
-        if sample_pngs:
+    def read_at(t: float, *, precise: bool = False):
+        if sample_pngs and not precise:
             best = min(range(len(sample_pts)),
                        key=lambda i: abs(sample_pts[i] - t))
             for idx in (best, best - 1, best + 1):
@@ -927,6 +927,21 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
             if value is not None:
                 return p, value.timestamp()
         return None
+
+    def locate_steps(lo, hi, before, residual, depth=0):
+        found = _bisect_jump(path, reader, lo, hi, before, residual, frame)
+        if not found:
+            return []
+        pos, after = found
+        earlier = []
+        if depth < 3 and pos - lo > 2.0:
+            left = read_at(pos - 1.0, precise=True)
+            if left is not None:
+                lp, ep = left
+                delta = ep - lp - before
+                if lo < lp < pos and abs(delta) >= jump_min:
+                    earlier = locate_steps(lo, lp, before, delta, depth + 1)
+        return [*earlier, (pos, after)]
 
     jumps: list = []
     samples: list = []
@@ -954,7 +969,7 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
         # 突变则中点差异要么还接近 0、要么已经拉满——都能定位出该二分哪半段。
         if (tol <= abs(residual) < jump_min and abs(prev_residual) < tol
                 and p - last_pts > 2.0):
-            mid = read_at((last_pts + p) / 2.0)
+            mid = read_at((last_pts + p) / 2.0, precise=True)
             if mid is not None:
                 mp, mep = mid
                 mres = mep - (off + mp)
@@ -973,14 +988,21 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
                     big = 1
                     residual = ep - (off + p)
         prev_residual = residual
+        search_start = anchor_pts if big else last_pts
         for _attempt in range(3):
             residual = ep - (off + p)
             if abs(residual) < jump_min:
                 break
-            found = _bisect_jump(path, reader, last_pts, p, off, residual, frame)
-            if not found:
+            steps = locate_steps(search_start, p, off, residual)
+            if not steps:
                 break
-            anchor_pts, off = found           # 跳变后第一帧，offset 由该帧精确给出
+            for pos, offset in steps:
+                if big:
+                    jumps.append([round(anchor_pts, 3), round(off, 3), 1, round(pre_off, 3)])
+                pre_off = off
+                anchor_pts, off = pos, offset
+                big = 1
+            search_start = anchor_pts
             big = 1
         if not big and abs(residual) >= 1.1:
             # OSD 只有整秒精度，采样点落在秒中间时天然有 -1~0 秒残差。

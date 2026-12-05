@@ -20,7 +20,7 @@ class OutputOsdVerificationTest(unittest.TestCase):
     def _run(self, start: str, last: str) -> dict:
         info = SimpleNamespace(duration=40.0, fps_float=30.0)
 
-        def fake_probe(_path, _reader, _frame, _duration):
+        def fake_probe(_path, _reader, _frame, _duration, *, nearby=False):
             def probe(pts):
                 value = start if pts == 0.0 else last
                 return pts, dt.datetime.strptime(
@@ -28,7 +28,9 @@ class OutputOsdVerificationTest(unittest.TestCase):
             return probe
 
         with mock.patch("src.verify.probe_media", return_value=info), \
-                mock.patch("src.clock._Ocr", return_value=object()), \
+                mock.patch("src.clock._Ocr", return_value=SimpleNamespace(
+                    read=lambda _: dt.datetime.strptime(f"2026-11-09 {start}", "%Y-%m-%d %H:%M:%S"))), \
+                mock.patch("src.clock.grab_head_frames", return_value=([0.0], [b"first"])), \
                 mock.patch("src.clock._frame_probe", side_effect=fake_probe):
             return verify_output_osd(
                 "segment.mp4", "2026-11-09 17:13:47",
