@@ -1,5 +1,19 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-05 联网更新与预览控件 1.5.1
+
+- 同一次更新下载中遇到断线、超时或部分临时 HTTP 错误时，最多自动重试三次。续传地址从正式 GitHub 附件入口重新请求。服务端返回完整文件时从头写入，返回不匹配的范围时中止。全部字节通过大小和 SHA256 检查后才准备安装。
+- 55 项回归通过。以官方 1.5.0 附件模拟断线，从第 213253282 字节起真实续传，收到 HTTP 206，拼接后的完整 SHA256 与发行记录一致。
+- 单文件 `build/sentinel-release-1.5.1/SentinelSegmentFrames-1.5.1.exe` 自检通过，233063196 字节，SHA256 为 `e5e03a029c76f03b9828656cfaceafc6e6f228f993efb12d9ab12a7236899fa1`。
+- 本机未找到可用的 Authenticode 代码签名证书，本版继续用 Windows HTTPS 证书链和发行包 SHA256 验证。
+
+## 2026-12-05 本地修复包 1.5.0
+
+- Windows 上检查更新和下载统一使用原生证书链验证。证书校验失败时提示检查日期、时间和 Windows 信任证书，仍校验发行附件大小和 SHA256。
+- 预览栏移除前后跳 5 秒按钮，保留 Ctrl + 左右方向键。倍速和画质在窄窗单独显示一行，音量可从「更多」调整。
+- 52 项回归及单文件自检通过。已用实际 GitHub API 验证当前版和从 1.4.9 发现新版，核对下载跳转与 EXE 文件头。当前机器有原程序在运行，手动检查更新通过 Qt 测试入口核对，尚未在报错电脑实测。
+- 本地单文件位于 `build/sentinel-1.5.0-update-fix/哨兵分段抽帧_单文件.exe`，233063021 字节，SHA256 为 `2846961623a6092b652198443438d497e6e61ffc59e549f82ba5775acab16ccf`。GitHub 发行包未更新。
+
 ## 2026-12-05 界面精简 1.5.0
 
 已移除顶部「检查待调整」「待调整归档」「验收输出」三个入口。仍可从分段任务状态和「查看异常」定位问题。已有待调整数据、清单和报告照常留存。可用 `python -B -m unittest tests.test_hotkeys.MiscTest.test_main_workflows_have_separate_entries tests.test_task_guard tests.test_pending tests.test_updater` 复核。

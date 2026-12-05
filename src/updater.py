@@ -6,12 +6,15 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from http.client import IncompleteRead
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .paths import TOOL_VERSION
@@ -19,6 +22,7 @@ from .paths import TOOL_VERSION
 RELEASES = "https://api.github.com/repos/chenyang3333333/sentinel-segment-frames/releases"
 STAGE_PREFIX = ".sentinel-update-"
 MAX_SIZE = 1024 ** 3
+DOWNLOAD_RETRY_DELAYS = (1, 2, 4)
 
 
 @dataclass(frozen=True)
@@ -41,9 +45,22 @@ def can_install() -> bool:
             and Path(sys._MEIPASS).resolve().parent != Path(sys.executable).resolve().parent)
 
 
-def _open(url: str, accept: str):
+def _open(url: str, accept: str, *, offset: int = 0):
     request = Request(url, headers={"Accept": accept, "User-Agent": "SentinelSegmentFrames"})
-    return urlopen(request, timeout=20)
+    if offset:
+        request.add_header("Range", f"bytes={offset}-")
+    context = None
+    if sys.platform == "win32":
+        # 交给 Windows 构建并验证证书链，可获取服务器未附带的中间证书。
+        from truststore import SSLContext
+
+        context = SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        return urlopen(request, timeout=20, context=context)
+    except URLError as exc:
+        if isinstance(exc.reason, ssl.SSLCertVerificationError):
+            raise OSError("无法验证 GitHub 的 HTTPS 证书。请检查这台电脑的日期、时间和 Windows 受信任证书。") from exc
+        raise
 
 
 def _release_notes(latest: dict, current: tuple[int, ...]) -> str:
@@ -107,6 +124,48 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _download_asset(url: str, update: Update, candidate: Path, progress) -> None:
+    with candidate.open("xb") as out:
+        for delay in (*DOWNLOAD_RETRY_DELAYS, None):
+            offset = out.tell()
+            try:
+                with _open(url, "application/octet-stream", offset=offset) as stream:
+                    end = update.size
+                    if stream.status == 200:
+                        # 服务器忽略 Range 时，完整响应必须从文件开头写入。
+                        if offset:
+                            out.seek(0)
+                            out.truncate()
+                    elif stream.status == 206 and offset:
+                        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",
+                                             stream.headers.get("Content-Range", ""))
+                        if not match:
+                            raise RuntimeError("发行附件返回了无效的下载范围。")
+                        start, last, size = map(int, match.groups())
+                        if start != offset or size != update.size or not start <= last < size:
+                            raise RuntimeError("发行附件返回的下载范围与已下载内容不一致。")
+                        end = last + 1
+                    else:
+                        raise RuntimeError("发行附件返回了意外的 HTTP 状态。")
+                    while chunk := stream.read(1024 * 1024):
+                        count = out.tell() + len(chunk)
+                        if count > end:
+                            raise RuntimeError("下载数据超出了发行附件的预期范围。")
+                        out.write(chunk)
+                        progress(count, update.size)
+                if out.tell() == update.size:
+                    return
+                raise ConnectionError("发行附件尚未下载完整。")
+            except (URLError, ConnectionError, TimeoutError, IncompleteRead) as exc:
+                if isinstance(exc, HTTPError):
+                    exc.close()
+                    if exc.code not in {408, 500, 502, 503, 504}:
+                        raise
+                if delay is None:
+                    raise OSError("更新下载未完成，重试后仍未能取回完整文件。请稍后重试。") from exc
+                time.sleep(delay)
+
+
 def download_update(update: Update, target: Path, progress) -> Path:
     stage = Path(tempfile.mkdtemp(prefix=STAGE_PREFIX, dir=target.parent))
     candidate = stage / "candidate.exe"
@@ -120,17 +179,8 @@ def download_update(update: Update, target: Path, progress) -> Path:
                         f"/releases/download/v{update.version}/SentinelSegmentFrames-{update.version}.exe")
         if asset.get("browser_download_url") != expected_url:
             raise RuntimeError("发行附件地址和版本不一致。")
-        digest = hashlib.sha256()
-        count = 0
-        with _open(expected_url, "application/octet-stream") as stream, candidate.open("xb") as out:
-            while chunk := stream.read(1024 * 1024):
-                count += len(chunk)
-                if count > update.size:
-                    raise RuntimeError("下载文件大于发行记录。")
-                out.write(chunk)
-                digest.update(chunk)
-                progress(count, update.size)
-        if count != update.size or digest.hexdigest() != update.digest:
+        _download_asset(expected_url, update, candidate, progress)
+        if candidate.stat().st_size != update.size or _sha256(candidate) != update.digest:
             raise RuntimeError("下载文件的大小或 SHA256 校验失败。")
         shutil.copyfile(target, helper)
         return stage

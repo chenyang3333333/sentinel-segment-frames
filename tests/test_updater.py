@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import ssl
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
+from urllib.error import URLError
 
 from src import updater
 
@@ -16,6 +18,36 @@ class UpdateTest(unittest.TestCase):
     @staticmethod
     def _response(value):
         return io.BytesIO(json.dumps(value).encode())
+
+    @staticmethod
+    def _asset(data, content_range=None):
+        response = io.BytesIO(data)
+        response.status = 200 if content_range is None else 206
+        response.headers = {} if content_range is None else {"Content-Range": content_range}
+        return response
+
+    @unittest.skipUnless(updater.sys.platform == "win32", "需要 Windows 证书验证")
+    def test_update_uses_windows_certificate_verification(self):
+        from truststore import SSLContext
+
+        with patch.object(updater, "urlopen", return_value=io.BytesIO()) as request:
+            updater._open(updater.RELEASES, "application/vnd.github+json").close()
+        context = request.call_args.kwargs["context"]
+        self.assertIsInstance(context, SSLContext)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_resume_sends_http_range(self):
+        with patch.object(updater, "urlopen", return_value=io.BytesIO()) as request:
+            updater._open(updater.RELEASES, "application/octet-stream", offset=51).close()
+        self.assertEqual(request.call_args.args[0].get_header("Range"), "bytes=51-")
+
+    def test_untrusted_certificate_stops_update_without_retrying(self):
+        error = URLError(ssl.SSLCertVerificationError("unable to get local issuer certificate"))
+        with patch.object(updater, "urlopen", side_effect=error) as request:
+            with self.assertRaisesRegex(OSError, "无法验证 GitHub 的 HTTPS 证书"):
+                updater._open(updater.RELEASES, "application/vnd.github+json")
+        request.assert_called_once()
 
     def test_latest_keeps_notes_and_requires_digest(self):
         asset = {"name": "SentinelSegmentFrames-2.1.0.exe", "size": 3, "id": 8,
@@ -65,7 +97,7 @@ class UpdateTest(unittest.TestCase):
             target = Path(root, "app.exe")
             target.write_bytes(b"old")
             for received in (data, b"bad"):
-                responses = [self._response({"browser_download_url": url}), io.BytesIO(received)]
+                responses = [self._response({"browser_download_url": url}), self._asset(received)]
                 with patch.object(updater, "_open", side_effect=responses):
                     if received == data:
                         stage = updater.download_update(update, target, lambda *_: None)
@@ -76,6 +108,40 @@ class UpdateTest(unittest.TestCase):
                             updater.download_update(update, target, lambda *_: None)
             self.assertEqual(list(Path(root).glob(updater.STAGE_PREFIX + "*")), [stage])
             self.assertEqual(target.read_bytes(), b"old")
+
+    def test_download_resumes_after_disconnect_or_restarts_on_full_response(self):
+        data = b"new"
+        url = ("https://github.com/chenyang3333333/sentinel-segment-frames"
+               "/releases/download/v2.1.0/SentinelSegmentFrames-2.1.0.exe")
+        update = updater.Update("2.1.0", "", len(data), hashlib.sha256(data).hexdigest(), 8)
+        for content_range in ("bytes 1-2/3", None):
+            with self.subTest(content_range=content_range), tempfile.TemporaryDirectory() as root:
+                target = Path(root, "app.exe")
+                target.write_bytes(b"old")
+                interrupted = self._asset(b"")
+                interrupted.read = Mock(side_effect=[b"n", TimeoutError()])
+                rest = self._asset(data[1:] if content_range else data, content_range)
+                responses = [self._response({"browser_download_url": url}), interrupted, rest]
+                with patch.object(updater, "_open", side_effect=responses) as opened, \
+                        patch.object(updater.time, "sleep"):
+                    stage = updater.download_update(update, target, lambda *_: None)
+                self.assertEqual(opened.call_args_list[1:], [
+                    call(url, "application/octet-stream", offset=0),
+                    call(url, "application/octet-stream", offset=1),
+                ])
+                self.assertEqual((stage / "candidate.exe").read_bytes(), data)
+                self.assertEqual(target.read_bytes(), b"old")
+
+    def test_incorrect_range_aborts_without_appending(self):
+        update = updater.Update("2.1.0", "", 3, "a" * 64, 8)
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, "candidate.exe")
+            responses = [self._asset(b"n"), self._asset(b"ew", "bytes 0-1/3")]
+            with patch.object(updater, "_open", side_effect=responses), \
+                    patch.object(updater.time, "sleep"):
+                with self.assertRaisesRegex(RuntimeError, "下载范围与已下载内容不一致"):
+                    updater._download_asset(updater.RELEASES, update, target, lambda *_: None)
+            self.assertEqual(target.read_bytes(), b"n")
 
     def test_install_keeps_previous_or_restores_it_when_startup_fails(self):
         for healthy in (True, False):

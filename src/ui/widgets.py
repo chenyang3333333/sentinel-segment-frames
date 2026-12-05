@@ -1714,16 +1714,12 @@ class VideoPlayer(QWidget):
         grid.setColumnStretch(2, 1)
         bar = QHBoxLayout()
         bar.setSpacing(6)
-        self.btn_back = QPushButton("−5s")
-        self.btn_back.setFixedSize(64, 30)
         self.btn_play = QPushButton("▶")
         self.btn_play.setFixedSize(44, 30)
         self.btn_play.setObjectName("primary")
         self.btn_play.setProperty("previewPlay", True)
         self.btn_play.setAccessibleName("播放")
         self.btn_play.setToolTip("播放（空格）")
-        self.btn_fwd = QPushButton("+5s")
-        self.btn_fwd.setFixedSize(64, 30)
         self.slider = MarkSlider()
         self.slider.setObjectName("previewSeek")
         self.slider.setRange(0, 0)
@@ -1736,15 +1732,17 @@ class VideoPlayer(QWidget):
             self.cmb_speed.addItem(text, val)
         self.cmb_speed.setCurrentIndex(1)
         self.cmb_speed.setFixedWidth(66)
+        self.cmb_speed.setAccessibleName("播放倍速")
         self.cmb_speed.setToolTip(
             "播放倍速。超过 1× 自动静音（音频变调费 CPU，是卡顿源之一）。\n"
-            "倍速仍卡时优先用快进键分段跳着看：长视频每 5 秒一跳，"
+            "倍速仍卡时可用 Ctrl + 左右方向键每次跳 5 秒，"
             "比连续 4× 播放流畅得多。")
         # 预览画质：低画质 = 播一份低分辨率代理，解码压力小很多；切段/抽帧仍用原片
         self.cmb_quality = QComboBox()
         for text, h in QUALITY_CHOICES:
             self.cmb_quality.addItem(text, h)
         self.cmb_quality.setFixedWidth(124)
+        self.cmb_quality.setAccessibleName("预览画质")
         self.cmb_quality.setToolTip(
             "预览画质。选低画质时，程序会在后台按目标高度转一份小文件用来播放，"
             "4K 素材的 seek 与倍速会明显更顺。\n"
@@ -1770,16 +1768,20 @@ class VideoPlayer(QWidget):
         grid.addWidget(self.slider, 0, 0, 1, 3)
         grid.addLayout(bar, 1, 0)
         grid.addWidget(self.lbl_time, 1, 1)
+        self._transport_grid = grid
         self._preview_options = QWidget()
         options = QHBoxLayout(self._preview_options)
         options.setContentsMargins(0, 0, 0, 0)
         options.setSpacing(6)
-        options.addWidget(self.btn_back)
-        options.addWidget(self.btn_fwd)
-        options.addWidget(self.cmb_speed)
+        self._preview_settings = QWidget()
+        settings = QHBoxLayout(self._preview_settings)
+        settings.setContentsMargins(0, 0, 0, 0)
+        settings.setSpacing(6)
+        speed_label = QLabel("倍速")
         quality_label = QLabel("画质")
-        options.addWidget(quality_label)
-        options.addWidget(self.cmb_quality)
+        for control in (speed_label, self.cmb_speed, quality_label, self.cmb_quality):
+            settings.addWidget(control)
+        options.addWidget(self._preview_settings)
         volume_label = QLabel("音量")
         options.addWidget(volume_label)
         options.addWidget(self.sld_vol)
@@ -1789,7 +1791,7 @@ class VideoPlayer(QWidget):
         grid.addLayout(self._preview_bar, 1, 2)
         self._options_button = QPushButton("更多 ▾")
         self._options_button.setObjectName("previewMore")
-        self._options_button.setToolTip("跳转 5 秒、播放倍速、预览画质和音量")
+        self._options_button.setToolTip("调整音量")
         self._options_button.clicked.connect(self._open_preview_options)
         self._options_button.hide()
         self._preview_bar.addWidget(self._options_button)
@@ -1800,7 +1802,7 @@ class VideoPlayer(QWidget):
         # 预览选项需要能移到弹窗，行内尺寸由可用宽度决定。
         self._preview_options.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._secondary_controls = (
-            self.cmb_speed, quality_label, self.cmb_quality, volume_label, self.sld_vol)
+            speed_label, self.cmb_speed, quality_label, self.cmb_quality, volume_label, self.sld_vol)
         for control in self._secondary_controls:
             control.setProperty("previewSecondary", True)
 
@@ -1811,8 +1813,6 @@ class VideoPlayer(QWidget):
         lay.addWidget(transport)
 
         self.btn_play.clicked.connect(self.toggle)
-        self.btn_back.clicked.connect(lambda: self.step(-5.0))
-        self.btn_fwd.clicked.connect(lambda: self.step(5.0))
         self.slider.sliderPressed.connect(self._on_press)
         self.slider.sliderMoved.connect(self._on_move)
         self.slider.sliderReleased.connect(self._on_release)
@@ -1843,16 +1843,27 @@ class VideoPlayer(QWidget):
         super().resizeEvent(event)
         bar = self._preview_bar
         options = self._preview_options
-        required = 2 * options.sizeHint().width() + self.lbl_time.minimumWidth() + 24
+        settings = self._preview_settings
+        options_layout = options.layout()
+        inline_width = options.sizeHint().width()
+        if settings.parentWidget() is not options:
+            inline_width += settings.sizeHint().width() + options_layout.spacing()
+        required = 2 * inline_width + self.lbl_time.minimumWidth() + 24
         compact = event.size().width() < required
         self._options_button.setVisible(compact)
         if compact:
             if options.parentWidget() is not self._options_popup:
+                options_layout.removeWidget(settings)
+                self._transport_grid.addWidget(settings, 2, 0, 1, 3, Qt.AlignmentFlag.AlignRight)
+                settings.show()
                 bar.removeWidget(options)
                 self._options_popup.layout().addWidget(options)
                 options.show()
         elif options.parentWidget() is self._options_popup:
             self._options_popup.hide()
+            self._transport_grid.removeWidget(settings)
+            options_layout.insertWidget(0, settings)
+            settings.show()
             self._options_popup.layout().removeWidget(options)
             bar.insertWidget(bar.indexOf(self._options_button), options)
             options.show()
@@ -2214,8 +2225,7 @@ class VideoPlayer(QWidget):
         self._set_transport_enabled(False)
 
     def _set_transport_enabled(self, enabled: bool) -> None:
-        for w in (self.btn_play, self.btn_back, self.btn_fwd,
-                  self.cmb_speed, self.sld_vol, self.slider):
+        for w in (self.btn_play, self.cmb_speed, self.sld_vol, self.slider):
             w.setEnabled(enabled)
 
     def _on_press(self) -> None:
