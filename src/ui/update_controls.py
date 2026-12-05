@@ -68,7 +68,7 @@ class UpdateControls(QObject):
         elif self.task is not None:
             if manual:
                 self.window.statusBar().showMessage("正在检查或下载更新", 4000)
-        elif self.update:
+        elif self.stage or (self.update and not manual):
             self.show_update()
         else:
             if manual:
@@ -81,6 +81,8 @@ class UpdateControls(QObject):
         if manual:
             self.window.statusBar().clearMessage()
         if update is None:
+            self.update = None
+            self.button.hide()
             if manual:
                 QMessageBox.information(self.window, "检查更新", f"当前版本 {TOOL_VERSION} 已是最新正式版。")
             return

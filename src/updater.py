@@ -46,11 +46,47 @@ def _open(url: str, accept: str):
     return urlopen(request, timeout=20)
 
 
+def _release_notes(latest: dict, current: tuple[int, ...]) -> str:
+    newest = _version(latest["tag_name"])
+    releases = {newest: latest}
+    incomplete = False
+    # 同一系列的相邻补丁版之间没有可显示的版本，省去发行列表请求。
+    if newest[:2] != current[:2] or newest[-1] != current[-1] + 1:
+        page = 1
+        while True:
+            try:
+                with _open(f"{RELEASES}?per_page=30&page={page}",
+                           "application/vnd.github+json") as response:
+                    entries = json.loads(response.read(8 * 1024 * 1024))
+                if not isinstance(entries, list):
+                    raise ValueError("发行列表格式不正确")
+                for entry in entries:
+                    number = _version(entry["tag_name"])
+                    if current < number <= newest and not (entry.get("draft") or entry.get("prerelease")):
+                        releases.setdefault(number, entry)
+            except (OSError, ValueError, KeyError, TypeError):
+                incomplete = True
+                break
+            if len(entries) < 30:
+                break
+            page += 1
+    sections = []
+    for number in sorted(releases, reverse=True):
+        entry = releases[number]
+        title = ".".join(map(str, number))
+        body = (entry.get("body") or "").strip() or "此版本未填写更新说明。"
+        sections.append(f"版本 {title}\n{body}")
+    if incomplete:
+        sections.append("部分历史更新说明暂未获取，稍后可重新检查。")
+    return "\n\n".join(sections)
+
+
 def check_update() -> Update | None:
     with _open(RELEASES + "/latest", "application/vnd.github+json") as response:
         release = json.loads(response.read(2 * 1024 * 1024))
     tag = release["tag_name"]
-    if release.get("draft") or release.get("prerelease") or _version(tag) <= _version(TOOL_VERSION):
+    current = _version(TOOL_VERSION)
+    if release.get("draft") or release.get("prerelease") or _version(tag) <= current:
         return None
     version = tag.removeprefix("v")
     name = f"SentinelSegmentFrames-{version}.exe"
@@ -61,7 +97,7 @@ def check_update() -> Update | None:
         if (asset.get("name") == name and asset.get("state") == "uploaded" and digest
                 and isinstance(size, int) and 0 < size <= MAX_SIZE
                 and isinstance(asset_id, int) and asset_id > 0):
-            return Update(version, release.get("body") or "此版本未填写更新说明。",
+            return Update(version, _release_notes(release, current),
                           size, digest[1].lower(), asset_id)
     raise RuntimeError("新版发行包缺少可校验的单文件 EXE。")
 

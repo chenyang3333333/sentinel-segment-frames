@@ -21,8 +21,10 @@ class UpdateTest(unittest.TestCase):
         asset = {"name": "SentinelSegmentFrames-2.1.0.exe", "size": 3, "id": 8,
                  "digest": "sha256:" + "a" * 64, "state": "uploaded"}
         release = {"tag_name": "v2.1.0", "body": "新版说明", "assets": [asset]}
-        with patch.object(updater, "_open", return_value=self._response(release)):
-            self.assertEqual(updater.check_update().notes, "新版说明")
+        with patch.object(updater, "TOOL_VERSION", "2.0.0"), \
+                patch.object(updater, "_open", side_effect=[self._response(release),
+                                                            self._response([])]):
+            self.assertEqual(updater.check_update().notes, "版本 2.1.0\n新版说明")
         asset["digest"] = None
         with patch.object(updater, "_open", return_value=self._response(release)):
             with self.assertRaisesRegex(RuntimeError, "可校验"):
@@ -30,6 +32,29 @@ class UpdateTest(unittest.TestCase):
         release["prerelease"] = True
         with patch.object(updater, "_open", return_value=self._response(release)):
             self.assertIsNone(updater.check_update())
+
+    def test_history_is_sorted_by_version_and_only_lists_formal_updates(self):
+        latest = {"tag_name": "v1.0.11", "body": "最新"}
+        first = [
+            {"tag_name": "v1.0.9", "body": "旧更新"},
+            {"tag_name": "v1.0.10", "body": ""},
+            {"tag_name": "v1.0.8", "body": "客户端已安装"},
+            {"tag_name": "v1.0.99", "body": "超出最新版"},
+            {"tag_name": "v1.0.10-rc.1", "body": "候选版本", "prerelease": True},
+        ] + [{"tag_name": "v1.0.1"}] * 25
+        second = [{"tag_name": "v1.0.9", "body": "重复"},
+                  {"tag_name": "v1.0.10", "draft": True, "body": "草稿"}]
+        with patch.object(updater, "_open", side_effect=[self._response(first), self._response(second)]) as request:
+            notes = updater._release_notes(latest, (1, 0, 8))
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(notes, "版本 1.0.11\n最新\n\n版本 1.0.10\n此版本未填写更新说明。\n\n版本 1.0.9\n旧更新")
+
+    def test_history_failure_retains_latest_notes_and_reports_incomplete(self):
+        latest = {"tag_name": "v1.0.11", "body": "最新"}
+        with patch.object(updater, "_open", side_effect=OSError):
+            notes = updater._release_notes(latest, (1, 0, 8))
+        self.assertIn("版本 1.0.11\n最新", notes)
+        self.assertIn("部分历史更新说明暂未获取", notes)
 
     def test_download_verifies_size_and_sha256_before_staging(self):
         data = b"new"
