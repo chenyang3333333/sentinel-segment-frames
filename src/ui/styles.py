@@ -349,10 +349,6 @@ QTextEdit#taskIssueReason {
     padding: 8px;
     font-family: "Microsoft YaHei UI", "Segoe UI";
 }
-QPushButton#previewMore { background: #27313d; border-color: #354353; }
-QPushButton#previewMore:hover { background: #303f50; border-color: #4a6079; }
-QPushButton#previewMore:pressed { background: #263645; }
-QDialog#previewOptions { background: #252e3a; border: 1px solid #435873; }
 QGroupBox#previewWorkspace, QWidget#previewVideoPane, QWidget#previewTrackPane,
 QSplitter#previewSplitter { background: #1b222c; }
 QGroupBox#previewWorkspace::title { color: #c1cedf; }

@@ -23,7 +23,7 @@ from PyQt6.QtGui import QKeyEvent                            # noqa: E402
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox, QPushButton  # noqa: E402
 
 from src.clock import ClockAnchor                            # noqa: E402
-from src.paths import config_dir                             # noqa: E402
+from src.paths import APP_NAME, TOOL_VERSION, config_dir     # noqa: E402
 from src.ui.main_window import MainWindow                     # noqa: E402
 from src.ui.widgets import TimelineTrack                      # noqa: E402
 
@@ -442,6 +442,14 @@ class MiscTest(HotkeyBase):
                 Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier))
         self.assertEqual(w.status_label.text(), "任务保存失败")
         self.assertIn("disk full", w.log_view.toPlainText())
+
+    def test_window_title_and_preview_controls_at_wide_size(self):
+        self.w.resize(2480, 1100)
+        self.app.processEvents()
+        self.assertEqual(self.w.windowTitle(), f"{APP_NAME} {TOOL_VERSION}")
+        player = self.w.vplayer
+        for control in (player.cmb_speed, player.cmb_quality, player.sld_vol):
+            self.assertEqual(control.visibleRegion().boundingRect(), control.rect())
 
     def test_main_workflows_have_separate_entries(self):
         self.assertEqual(self.w.btn_scan.text(), "扫描全队列")

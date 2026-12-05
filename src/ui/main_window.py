@@ -38,7 +38,7 @@ from ..landing_cache import LandingCache
 from ..manifest import (camera_short, camera_tag, clean_component, load_payload,
                         rows_from_payload, split_camera)
 from ..pending import archive_pending, pending_counts, repair_pending
-from ..paths import allow_run, logs_dir, output_root, source_set_dir
+from ..paths import APP_NAME, TOOL_VERSION, allow_run, logs_dir, output_root, source_set_dir
 from ..planner import parse_ranges, plan, plan_ranges, resolve_targets
 from ..probe import keyframe_stats, list_keyframes, probe_media
 from ..preview_proxy import build as build_proxy, ready as proxy_ready
@@ -794,7 +794,7 @@ class MainWindow(QMainWindow):
         self._frame_hold_timer.setSingleShot(True)
         self._frame_hold_timer.timeout.connect(self._repeat_frame_key)
 
-        self.setWindowTitle("哨兵分段抽帧")
+        self.setWindowTitle(f"{APP_NAME} {TOOL_VERSION}")
         self.setMinimumSize(1120, 700)
         avail = QApplication.primaryScreen().availableGeometry()
         self.resize(min(max(self.settings.window_w, 1660), max(1120, avail.width() - 40)),

@@ -44,37 +44,27 @@ class FramePreviewTest(unittest.TestCase):
                 raise RuntimeError(result.stderr.decode("utf-8", "replace")[-500:])
             cls.sources[label] = path
 
-    def test_preview_speed_and_quality_stay_visible_when_narrow(self):
-        player = VideoPlayer()
-        self.addCleanup(player.close)
-        player.resize(570, 320)
-        player.show()
-        self.app.processEvents()
-        self.assertTrue(player._options_button.isVisible())
-        self.assertTrue(player.btn_prev_frame.isVisible())
-        self.assertTrue(player.btn_next_frame.isVisible())
-        self.assertTrue(player.lbl_time.isVisible())
-        self.assertTrue(player.cmb_speed.isVisible())
-        self.assertTrue(player.cmb_quality.isVisible())
-        self.assertFalse(player.sld_vol.isVisible())
-        player.cmb_speed.setCurrentIndex(player.cmb_speed.findData(2.0))
-        player.cmb_quality.setCurrentIndex(player.cmb_quality.findData(720))
-        player._options_button.click()
-        self.assertTrue(player.sld_vol.isVisible())
-        player.sld_vol.setValue(45)
-        player.resize(1280, 320)
-        self.app.processEvents()
-        self.assertFalse(player._options_button.isVisible())
-        self.assertTrue(player.cmb_speed.isVisible())
-        self.assertTrue(player.cmb_quality.isVisible())
-        self.assertEqual(player.cmb_speed.currentData(), 2.0)
-        self.assertEqual(player.quality_height(), 720)
-        self.assertTrue(player.sld_vol.isVisible())
-        self.assertEqual(player.sld_vol.value(), 45)
-        player.resize(570, 320)
-        self.app.processEvents()
-        self.assertTrue(player.cmb_speed.isVisible())
-        self.assertTrue(player.cmb_quality.isVisible())
+    def test_preview_controls_are_not_clipped_on_first_show_or_resize(self):
+        for width, resized_width in ((1840, 570), (570, 1840)):
+            with self.subTest(width=width):
+                player = VideoPlayer()
+                self.addCleanup(player.close)
+                player.resize(width, 320)
+                player.show()
+                self.app.processEvents()
+                for control in (player.cmb_speed, player.cmb_quality, player.sld_vol):
+                    self.assertEqual(control.visibleRegion().boundingRect(), control.rect())
+                player.cmb_speed.setCurrentIndex(player.cmb_speed.findData(2.0))
+                player.cmb_quality.setCurrentIndex(player.cmb_quality.findData(720))
+                player.sld_vol.setValue(45)
+                player.resize(resized_width, 320)
+                self.app.processEvents()
+                for control in (player.cmb_speed, player.cmb_quality, player.sld_vol):
+                    self.assertEqual(control.visibleRegion().boundingRect(), control.rect())
+                self.assertEqual(player.cmb_speed.currentData(), 2.0)
+                self.assertEqual(player.quality_height(), 720)
+                self.assertEqual(player.sld_vol.value(), 45)
+                player.close()
 
     def test_original_frame_and_mark_move_forward_and_back(self):
         for label, steps in (("cfr", (6, 7)), ("vfr", (6, 9))):

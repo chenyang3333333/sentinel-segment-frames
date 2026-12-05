@@ -6,10 +6,10 @@ import threading
 import time
 import datetime as _dt
 
-from PyQt6.QtCore import (QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt,
+from PyQt6.QtCore import (QObject, QPointF, QRect, QRectF, QSize, Qt,
                           QThreadPool, QTimer, QUrl, QRunnable, QVariantAnimation, pyqtSignal)
 from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QTransform
-from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QGridLayout, QHBoxLayout, QLabel,
+from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QGridLayout, QHBoxLayout, QLabel,
                              QLineEdit, QListWidget, QListWidgetItem, QProgressBar, QPushButton,
                              QSizePolicy, QSlider, QStackedWidget, QStyle, QStyleOptionProgressBar, QTableWidget,
                              QVBoxLayout, QWidget)
@@ -1768,43 +1768,18 @@ class VideoPlayer(QWidget):
         grid.addWidget(self.slider, 0, 0, 1, 3)
         grid.addLayout(bar, 1, 0)
         grid.addWidget(self.lbl_time, 1, 1)
-        self._transport_grid = grid
-        self._preview_options = QWidget()
-        options = QHBoxLayout(self._preview_options)
-        options.setContentsMargins(0, 0, 0, 0)
-        options.setSpacing(6)
-        self._preview_settings = QWidget()
-        settings = QHBoxLayout(self._preview_settings)
-        settings.setContentsMargins(0, 0, 0, 0)
+        settings = QHBoxLayout()
         settings.setSpacing(6)
+        settings.addStretch(1)
         speed_label = QLabel("倍速")
         quality_label = QLabel("画质")
-        for control in (speed_label, self.cmb_speed, quality_label, self.cmb_quality):
-            settings.addWidget(control)
-        options.addWidget(self._preview_settings)
         volume_label = QLabel("音量")
-        options.addWidget(volume_label)
-        options.addWidget(self.sld_vol)
-        self._preview_bar = QHBoxLayout()
-        self._preview_bar.addStretch(1)
-        self._preview_bar.addWidget(self._preview_options)
-        grid.addLayout(self._preview_bar, 1, 2)
-        self._options_button = QPushButton("更多 ▾")
-        self._options_button.setObjectName("previewMore")
-        self._options_button.setToolTip("调整音量")
-        self._options_button.clicked.connect(self._open_preview_options)
-        self._options_button.hide()
-        self._preview_bar.addWidget(self._options_button)
-        self._options_popup = QDialog(self, Qt.WindowType.Popup)
-        self._options_popup.setObjectName("previewOptions")
-        popup_layout = QVBoxLayout(self._options_popup)
-        popup_layout.setContentsMargins(12, 10, 12, 10)
-        # 预览选项需要能移到弹窗，行内尺寸由可用宽度决定。
-        self._preview_options.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._secondary_controls = (
             speed_label, self.cmb_speed, quality_label, self.cmb_quality, volume_label, self.sld_vol)
         for control in self._secondary_controls:
             control.setProperty("previewSecondary", True)
+            settings.addWidget(control)
+        grid.addLayout(settings, 2, 0, 1, 3)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -1838,47 +1813,6 @@ class VideoPlayer(QWidget):
             self.audio = None
             self._degraded = True
             self._disable_transport()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        bar = self._preview_bar
-        options = self._preview_options
-        settings = self._preview_settings
-        options_layout = options.layout()
-        inline_width = options.sizeHint().width()
-        if settings.parentWidget() is not options:
-            inline_width += settings.sizeHint().width() + options_layout.spacing()
-        required = 2 * inline_width + self.lbl_time.minimumWidth() + 24
-        compact = event.size().width() < required
-        self._options_button.setVisible(compact)
-        if compact:
-            if options.parentWidget() is not self._options_popup:
-                options_layout.removeWidget(settings)
-                self._transport_grid.addWidget(settings, 2, 0, 1, 3, Qt.AlignmentFlag.AlignRight)
-                settings.show()
-                bar.removeWidget(options)
-                self._options_popup.layout().addWidget(options)
-                options.show()
-        elif options.parentWidget() is self._options_popup:
-            self._options_popup.hide()
-            self._transport_grid.removeWidget(settings)
-            options_layout.insertWidget(0, settings)
-            settings.show()
-            self._options_popup.layout().removeWidget(options)
-            bar.insertWidget(bar.indexOf(self._options_button), options)
-            options.show()
-
-    def _open_preview_options(self) -> None:
-        popup = self._options_popup
-        margins = popup.layout().contentsMargins()
-        width = self._preview_options.sizeHint().width() + margins.left() + margins.right()
-        height = self._preview_options.sizeHint().height() + margins.top() + margins.bottom()
-        popup.resize(width, height)
-        anchor = self._options_button.mapToGlobal(QPoint(self._options_button.width(), 0))
-        screen = self._options_button.screen().availableGeometry()
-        popup.move(max(screen.left(), anchor.x() - width),
-                   max(screen.top(), anchor.y() - height - 4))
-        popup.show()
 
     # ---------------------------------------------------------------- 对外
     def show_probe_pending(self) -> None:
