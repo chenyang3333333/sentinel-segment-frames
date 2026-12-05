@@ -42,7 +42,7 @@ from .proc_guard import (STALLS, auto_limit, encode_threads, kill_all, limit,
                          set_encode_thread_cap, set_limit)
 from .probe import keyframe_stats, list_keyframes, probe_media, verify_segment
 from .quality import pct_to_qv
-from .segmenter import benchmark_auto_encoder, container_for, run_segment, tail_error
+from .segmenter import benchmark_auto_encoder, container_for, retime_segment, run_segment, tail_error
 from .task_outputs import remember_frame_export
 from .timecode import format_clock, job_clock_ranges, marked_master_range, parse_clock_ranges
 from .verify import verify_output_osd
@@ -2027,7 +2027,7 @@ class JobWorker(QThread):
         if aligned or self._should_verify_output_osd():
             master_outputs = self._master.setdefault("verified_outputs", {}) if aligned else None
             osd_failed = self._verify_output_rows(
-                rows, job_dir, master_outputs=master_outputs, follow=follow)
+                rows, job_dir, master_outputs=master_outputs, follow=follow, meta_dir=meta_dir)
         self._phase_stats["OSD验收"] = time.monotonic() - osd_started_at
 
         report_started_at = time.monotonic()
@@ -2121,7 +2121,7 @@ class JobWorker(QThread):
 
     def _verify_output_rows(self, rows: list[SegmentRow],
                             job_dir: str, *, master_outputs: dict | None = None,
-                            follow: bool = False) -> set[int]:
+                            follow: bool = False, meta_dir: str = "") -> set[int]:
         """逐段核验正式视频首末 OSD；返回验收失败段号。"""
         failed: set[int] = set()
         for r in rows:
@@ -2136,7 +2136,26 @@ class JobWorker(QThread):
                 continue
             reference = master_outputs.get(r.seg_index) if follow and master_outputs is not None else None
             master_last = reference["actual_last"] if reference else ""
-            checked = verify_output_osd(video, r.clock_start, r.clock_end, master_last=master_last)
+            def verify(candidate):
+                return verify_output_osd(candidate, r.clock_start, r.clock_end, master_last=master_last)
+
+            checked = verify(video)
+            if checked["ok"] and reference and int(checked["duration"]) != int(reference["duration"]):
+                try:
+                    adjusted = retime_segment(video, checked["duration"], reference["duration"],
+                                              verify, self._cancel)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    adjusted = None
+                    self.log_signal.emit("warn", f"段 {r.seg_index:04d} 微调成品时长失败：{exc}")
+                if adjusted is not None:
+                    checked = adjusted
+                    update_row_from_file(r, video)
+                    r.verify_ok, r.error = 1, ""
+                    if meta_dir:
+                        RunState(meta_dir).mark_seg(r.seg_index, status="done", size=r.size_bytes,
+                            rel_path=r.rel_path, duration=round(checked["duration"], 3),
+                            packets=r.packets, verify_ok=1, error="")
+                    self.log_signal.emit("info", f"段 {r.seg_index:04d} 已微调，成品为 {int(checked['duration'])} 秒")
             if not checked["ok"]:
                 last_rule = (f"主镜头末帧 {master_last}（允许差 1 秒）" if master_last else
                              f"期望 {checked['expected_last']} 或终点边界 "
@@ -2148,9 +2167,9 @@ class JobWorker(QThread):
                     f"{last_rule}")
             elif follow and reference is None:
                 r.error = "主镜头对应段未通过验收，无法核对成品视频时长"
-            elif (reference and abs(checked["duration"] - reference["duration"]) > 0.001001):
-                r.error = (f"成品视频时长 {checked['duration']:.3f}s，"
-                           f"主镜头 {reference['duration']:.3f}s")
+            elif reference and int(checked["duration"]) != int(reference["duration"]):
+                r.error = (f"成品视频时长 {int(checked['duration'])} 秒，"
+                           f"主镜头 {int(reference['duration'])} 秒")
             else:
                 if "duration" in checked:
                     r.duration = round(checked["duration"], 3)

@@ -312,3 +312,47 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
 def tail_error(err: str, lines: int = 6) -> str:
     text = [ln for ln in (err or "").strip().splitlines() if ln.strip()]
     return " | ".join(text[-lines:])[:600] if text else ""
+
+
+def retime_segment(path: str, duration: float, master_duration: float, verify,
+                   cancel: threading.Event | None = None) -> dict | None:
+    """微调跟随镜头的播放时间戳，复验通过后才替换原文件。"""
+    if abs(duration - master_duration) >= 1.0 or (cancel and cancel.is_set()):
+        return None
+    whole = int(master_duration)
+    target = min(max(duration, whole + 0.04), whole + 0.96)
+    if abs(target - duration) >= 1.0:
+        target = master_duration
+    factor = target / duration
+    info = probe_media(path)
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    if ext not in _FORMAT_MAP:
+        return None
+    fd, staged = tempfile.mkstemp(prefix=".duration-", suffix=f".part.{ext}",
+                                  dir=os.path.dirname(os.path.abspath(path)))
+    os.close(fd)
+    try:
+        stamp = (f"setts=pts=STARTPTS+(PTS-STARTPTS)*{factor:.12f}"
+                 f":dts=STARTDTS+(DTS-STARTDTS)*{factor:.12f}"
+                 f":duration=DURATION*{factor:.12f}")
+        args = ["-y", "-copyts", "-i", path, "-map", "0:v:0", "-map", "0:a?",
+                "-c:v", "copy", "-bsf:v", stamp]
+        if info.has_audio:
+            args += ["-c:a", "aac", "-af", f"atempo={1.0 / factor:.12f}"]
+        if ext == "mp4":
+            args += ["-video_track_timescale", "90000"]
+        args += ["-avoid_negative_ts", "disabled", "-f", _FORMAT_MAP[ext], staged]
+        rc, _err = run_ffmpeg(args, cancel=cancel, hard_timeout=max(60.0, duration * 2.0))
+        if rc != 0 or (cancel and cancel.is_set()):
+            return None
+        adjusted = verify(staged)
+        if (not adjusted["ok"] or int(adjusted["duration"]) != whole
+                or abs(adjusted["duration"] - duration) >= 1.0
+                or (info.nb_frames and probe_media(staged).nb_frames != info.nb_frames)
+                or (cancel and cancel.is_set())):
+            return None
+        os.replace(staged, path)
+        return adjusted
+    finally:
+        if os.path.isfile(staged):
+            os.unlink(staged)
