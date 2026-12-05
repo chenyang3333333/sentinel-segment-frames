@@ -1,5 +1,11 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-05 界面精简 1.5.0
+
+已移除顶部「检查待调整」「待调整归档」「验收输出」三个入口。仍可从分段任务状态和「查看异常」定位问题。已有待调整数据、清单和报告照常留存。可用 `python -B -m unittest tests.test_hotkeys.MiscTest.test_main_workflows_have_separate_entries tests.test_task_guard tests.test_pending tests.test_updater` 复核。
+
+本机产物为 `dist/哨兵分段抽帧_1.5.0/` 和 `dist/哨兵分段抽帧_单文件.exe`。1.4.9 备份保存在 `build/package-backup-1.5.0`。发行单文件为 214301858 字节，SHA256 为 `8a3c44973502baf0644b6b92e0e09ec3c06e7911983e45b565a640529bcd06c9`。[GitHub 发行版 v1.5.0](https://github.com/chenyang3333333/sentinel-segment-frames/releases/tag/v1.5.0)
+
 ## 2026-12-05 跨版本更新说明 1.4.9
 
 从 1.4.9 起，检查更新会汇总当前版本至最新正式版之间的发行说明，并按版本拆开显示。跳过的版本只显示说明，下载仍只获取最新版 EXE。使用 GitHub Release 的中文正文作为各版本说明。

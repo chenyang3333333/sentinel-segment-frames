@@ -20,7 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QEvent, Qt                          # noqa: E402
 from PyQt6.QtGui import QKeyEvent                            # noqa: E402
-from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox, QPushButton  # noqa: E402
 
 from src.clock import ClockAnchor                            # noqa: E402
 from src.paths import config_dir                             # noqa: E402
@@ -448,8 +448,8 @@ class MiscTest(HotkeyBase):
         self.assertIsNone(self.w.btn_start.parent(), "分段页总开始按钮已移除")
         self.assertEqual(self.w.btn_frames_all.text(), "开始处理")
         self.assertEqual(self.w.btn_join.text(), "开始处理")
-        self.assertEqual(self.w.btn_repair.text(), "检查待调整")
-        self.assertEqual(self.w.btn_archive_pending.text(), "待调整归档")
+        texts = {button.text() for button in self.w.findChildren(QPushButton)}
+        self.assertFalse(texts.intersection({"检查待调整", "待调整归档", "验收输出"}))
         self.assertEqual(
             [self.w.tabs.tabText(i) for i in range(self.w.tabs.count())],
             ["合并", "分段", "抽帧"])

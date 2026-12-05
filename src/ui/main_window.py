@@ -1540,18 +1540,6 @@ class MainWindow(QMainWindow):
         self.btn_open = QPushButton("打开输出")
         self.btn_join = QPushButton("开始处理")
         self.btn_join.setObjectName("primary")
-        self.btn_repair = QPushButton("检查待调整")
-        self.btn_repair.setToolTip(
-            "在输出根或 _记录_待调整 中查找待调整清单；\n"
-            "帧数、首尾 OSD 全部通过后回迁正式目录。")
-        self.btn_archive_pending = QPushButton("待调整归档")
-        self.btn_archive_pending.setToolTip(
-            "把各镜头文件夹下已经人工改好的 *_待调整 包移到 _待调整归档；\n"
-            "保留原目录结构，不删除文件。")
-        self.btn_audit = QPushButton("验收输出")
-        self.btn_audit.setToolTip(
-            "按当前任务列表核对整批输出：视频数量、同名冲突、图片张数、\n"
-            "四路一致性及首末帧 OSD，并在输出根 _记录 生成报告。")
         self.btn_perf = QPushButton("性能：自动")
         self.btn_perf.setToolTip(
             "自动：CPU≤4 核、内存≤8GB，或素材/输出位于机械盘、移动盘、网络盘时启用低配加速；\n"
@@ -1572,8 +1560,7 @@ class MainWindow(QMainWindow):
         self.btn_perf.setMenu(self.perf_menu)
         for b in (self.btn_add, self.btn_add_dir, self.btn_remove, self.btn_clear,
                   self.btn_scan, self.btn_pause, self.btn_stop,
-                  self.btn_open, self.btn_join, self.btn_repair,
-                  self.btn_archive_pending, self.btn_audit, self.btn_perf):
+                  self.btn_open, self.btn_join, self.btn_perf):
             b.setFixedHeight(30)
 
         def vline() -> QFrame:
@@ -1586,8 +1573,7 @@ class MainWindow(QMainWindow):
         bar.addStretch(1)
         bar.addWidget(vline())
         bar.addSpacing(4)
-        for b in (self.btn_perf, self.btn_repair, self.btn_archive_pending,
-                  self.btn_audit, self.btn_open):
+        for b in (self.btn_perf, self.btn_open):
             bar.addWidget(b)
         self._updates = UpdateControls(self, bar)
         root.addLayout(bar)
@@ -1601,9 +1587,6 @@ class MainWindow(QMainWindow):
         self.btn_stop.clicked.connect(self.stop_job)
         self.btn_open.clicked.connect(self.open_output_dir)
         self.btn_join.clicked.connect(self.start_merge_all)
-        self.btn_repair.clicked.connect(self.repair_pending_videos)
-        self.btn_archive_pending.clicked.connect(self.archive_pending_videos)
-        self.btn_audit.clicked.connect(self.audit_current_output)
 
         body = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(body, 1)
@@ -2823,8 +2806,6 @@ class MainWindow(QMainWindow):
             self.btn_merge_pause.setText("暂停")
             self.btn_merge_stop.setEnabled(False)
             self.btn_start.setEnabled(True)
-            self.btn_repair.setEnabled(True)
-            self.btn_audit.setEnabled(True)
             self.btn_frames_all.setEnabled(True)
             self.status_label.setText(
                 "合并任务已停止" if self._merge_stopped else "合并任务完成")
@@ -2899,8 +2880,6 @@ class MainWindow(QMainWindow):
         self.btn_merge_pause.setText("暂停")
         self.btn_merge_stop.setEnabled(True)
         self.btn_start.setEnabled(False)
-        self.btn_repair.setEnabled(False)
-        self.btn_audit.setEnabled(False)
         self.btn_frames_all.setEnabled(False)
         self.status_label.setText(f"合并 {name}")
         run_settings = self.collect_settings()
@@ -6558,8 +6537,6 @@ class MainWindow(QMainWindow):
         self._repair_task = task
         task.signals.done.connect(self._on_repair_done)
         task.signals.error.connect(self._on_repair_error)
-        self.btn_repair.setEnabled(False)
-        self.btn_audit.setEnabled(False)
         self.btn_start.setEnabled(False)
         self.btn_join.setEnabled(False)
         self.btn_frames_all.setEnabled(False)
@@ -6593,8 +6570,6 @@ class MainWindow(QMainWindow):
 
     def _on_repair_done(self, _target: str, payload: object) -> None:
         data = payload or {}
-        self.btn_repair.setEnabled(True)
-        self.btn_audit.setEnabled(True)
         self.btn_start.setEnabled(True)
         self._refresh_merge_start_button()
         self.btn_frames_all.setEnabled(True)
@@ -6613,8 +6588,6 @@ class MainWindow(QMainWindow):
                               f"失败 {len(data.get('issues') or [])} 项")
 
     def _on_repair_error(self, _target: str, message: str) -> None:
-        self.btn_repair.setEnabled(True)
-        self.btn_audit.setEnabled(True)
         self.btn_start.setEnabled(True)
         self._refresh_merge_start_button()
         self.btn_frames_all.setEnabled(True)
@@ -6675,8 +6648,6 @@ class MainWindow(QMainWindow):
         self.progress.setFormat("总进度 0%")
         self.btn_start.setEnabled(False)
         self.btn_join.setEnabled(False)
-        self.btn_repair.setEnabled(False)
-        self.btn_audit.setEnabled(False)
         self.btn_frames_all.setEnabled(False)
         self.btn_pause.setEnabled(True)
         self.btn_stop.setEnabled(True)
@@ -6819,7 +6790,6 @@ class MainWindow(QMainWindow):
         self.worker.start()
         self.btn_start.setEnabled(False)
         self.btn_join.setEnabled(False)
-        self.btn_repair.setEnabled(False)
         self.btn_frames_all.setEnabled(False)
         self.btn_pause.setEnabled(True)
         self.btn_stop.setEnabled(True)
@@ -7199,8 +7169,6 @@ class MainWindow(QMainWindow):
         stopped = not ok and self.worker is not None and self.worker.cancelled
         self.btn_start.setEnabled(True)
         self._refresh_merge_start_button()
-        self.btn_repair.setEnabled(True)
-        self.btn_audit.setEnabled(True)
         self.btn_frames_all.setEnabled(True)
         self.btn_pause.setEnabled(False)
         self.btn_stop.setEnabled(False)
@@ -7371,10 +7339,8 @@ class MainWindow(QMainWindow):
         self._audit_task = task
         task.signals.done.connect(self._on_audit_done)
         task.signals.error.connect(self._on_audit_error)
-        self.btn_audit.setEnabled(False)
         self.btn_start.setEnabled(False)
         self.btn_join.setEnabled(False)
-        self.btn_repair.setEnabled(False)
         self.btn_frames_all.setEnabled(False)
         self.status_label.setText("验收输出中")
         self.log("info", f"开始验收输出：{root}")
@@ -7385,10 +7351,8 @@ class MainWindow(QMainWindow):
         result = data.get("result") or {}
         summary = result.get("summary") or {}
         self._audit_task = None
-        self.btn_audit.setEnabled(True)
         self.btn_start.setEnabled(True)
         self._refresh_merge_start_button()
-        self.btn_repair.setEnabled(True)
         self.btn_frames_all.setEnabled(True)
         ok = bool(result.get("ok"))
         self.status_label.setText("验收通过" if ok else "验收不通过")
@@ -7404,10 +7368,8 @@ class MainWindow(QMainWindow):
 
     def _on_audit_error(self, _root: str, message: str) -> None:
         self._audit_task = None
-        self.btn_audit.setEnabled(True)
         self.btn_start.setEnabled(True)
         self._refresh_merge_start_button()
-        self.btn_repair.setEnabled(True)
         self.btn_frames_all.setEnabled(True)
         self.status_label.setText("验收失败")
         self.log("error", f"输出验收失败：{message}")
