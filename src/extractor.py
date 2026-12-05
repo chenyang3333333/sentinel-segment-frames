@@ -173,8 +173,10 @@ def _offsets(mode: str, value: float, seg: Segment, fps: float,
             if sampling_duration is not None and sampling_duration > 0
             else seg.dur)
     if fps > 0 and seg.frames > 0:
-        return sampling.build_offsets(
-            mode, value, span, seg.frames, fps, skip_first)
+        pairs = sampling.build_offsets(mode, value, span, seg.frames, fps, skip_first)
+        if seg.bound_photos:
+            pairs = [(number, offset) for number, offset in pairs if offset < seg.dur - 1e-6]
+        return pairs if seg.photo_limit < 0 else pairs[:seg.photo_limit]
     if mode != "time":
         return []                             # 没有帧率算不了「按帧」口径
     # 没有帧率信息时按秒走，等价于旧口径：k*间隔 < 段长

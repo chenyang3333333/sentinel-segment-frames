@@ -30,7 +30,8 @@ from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_META, DIR_PENDING, DIR_RECORD,
                        build_frame_prefix, build_plan_id, build_seg_name,
                        camera_short, camera_tag, clean_component,
                        load_payload, rows_from_payload, segments_from_payload,
-                       task_segment_name, update_frames, update_row_from_file, write_manifest)
+                       task_identity, task_segment_name, task_storage_name,
+                       update_frames, update_row_from_file, write_manifest)
 from .paths import logs_dir  # noqa: F401  (保留给日志路径扩展)
 from .pending import frame_retry_records, mark_frame_fixed, read_descriptor
 from .planner import (PlanStats, Segment, parse_ranges, plan, plan_ranges,
@@ -42,7 +43,8 @@ from .proc_guard import (STALLS, auto_limit, encode_threads, kill_all, limit,
 from .probe import keyframe_stats, list_keyframes, probe_media, verify_segment
 from .quality import pct_to_qv
 from .segmenter import benchmark_auto_encoder, container_for, run_segment, tail_error
-from .timecode import format_clock, parse_clock_ranges
+from .task_outputs import remember_frame_export
+from .timecode import format_clock, job_clock_ranges, marked_master_range, parse_clock_ranges
 from .verify import verify_output_osd
 
 
@@ -306,24 +308,7 @@ class JobWorker(QThread):
     def _task_identity(self, no: int, name: str, ranges_text: str,
                        master: str) -> str:
         """生成跨重启稳定的任务身份，用于区分同名但不是同一批次的视频。"""
-        sources = []
-        for path in self.files:
-            try:
-                st = os.stat(path)
-                sources.append([os.path.normcase(os.path.abspath(path)),
-                                int(st.st_size), int(st.st_mtime)])
-            except OSError:
-                sources.append([os.path.normcase(os.path.abspath(path)), -1, -1])
-        payload = {
-            "no": int(no),
-            "name": name,
-            "ranges": " ".join((ranges_text or "").replace("→", "-").split()),
-            "master": os.path.normcase(os.path.abspath(master)) if master else "",
-            "sources": sorted(sources),
-        }
-        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
-                         separators=(",", ":")).encode("utf-8")
-        return hashlib.sha1(raw).hexdigest()[:16]
+        return task_identity(self.files, no, name, ranges_text, master)
 
     @staticmethod
     def _existing_state_identities(root: str, name: str) -> tuple[bool, bool]:
@@ -430,33 +415,29 @@ class JobWorker(QThread):
             no = int(job.get("no") or index)
             ranges_text = str(job.get("ranges") or "")
             ranges_input = ranges_text or self.settings.custom_ranges
+            selection = marked_master_range(job)
             try:
-                ranges = parse_clock_ranges(ranges_input)
+                ranges = job_clock_ranges(job, ranges_input)
             except ValueError as exc:
                 errors.append(f"任务 {no:02d} 时间段无效：{exc}")
                 continue
             if not ranges:
                 errors.append(f"任务 {no:02d} 没有有效时间段")
                 continue
-            for start, end in ranges:
+            for start, end in ([selection[1]] if selection else ranges):
                 if end <= start:
                     errors.append(
                         f"任务 {no:02d} 终点不大于起点：{format_clock(start)}"
                         f"-{format_clock(end)}")
                 total_span += max(0.0, end - start)
-                ranges_all.append((start, end, no))
+                if not selection:
+                    ranges_all.append((start, end, no))
             master = str(job.get("master") or "")
             if master and not any(
                     os.path.normcase(os.path.abspath(master))
                     == os.path.normcase(os.path.abspath(p)) for p in self.files):
                 warnings.append(f"任务 {no:02d} 的主镜头不在输入队列，已按自动处理")
-            name = str(job.get("name") or "").strip()
-            base = clean_component(name, 40)
-            if not base:
-                label = str(job.get("label") or ranges_input)
-                fallback = clean_component(
-                    label.replace("→", "__").replace(" ", ""), 34)
-                base = f"任务{no:02d}" + (f"_{fallback}" if fallback else "")
+            base = task_storage_name(job, no, ranges_input)
             names[base] += 1
             identity = self._task_identity(no, base, ranges_input, master)
             planned[id(job)] = (
@@ -464,6 +445,11 @@ class JobWorker(QThread):
                     self.batch_dir, base, identity), identity)
             # 已有时钟缓存时提前验证每个目标区间能否在四路素材中定位。
             for source, info in source_info.items():
+                if selection:
+                    if (os.path.normcase(os.path.abspath(source)) == os.path.normcase(os.path.abspath(selection[0]))
+                            and selection[1][1] > info.duration + 1e-3):
+                        errors.append(f"任务 {no:02d} 的主镜头选区超出视频范围")
+                    continue
                 anchor = load_cached_clock(source)
                 if anchor is None or not anchor.ok:
                     continue
@@ -585,7 +571,8 @@ class JobWorker(QThread):
                 # 每条任务都重新定基准：主镜头和时间段都可能换成另一组
                 self._master = None
                 self._tags.clear()
-                master = job.get("master") or ""
+                self._master_selection = marked_master_range(job)
+                master = job.get("master") or (self._master_selection[0] if self._master_selection else "")
                 ranges_text = job.get("ranges") or ""
                 label = job.get("label") or self._range_label(ranges_text)
                 no = int(job.get("no") or ji)
@@ -695,8 +682,8 @@ class JobWorker(QThread):
                 active_task = None
                 disk_free = free_gb(self.batch_dir)
                 try:
-                    task_span = sum(max(0.0, b - a) for a, b in
-                                    parse_clock_ranges(ranges_text))
+                    spans = [self._master_selection[1]] if self._master_selection else job_clock_ranges(job)
+                    task_span = sum(max(0.0, b - a) for a, b in spans)
                 except (TypeError, ValueError):
                     task_span = 0.0
                 self.task_profile.emit(ji - 1, {
@@ -898,7 +885,7 @@ class JobWorker(QThread):
         """只读首帧 OSD 快速判断范围；明显无交集时不做全片扫描。"""
         if not jobs or not self.files:
             return False
-        valid_jobs: set[int] = set()
+        valid_jobs = {index for index, job in enumerate(jobs) if marked_master_range(job)}
         readable_anchors = 0
         self.log_signal.emit("info", "快速范围预检：读取素材首帧画面时间…")
         for file_idx, path in enumerate(self.files, 1):
@@ -973,6 +960,8 @@ class JobWorker(QThread):
                       f"{time.monotonic() - started:.1f}s")
 
     def _warm_one_job(self, job: dict) -> int:
+        if marked_master_range(job):
+            return 0
         requests = 0
         for path in self.files:
             if self.cancelled or self._warm_stop.is_set():
@@ -1315,6 +1304,10 @@ class JobWorker(QThread):
                 payload.get("media") or info.to_dict(),
                 PlanStats(mode="encode", policy="frame", targets=len(written_rows)),
                 payload.get("keyframe_stats") or {}, root=root)
+            try:
+                remember_frame_export(meta_dir, meta_out)
+            except OSError as exc:
+                self.log_signal.emit("warn", f"外部抽帧产物未能写入原清单的关联记录：{exc}")
         for frames_dir, group in grouped.items():
             if only_segment is not None:
                 candidates = rows if same_output else written_rows
@@ -1344,14 +1337,12 @@ class JobWorker(QThread):
 
     @staticmethod
     def _pending_path(root: str, path: str, *, is_file: bool = False) -> str:
-        """输出根之下的各级目录都带待调整后缀，文件保留扩展名。"""
+        """输出根之下的各级目录加待调整后缀，保留正常的成品文件名。"""
         relative = os.path.relpath(path, root)
         parts = relative.split(os.sep)
         if parts[0] in (os.curdir, os.pardir):
             raise ValueError(f"待调整路径必须在输出根内：{path}")
         if is_file:
-            stem, ext = os.path.splitext(parts[-1])
-            parts[-1] = stem + DIR_PENDING + ext
             parts[:-1] = [part + DIR_PENDING for part in parts[:-1]]
         else:
             parts = [part + DIR_PENDING for part in parts]
@@ -1442,10 +1433,8 @@ class JobWorker(QThread):
         if total > 1:
             segment_folder = f"段{exc.segment_index:04d}{DIR_PENDING}"
             folder = os.path.join(folder, segment_folder)
-            image_dir = os.path.join(image_dir, segment_folder)
         meta_dir = folder
         logs = os.path.join(meta_dir, "logs")
-        os.makedirs(image_dir, exist_ok=True)
         os.makedirs(logs, exist_ok=True)
 
         ext = container_for(path, s.container_mode)
@@ -1500,7 +1489,8 @@ class JobWorker(QThread):
                 if s.extract_frames:
                     self._extract_one(
                         row, info, exc.segment, pending_row, image_dir,
-                        ctx["task"], meta_dir, logs, force=True)
+                        ctx["task"], meta_dir, logs, force=True,
+                        photo_prefix=f"段{exc.segment_index:04d}_{action}" if total > 1 else "")
                 arg = sampling_arg(s)
                 want = sampling.expected_count(
                     s.sampling_mode, arg, duration, pending_row.frames,
@@ -1510,9 +1500,10 @@ class JobWorker(QThread):
                     f"{exc.reason}；完整流程已生成，待人工挑选回迁")
                 stats = PlanStats(mode="encode", policy="frame", targets=1)
                 write_manifest(
-                    meta_dir, [pending_row], asdict(s), info.to_dict(),
+                    meta_dir, [pending_row], {**asdict(s), "task_identity": self._job_identity}, info.to_dict(),
                     stats, {}, root=ctx["task"])
-                self._write_frames_index_all(image_dir, meta_dir, [pending_row])
+                if total == 1:
+                    self._write_frames_index_all(image_dir, meta_dir, [pending_row])
                 self._write_range_report(meta_dir, [pending_row], path, info, s)
 
         data = {
@@ -1524,6 +1515,7 @@ class JobWorker(QThread):
             "task_no": int(self._job_meta.get("no") or 1),
             "task_name": self._task_name or action,
             "storage_name": action,
+            "task_identity": self._job_identity,
             "record_name": self._rec_name or action,
             "camera": ctx["tag"],
             "segment": exc.segment_index,
@@ -1608,9 +1600,7 @@ class JobWorker(QThread):
         if total > 1:
             segment_folder = f"段{r.seg_index:04d}{DIR_PENDING}"
             folder = os.path.join(folder, segment_folder)
-            image_dir = os.path.join(image_dir, segment_folder)
         pending_meta = folder
-        os.makedirs(image_dir, exist_ok=True)
         os.makedirs(pending_meta, exist_ok=True)
         reason = r.error or "抽帧失败或数量不符合预期"
         formal_video = os.path.join(root, r.rel_path) if r.rel_path else ""
@@ -1621,17 +1611,36 @@ class JobWorker(QThread):
             os.replace(formal_video, pending_video)
 
         moved_images = []
+        renamed_images = {}
         for name in self._index_names(meta_dir, frames_root, r.seg_index):
+            if os.path.basename(name) != name:
+                continue
             source = os.path.join(frames_root, name)
             if not os.path.isfile(source):
                 continue
-            shutil.move(source, os.path.join(image_dir, name))
-            moved_images.append(name)
+            target_name = f"段{r.seg_index:04d}_{name}" if total > 1 else name
+            os.makedirs(image_dir, exist_ok=True)
+            os.replace(source, os.path.join(image_dir, target_name))
+            moved_images.append(target_name)
+            renamed_images[name] = target_name
         for name in (f"_index_seg{r.seg_index:04d}.csv",
                      f"_failures_seg{r.seg_index:04d}.csv"):
             source = os.path.join(meta_dir, name)
             if os.path.isfile(source):
-                shutil.move(source, os.path.join(pending_meta, name))
+                target = os.path.join(pending_meta, name)
+                if total > 1 and name.startswith("_index") and renamed_images:
+                    with open(source, encoding="utf-8-sig", newline="") as f:
+                        index = list(csv.reader(f))
+                    if index and "文件名" in index[0]:
+                        column = index[0].index("文件名")
+                        for entry in index[1:]:
+                            if len(entry) > column:
+                                entry[column] = renamed_images.get(entry[column], entry[column])
+                    with open(target, "w", encoding="utf-8-sig", newline="") as f:
+                        csv.writer(f).writerows(index)
+                    os.unlink(source)
+                else:
+                    shutil.move(source, target)
 
         payload = payload or load_payload(meta_dir) or {}
         row_copy = SegmentRow(**asdict(r))
@@ -1643,7 +1652,8 @@ class JobWorker(QThread):
             pending_meta, [row_copy],
             payload.get("params") or asdict(self.settings),
             payload.get("media") or {}, stats, {}, root=root)
-        self._write_frames_index_all(image_dir, pending_meta, [row_copy])
+        if total == 1:
+            self._write_frames_index_all(image_dir, pending_meta, [row_copy])
 
         data = {
             "version": 1,
@@ -1654,6 +1664,7 @@ class JobWorker(QThread):
             "task_no": int(self._job_meta.get("no") or 1),
             "task_name": self._task_name or action,
             "storage_name": action,
+            "task_identity": self._job_identity,
             "record_name": self._rec_name or action,
             "camera": cam,
             "master": self._job_meta.get("master", ""),
@@ -1732,6 +1743,7 @@ class JobWorker(QThread):
         precision = s.precision_mode
         requested_segments = 0
         is_master = bool(master) and os.path.normcase(path) == os.path.normcase(master)
+        selection = getattr(self, "_master_selection", None) if is_master else None
         follow = (self._master is not None and not is_master
                   and s.segment_mode == "ranges" and s.time_base == "clock")
         shortages: list[FollowerShortageError] = []
@@ -1740,6 +1752,9 @@ class JobWorker(QThread):
         if follow:
             segs, stats, clock_day0, clock_pairs, precision = self._follow_master(
                 self._master, info, path, s, shortages=shortages)
+            references = self._master.get("verified_outputs", {})
+            segs = [replace(seg, photo_limit=references[seg.idx]["photos"])
+                    if seg.idx in references else seg for seg in segs]
             total = len(self._master["ranges"])
             for exc in shortages:
                 if not self.cancelled:
@@ -1759,22 +1774,47 @@ class JobWorker(QThread):
         elif s.segment_mode == "ranges":
             if s.time_base == "clock":
                 clock_anchor, precision = self._resolve_clock(path, info, s)
-                ranges_osd = parse_clock_ranges(ranges_text or s.custom_ranges)
-                requested_segments = len(ranges_osd)
-                # 输入时间统一四舍五入到最近整秒，并按帧数固定段长：
-                # 四个镜头用同一套秒数 → 同一段帧数完全一致
-                ranges, notes, clock_day0, clock_pairs = clock_ranges_to_pts(
-                    ranges_osd, clock_anchor, info.duration, info.fps_float)
-                for note in notes:
-                    level = "warn" if ("跳过" in note or "收拢" in note or "重叠" in note) else "info"
-                    self.log_signal.emit(level, note)
-                if not ranges:
-                    raise RuntimeError("时间段全部落在视频画面时间范围之外，请核对输入时间")
+                if selection:
+                    picked_source, (start, end), pair, clock_day0 = selection
+                    fps = info.fps_float or 30.0
+                    probe = self._probe_for(path, info, fps)
+                    if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(picked_source)):
+                        chosen = []
+                        for seconds, guess in zip(pair, (start, end)):
+                            target = clock_day0 + seconds
+                            estimate = clock_anchor.pts_near_epoch(target, guess, info.duration)
+                            chosen.append(find_pts_for_epoch(path, target, estimate,
+                                                             info.duration, fps, probe=probe))
+                        start, end = chosen
+                    if start is None or end is None or not 0 <= start < end <= info.duration + 1e-3:
+                        raise RuntimeError("主镜头无法保留所选真实区间，请在主轨重新选段")
+                    if callable(probe):
+                        checked = []
+                        for point, original in zip((start, end), pair):
+                            point = round(point * fps) / fps
+                            actual_pts, epoch = probe(point)
+                            checked.append(round(epoch - clock_day0) if epoch is not None
+                                           and abs(actual_pts - point) <= 0.5 / fps + 1e-5 else original)
+                        pair = tuple(checked)
+                    ranges, clock_pairs = [(start, end)], [pair]
+                    requested_segments = 1
+                    precision = "encode"
+                else:
+                    ranges_osd = parse_clock_ranges(ranges_text or s.custom_ranges)
+                    requested_segments = len(ranges_osd)
+                    # 文本时间段按整秒落点。手选跳变段直接保留实际选区。
+                    ranges, notes, clock_day0, clock_pairs = clock_ranges_to_pts(
+                        ranges_osd, clock_anchor, info.duration, info.fps_float)
+                    for note in notes:
+                        level = "warn" if ("跳过" in note or "收拢" in note or "重叠" in note) else "info"
+                        self.log_signal.emit(level, note)
+                    if not ranges:
+                        raise RuntimeError("时间段全部落在视频画面时间范围之外，请核对输入时间")
                 # 录像机中途对时（OSD 跳时）或码流丢帧时，线性锚点会整体偏掉：
                 # 在画面里逐帧找「目标秒」的真实位置，再切
                 # 选中主镜头时必须逐帧落点：主镜头是四路的唯一时间基准。
                 # 自动模式仍可由用户关闭落点以换取速度。
-                if s.land_frames or master:
+                if not selection and (s.land_frames or master):
                     ranges, _n, clock_pairs = self._land_ranges(
                         path, info, clock_anchor, clock_day0, ranges, clock_pairs, "")
             else:
@@ -1782,6 +1822,8 @@ class JobWorker(QThread):
                 requested_segments = len(ranges)
             segs, stats = plan_ranges(ranges, keys, info.duration, info.fps_float,
                                       s.snap_policy, precision)
+            if selection:
+                segs = [replace(seg, sample_span=seg.dur) for seg in segs]
         else:
             targets = resolve_targets(s.segment_mode, info.duration, s.seg_length,
                                       s.custom_cuts, info.fps_float)
@@ -1794,7 +1836,7 @@ class JobWorker(QThread):
             # 烧录时间逐秒对齐；不拿 PTS 反推，避免各镜头带进不到一帧的锚定残差。
             # 终点同样照抄标称值：非整数帧率下「起点+帧数÷帧率」各镜头差几毫秒，
             # 四路文件名就对不上了；终点写任务时间段的原值，四路完全一致。
-            segs = [replace(seg, ts_offset=pair[0], ts_end=pair[1])
+            segs = [replace(seg, ts_offset=pair[0], ts_end=pair[1], bound_photos=bool(master))
                     for seg, pair in zip(segs, clock_pairs)]
             clock_sec = {seg.idx: pair for seg, pair in zip(segs, clock_pairs)}
         elif clock_anchor is not None:
@@ -1806,6 +1848,8 @@ class JobWorker(QThread):
             raise RuntimeError("没有可切分的段，请检查时间段/段长设置")
         if requested_segments > 1 and len(segs) != requested_segments:
             raise RuntimeError("有区间未能定位或切出完整段，请调整区间后重试；未写入本镜头")
+        if is_master and len(clock_sec) == len(segs) and clock_sec:
+            segs, clock_sec = self._fit_master_ranges(path, info, segs, clock_sec, clock_day0, join_gaps)
         skip_filled = set()
         for seg in segs:
             pair = clock_sec.get(seg.idx)
@@ -1826,6 +1870,7 @@ class JobWorker(QThread):
                 "day0": clock_day0,
                 "ranges": [(seg.start, seg.end) for seg in segs],
                 "frames": [seg.frames for seg in segs],
+                "sample_spans": [seg.sample_span for seg in segs],
                 "fps": info.fps,
                 "skip_filled": skip_filled,
                 "pairs": [clock_sec.get(seg.idx,
@@ -1857,6 +1902,10 @@ class JobWorker(QThread):
                         f"无损模式会产生合并切点")
 
         ext = container_for(path, s.container_mode)
+        if master and clock_sec:
+            cut_signature = [(seg.idx, round(seg.start, 6), round(seg.end, 6),
+                              seg.frames, seg.photo_limit) for seg in segs]
+            fp = hashlib.sha256(repr((fp, cut_signature)).encode("utf-8")).hexdigest()[:12]
         plan_id = (prev_state or {}).get("plan_id") or build_plan_id(fp, path)
         seg_dir = ctx["video"]        # <主目录>\<方向>\<镜头文件夹>\
         frames_root = ctx["image"]    # …\镜头文件夹\<动作名>\（图片平铺在这）
@@ -1889,7 +1938,7 @@ class JobWorker(QThread):
         try:
             st = os.stat(path)
             state_reset = state.reset_if_changed(
-                plan_id, params_fingerprint(s), path, st.st_size, st.st_mtime,
+                plan_id, fp, path, st.st_size, st.st_mtime,
                 job_identity=self._job_identity)
         except OSError:
             pass
@@ -1974,8 +2023,11 @@ class JobWorker(QThread):
 
         osd_failed: set[int] = set()
         osd_started_at = time.monotonic()
-        if self._should_verify_output_osd():
-            osd_failed = self._verify_output_rows(rows, job_dir)
+        aligned = bool(master and self._master is not None and clock_sec)
+        if aligned or self._should_verify_output_osd():
+            master_outputs = self._master.setdefault("verified_outputs", {}) if aligned else None
+            osd_failed = self._verify_output_rows(
+                rows, job_dir, master_outputs=master_outputs, follow=follow)
         self._phase_stats["OSD验收"] = time.monotonic() - osd_started_at
 
         report_started_at = time.monotonic()
@@ -1995,7 +2047,7 @@ class JobWorker(QThread):
                 seg = seg_map.get(r.seg_index)
                 if self.cancelled or seg is None:
                     continue
-                want = sampling.expected_count(
+                want = seg.photo_limit if seg.photo_limit >= 0 else sampling.expected_count(
                     s.sampling_mode, arg, self._sampling_span(seg),
                     r.frames, info.fps_float, s.skip_first_frame)
                 if r.seg_index in osd_failed:
@@ -2068,7 +2120,8 @@ class JobWorker(QThread):
         return file_ok
 
     def _verify_output_rows(self, rows: list[SegmentRow],
-                            job_dir: str) -> set[int]:
+                            job_dir: str, *, master_outputs: dict | None = None,
+                            follow: bool = False) -> set[int]:
         """逐段核验正式视频首末 OSD；返回验收失败段号。"""
         failed: set[int] = set()
         for r in rows:
@@ -2081,17 +2134,30 @@ class JobWorker(QThread):
                 r.error = "正式视频缺失，OSD 验收失败"
                 failed.add(r.seg_index)
                 continue
-            checked = verify_output_osd(video, r.clock_start, r.clock_end)
-            if checked["ok"]:
+            reference = master_outputs.get(r.seg_index) if follow and master_outputs is not None else None
+            master_last = reference["actual_last"] if reference else ""
+            checked = verify_output_osd(video, r.clock_start, r.clock_end, master_last=master_last)
+            if not checked["ok"]:
+                last_rule = (f"主镜头末帧 {master_last}（允许差 1 秒）" if master_last else
+                             f"期望 {checked['expected_last']} 或终点边界 "
+                             f"{checked.get('boundary_last', r.clock_end)}")
+                r.error = (
+                    f"OSD验收失败：实际首帧 {checked['actual_start'] or '不可读'}，"
+                    f"期望 {checked['expected_start']}"
+                    f"；实际末帧 {checked['actual_last'] or '不可读'}，"
+                    f"{last_rule}")
+            elif follow and reference is None:
+                r.error = "主镜头对应段未通过验收，无法核对成品视频时长"
+            elif (reference and abs(checked["duration"] - reference["duration"]) > 0.001001):
+                r.error = (f"成品视频时长 {checked['duration']:.3f}s，"
+                           f"主镜头 {reference['duration']:.3f}s")
+            else:
+                if "duration" in checked:
+                    r.duration = round(checked["duration"], 3)
+                if master_outputs is not None and not follow:
+                    master_outputs[r.seg_index] = {**checked, "photos": r.frames_extracted}
                 continue
             r.status = "failed"
-            r.error = (
-                "OSD验收失败："
-                f"实际首帧 {checked['actual_start'] or '不可读'}，"
-                f"期望 {checked['expected_start']}；"
-                f"实际末帧 {checked['actual_last'] or '不可读'}，"
-                f"期望 {checked['expected_last']} 或终点边界 "
-                f"{checked.get('boundary_last', r.clock_end)}")
             failed.add(r.seg_index)
             self.log_signal.emit(
                 "error", f"段 {r.seg_index:04d} {r.error}")
@@ -2248,7 +2314,8 @@ class JobWorker(QThread):
                     return [], PlanStats(mode="encode", policy="frame"), mst["day0"], [], "encode"
         return self._segs_following(mst, info, anchor, camera_tag(path),
                                     bool(s.time_base == "clock"), path=path,
-                                    shortages=shortages)
+                                    shortages=shortages,
+                                    allow_end_drift=True)
 
     def _probe_for(self, path: str, info, fps: float):
         """同一批任务复用端点 OCR 探针，相邻目标不会重复抽同一帧。"""
@@ -2262,9 +2329,91 @@ class JobWorker(QThread):
             return None
         return probe
 
+    def _fit_master_ranges(self, path: str, info, segments: list[Segment],
+                           clock_sec: dict, day0: float, master_gaps) -> tuple[list[Segment], dict]:
+        """正式写盘前，先按原范围核对四路，必要时试统一提前 1 秒和 2 秒。"""
+        s = self.settings
+        fps = info.fps_float
+        if fps <= 0:
+            return segments, clock_sec
+        followers = []
+        for source in self.files:
+            if os.path.normcase(source) == os.path.normcase(path):
+                continue
+            try:
+                media, _, _, _ = self._source_media(source)
+                followers.append((source, media, read_join_gaps(source)))
+            except (OSError, RuntimeError) as exc:
+                self.log_signal.emit("warn", f"无法预核对 {camera_tag(source)}：{exc}")
+                return segments, clock_sec
+        if not followers:
+            return segments, clock_sec
+
+        def fits(seg: Segment, pair: tuple[float, float]) -> bool:
+            wall = day0 + pair[0], day0 + pair[1]
+            if overlaps_filled_gap(master_gaps, seg.start, seg.end, wall):
+                return False
+            if s.extract_frames and self.task != "segment":
+                offsets = sampling.build_offsets(
+                    s.sampling_mode, sampling_arg(s), self._sampling_span(seg),
+                    seg.frames, fps, s.skip_first_frame)
+                if offsets and offsets[-1][1] >= seg.dur - 1e-6:
+                    return False
+            reference = {"tag": camera_tag(path), "day0": day0, "fps": info.fps,
+                         "ranges": [(seg.start, seg.end)], "frames": [seg.frames], "pairs": [pair],
+                         "sample_spans": [seg.sample_span]}
+            for source, media, gaps in followers:
+                if self.cancelled:
+                    return False
+                shortages = []
+                aligned, *_ = self._follow_master(reference, media, source, s, shortages=shortages)
+                if shortages or not aligned:
+                    return False
+                follower = aligned[0]
+                if overlaps_filled_gap(gaps, follower.start, follower.end, wall):
+                    return False
+            return True
+
+        fitted = []
+        pairs = dict(clock_sec)
+        for seg in segments:
+            start, end = pairs[seg.idx]
+            if not self.cancelled and not fits(seg, (start, end)):
+                for seconds in (1, 2):
+                    if self.cancelled or seg.dur <= seconds or (not seg.sample_span and end - seconds <= start):
+                        break
+                    probe = self._probe_for(path, info, fps)
+                    if seg.sample_span:
+                        terminal = seg.end - seconds
+                        landed_epoch = probe(terminal)[1] if callable(probe) else None
+                        if landed_epoch is None:
+                            continue
+                        new_end = round(landed_epoch - day0)
+                    else:
+                        new_end = end - seconds
+                        terminal = self._find_cached_endpoint(
+                            path, day0 + new_end, seg.end - seconds, info.duration, fps, probe=probe)
+                    if terminal is None:
+                        continue
+                    frames = round(terminal * fps) - round(seg.start * fps)
+                    if not 0 < frames < seg.frames:
+                        continue
+                    pair = start, new_end
+                    candidate = replace(seg, frames=frames, target_end=terminal,
+                                        end=seg.start + frames / fps, ts_end=pair[1],
+                                        sample_span=frames / fps if seg.sample_span else 0.0)
+                    if fits(candidate, pair):
+                        seg = candidate
+                        pairs[seg.idx] = pair
+                        self.log_signal.emit("info", f"段 {seg.idx:04d} 四路统一提前 {seconds} 秒结束")
+                        break
+            fitted.append(seg)
+        return fitted, pairs
+
     def _segs_following(self, mst: dict, info, anchor, tag: str = "",
                         use_clock: bool = True, path: str = "",
                         shortages: list[FollowerShortageError] | None = None,
+                        allow_end_drift: bool = False,
                         ) -> tuple[list[Segment], PlanStats, float,
                                    list[tuple[float, float]], str]:
         """按主镜头的内置时间区间，在 (本镜头 + 本镜头锚点) 上重算切点。
@@ -2287,20 +2436,26 @@ class JobWorker(QThread):
         pairs: list[tuple[float, float]] = []
         day0 = mst["day0"]
         has_clock = use_clock and anchor is not None and getattr(anchor, "ok", False)
+        sample_spans = mst.get("sample_spans") or [0.0] * len(mst["ranges"])
 
         for idx, ((p0_m, _p1_m), frames_m, pair) in enumerate(
                 zip(mst["ranges"], mst["frames"], mst["pairs"]), start=1):
             want_b, want_e = float(pair[0]), float(pair[1])
+            physical_span = sample_spans[idx - 1]
             label = (f"段 {idx}：内置时间 "
                      f"{clock_stamp(day0, want_b, False)} → {clock_stamp(day0, want_e, False)}")
             p0, frames = p0_m, frames_m
             if has_clock:
-                got, notes, _own_day0, _own = clock_ranges_to_pts(
-                    [(want_b, want_e)], anchor, info.duration, fps)
+                got, notes, _own_day0, _own = (clock_ranges_to_pts(
+                    [(want_b, want_e)], anchor, info.duration, fps) if not physical_span else ([], [], 0, []))
                 for note in notes:
                     level = "warn" if ("跳过" in note or "收拢" in note) else "info"
                     self.log_signal.emit(level, f"{tag}：{note}")
-                if not got:
+                if physical_span:
+                    near = getattr(anchor, "pts_near_epoch", None)
+                    p0 = (near(day0 + want_b, p0_m, info.duration) if callable(near)
+                          else min(max(0.0, p0_m), info.duration))
+                elif not got:
                     stats.warnings.append(
                         f"{label} 未能定位到本镜头画面，已回退到主镜头 PTS")
                     self.log_signal.emit(
@@ -2313,7 +2468,7 @@ class JobWorker(QThread):
                 # 跟随模式本身只在已选主镜头时进入，起点必须逐帧定位；
                 # 不能因为界面关闭了自动模式的落点选项而退回近似切点。
                 if path:
-                    finder = getattr(self, "_find_cached_endpoint", None)
+                    finder = None if physical_span else getattr(self, "_find_cached_endpoint", None)
                     landed = (finder(path, day0 + want_b, p0, info.duration,
                                      fps, probe=probe)
                               if callable(finder) else
@@ -2357,16 +2512,25 @@ class JobWorker(QThread):
             target_end = p0 + target_duration
             source_end = None
             if has_clock and path:
-                finder = getattr(self, "_find_cached_endpoint", None)
+                finder = None if physical_span else getattr(self, "_find_cached_endpoint", None)
+                end_guess = target_end
+                near = getattr(anchor, "pts_near_epoch", None)
+                if physical_span and callable(near):
+                    end_guess = near(day0 + want_e, target_end, info.duration)
                 landed_end = (finder(path, day0 + want_e, target_end,
                                      info.duration, fps, probe=probe)
                               if callable(finder) else
                               find_pts_for_epoch(
-                                  path, day0 + want_e, target_end,
+                                  path, day0 + want_e, end_guess,
                                   info.duration, fps, probe=probe))
+                if physical_span and callable(probe) and target_end <= info.duration:
+                    _, epoch = probe(max(p0, target_end - 1.0 / master_fps))
+                    # 终点水印可在本秒的中间回拨。优先核对实际等长切口的末帧。
+                    if epoch is not None and -2.0 <= epoch - day0 - want_e <= 1.0:
+                        landed_end = target_end
                 if landed_end is not None and landed_end > p0 + 1e-6:
                     source_end = landed_end
-                elif landed_end is None:
+                elif landed_end is None or physical_span:
                     reason = (
                         f"{tag} 无法在画面中逐帧定位 {label} 的终点；"
                         f"为避免剪错位置，已隔离到 _待调整")
@@ -2393,7 +2557,16 @@ class JobWorker(QThread):
             if source_end is not None:
                 available_seconds = min(
                     available_seconds, max(0.0, source_end - p0))
-            tolerance = max(1.0 / master_fps, 1.0 / max(1e-6, fps)) * 1.25
+                if allow_end_drift and available_seconds + 0.5 / fps < target_duration:
+                    later_end = (finder(path, day0 + want_e + 1.0, target_end,
+                                        info.duration, fps, probe=probe)
+                                 if callable(finder) else
+                                 find_pts_for_epoch(path, day0 + want_e + 1.0, target_end,
+                                                    info.duration, fps, probe=probe))
+                    if later_end is not None and later_end > source_end:
+                        available_seconds = min(info.duration - p0, later_end - p0)
+            tolerance = (0.5 / master_fps if allow_end_drift else
+                         max(1.0 / master_fps, 1.0 / max(1e-6, fps)) * 1.25)
             available = max(0, int(available_seconds * fps + 1e-6))
             if (p0 >= info.duration - 1e-3
                     or available_seconds + tolerance < target_duration):
@@ -2423,7 +2596,7 @@ class JobWorker(QThread):
                 idx=idx, start=p0, end=target_end,
                 target_start=p0, target_end=target_end, frames=frames,
                 ts_offset=pair[0] if has_clock else -1,
-                ts_end=pair[1] if has_clock else -1))
+                ts_end=pair[1] if has_clock else -1, sample_span=physical_span))
             pairs.append((want_b, want_e))
 
         if len(segs) + len(shortages or []) != len(mst["ranges"]):
@@ -2549,6 +2722,8 @@ class JobWorker(QThread):
     @staticmethod
     def _sampling_span(seg) -> float:
         """时间型抽帧按内置时间段计数；无 OSD 时退回本轨实际段长。"""
+        if getattr(seg, "sample_span", 0.0) > 0:
+            return seg.sample_span
         try:
             start = float(getattr(seg, "ts_offset", -1.0))
             end = float(getattr(seg, "ts_end", -1.0))
@@ -2856,7 +3031,7 @@ class JobWorker(QThread):
                 with self._lock:
                     state = RunState(meta_dir) if meta_dir else RunState(
                         os.path.dirname(os.path.dirname(out_path)))
-                    state.mark_seg(seg.idx, status="done", size=r.size_bytes,
+                    state.mark_seg(seg.idx, status="done", size=r.size_bytes, rel_path=r.rel_path,
                                    duration=r.duration, packets=r.packets,
                                    verify_ok=r.verify_ok, error=r.error)
                 return r
@@ -2910,8 +3085,9 @@ class JobWorker(QThread):
                         for name, seconds in self._last_extract_timings.items():
                             _phase_add(f"抽帧-{name}", seconds)
                         # 张数按「段内帧数」算，同一段在任何镜头上都应当是同一张数
-                        want = sampling.expected_count(
-                            s.sampling_mode, arg, self._sampling_span(seg), r.frames,
+                        want = seg.photo_limit if seg.photo_limit >= 0 else sampling.expected_count(
+                            s.sampling_mode, arg, self._sampling_span(seg),
+                            r.frames,
                             info.fps_float,
                             s.skip_first_frame)
                         if r.frames_extracted != want:
@@ -3033,7 +3209,7 @@ class JobWorker(QThread):
 
     def _extract_one(self, row: int, info, seg, r: SegmentRow,
                      frames_root: str, task_dir: str, meta_dir: str = "",
-                     log_dir: str = "", force: bool = False) -> None:
+                     log_dir: str = "", force: bool = False, photo_prefix: str = "") -> None:
         s = self.settings
         self._last_extract_timings = {}
         if r.status not in ("done", "skipped"):
@@ -3048,12 +3224,12 @@ class JobWorker(QThread):
         meta_dir = meta_dir or task_dir
         frame_log_dir = log_dir or os.path.join(meta_dir, "logs")
         os.makedirs(frame_log_dir, exist_ok=True)
-        prefix = build_frame_prefix(self._task_name or self._storage_name or "任务")
+        prefix = build_frame_prefix(photo_prefix or self._task_name or self._storage_name or "任务")
         arg = sampling_arg(s)
         ext = "." + (s.image_format or "jpg")
         # 换个模式 / 参数 / 格式就得重抽，但只认「上次也是同一套口径」的完成记录
         mode_key = f"{s.sampling_mode}:{arg:g}:{ext}"
-        want = sampling.expected_count(
+        want = seg.photo_limit if seg.photo_limit >= 0 else sampling.expected_count(
             s.sampling_mode, arg, self._sampling_span(seg), r.frames,
             info.fps_float, s.skip_first_frame)
         try:

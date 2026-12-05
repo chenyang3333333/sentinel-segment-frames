@@ -9,6 +9,11 @@ from dataclasses import asdict, dataclass, field, fields
 from .paths import config_dir
 
 CONFIG_NAME = "settings.json"
+ENCODER_CHOICES = (
+    ("CPU（兼容）", "cpu"), ("硬件自动", "auto"),
+    ("NVIDIA NVENC", "h264_nvenc"), ("Intel QSV", "h264_qsv"),
+    ("AMD AMF", "h264_amf"), ("Windows MFT", "h264_mf"),
+)
 
 
 @dataclass
@@ -46,6 +51,7 @@ class Settings:
     crf: int = 20
     preset: str = "medium"
     hardware_encoder: str = "cpu"         # cpu | auto | h264_nvenc | h264_qsv | h264_amf | h264_mf
+    merge_encoder: str = ""               # 老配置没有独立选项时沿用原编码器
     auto_encoder_choice: str = ""          # 自动模式首次测速后持久化的实际编码器
     auto_encoder_signature: str = ""       # 硬件/驱动/FFmpeg签名，变化后重新测速
     eta_seconds_per_span: float = 0.0      # 跨启动保留的任务耗时/内容秒数
@@ -110,9 +116,11 @@ def load_settings() -> Settings:
         s.image_format = "jpg"
     if s.performance_mode not in ("auto", "low", "standard"):
         s.performance_mode = "auto"
-    if s.hardware_encoder not in (
-            "cpu", "auto", "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"):
+    encoders = tuple(key for _, key in ENCODER_CHOICES)
+    if s.hardware_encoder not in encoders:
         s.hardware_encoder = "cpu"
+    if s.merge_encoder not in encoders:
+        s.merge_encoder = s.hardware_encoder
     s.container_mode = "mp4"
     return s
 

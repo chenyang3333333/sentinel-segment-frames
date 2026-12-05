@@ -138,6 +138,26 @@ class ClockAnchor:
                 return p
         return max(0.0, epoch - self.offset_at(max(0.0, guess)))
 
+    def pts_near_epoch(self, epoch: float, guess: float, duration: float) -> float:
+        """回拨让同一画面时间出现多次时，选最接近当前播放位置的一次。"""
+        cuts = [event["pts"] for event in self.jump_events() if 0 < event["pts"] < duration]
+        if not cuts:
+            return self.pts_of_epoch(epoch)
+        matches = []
+        boundaries = [0.0, *cuts, duration + 1e-5]
+        for left, right in zip(boundaries, boundaries[1:]):
+            lo, hi = left, right - 1e-5
+            if not self.osd_epoch_at(lo) <= epoch <= self.osd_epoch_at(hi):
+                continue
+            while hi - lo > 1e-5:
+                mid = (lo + hi) / 2.0
+                if self.osd_epoch_at(mid) < epoch:
+                    lo = mid
+                else:
+                    hi = mid
+            matches.append(hi)
+        return min(matches, key=lambda pts: abs(pts - guess)) if matches else self.pts_of_epoch(epoch)
+
     def jump_events(self) -> list[dict]:
         """把 jumps 表整理成界面 / 日志可直接用的「画面时钟跳变」事件（只留突变）。
 
@@ -1295,7 +1315,7 @@ def find_pts_for_epoch(path: str, target: float, guess: float, duration: float,
 
 
 def _frame_probe(path: str, reader: "_Ocr", frame_seconds: float = 1.0 / 30.0,
-                 duration: float = 0.0):
+                 duration: float = 0.0, *, nearby: bool = True):
     """抽帧 + 识别 OSD 的探针，返回 (真实帧 pts, 画面时间)，同一位置只算一次。
 
     曝光过重时单帧 OCR 可能偶发失败，向左右各复查两帧；返回的始终是实际抽到
@@ -1377,7 +1397,7 @@ def _frame_probe(path: str, reader: "_Ocr", frame_seconds: float = 1.0 / 30.0,
 
     def raw(pts: float) -> tuple[float, float | None]:
         first = read_at(pts)
-        if first[1] is not None:
+        if first[1] is not None or not nearby:
             return first
         for step in (-1.0, 1.0, -2.0, 2.0):
             near = pts + step * frame_seconds

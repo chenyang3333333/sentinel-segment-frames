@@ -11,7 +11,7 @@ import time
 from collections import Counter, deque
 from dataclasses import dataclass, replace
 
-from PyQt6.QtCore import (QEvent, QEventLoop, QObject, QRunnable, Qt,
+from PyQt6.QtCore import (QEvent, QEventLoop, QFile, QObject, QRunnable, Qt,
                           QThreadPool, QTimer, pyqtSignal)
 from PyQt6.QtGui import (QAction, QBrush, QColor, QCursor, QDesktopServices,
                          QIcon, QKeySequence, QPainter, QPixmap, QShortcut)
@@ -27,7 +27,8 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QVBoxLayout, QWidget)
 
 from .. import sampling
-from ..config import Settings, load_settings, sampling_arg, save_settings, set_sampling_arg
+from ..config import (ENCODER_CHOICES, Settings, load_settings, sampling_arg,
+                      save_settings, set_sampling_arg)
 from ..clock import (ClockAnchor, _Ocr, _frame_probe, clock_ranges_to_pts,
                      clock_stamp, find_pts_for_epoch, load_cached_clock,
                      read_clock)
@@ -37,7 +38,7 @@ from ..joiner import join_set_root, read_join_gaps, run_join
 from ..landing_cache import LandingCache
 from ..manifest import (camera_short, camera_tag, clean_component, load_payload,
                         rows_from_payload, split_camera)
-from ..pending import archive_pending, pending_counts, repair_pending
+from ..pending import archive_pending, pending_counts, pending_output_dir, repair_pending
 from ..paths import APP_NAME, TOOL_VERSION, allow_run, logs_dir, output_root, source_set_dir
 from ..planner import parse_ranges, plan, plan_ranges, resolve_targets
 from ..probe import keyframe_stats, list_keyframes, probe_media
@@ -45,10 +46,10 @@ from ..preview_proxy import build as build_proxy, ready as proxy_ready
 from ..proc_guard import encode_threads, resolve_low_spec
 from ..quality import pct_to_qv
 from ..report import from_segments, write_report
-from ..segmenter import benchmark_auto_encoder
 from ..session_backup import (discard_session_snapshot, has_batch_snapshot, load_session_snapshot,
                               marks_are_compatible, save_session_snapshot)
-from ..timecode import (format_clock, format_tc, format_tc_short, parse_clock_ranges,
+from ..task_outputs import collect_task_outputs, output_refs, read_task_output_status, task_output_ref
+from ..timecode import (format_clock, format_tc, format_tc_short, job_clock_ranges, marked_master_range, parse_clock_ranges,
                         parse_clock_value, parse_mmss)
 from ..verify import (audit_batch_output, audit_report_markdown,
                       manifest_dirs, verify_task)
@@ -372,7 +373,8 @@ class _JoinTask(QRunnable):
 
     def __init__(self, paths: list[str], output: str, *, preset: str = "medium",
                  crf: int = 20, threads: int = 0,
-                 settings: Settings | None = None, direct: bool = False):
+                 settings: Settings | None = None, direct: bool = False,
+                 encoder: str | None = None):
         super().__init__()
         self.paths = list(paths)
         self.output = output
@@ -381,6 +383,7 @@ class _JoinTask(QRunnable):
         self.threads = int(threads)
         self.settings = settings
         self.direct = direct
+        self.encoder = encoder
         self.cancel_event = threading.Event()
         self.signals = _TaskSignals()
 
@@ -402,27 +405,14 @@ class _JoinTask(QRunnable):
                     pct = max(0, min(99, int(seconds / total[0] * 100)))
                     self.signals.progress.emit(self.output, f"拼接 {pct}%")
 
-            if (self.settings is not None
-                    and self.settings.hardware_encoder == "auto"):
-                needs_probe = (not self.settings.auto_encoder_choice
-                               or not self.settings.auto_encoder_signature)
-                if needs_probe:
-                    self.signals.progress.emit(
-                        self.output, "自动编码器首次本机测速中…")
-                benchmark_auto_encoder(
-                    self.settings, self.paths[0] if self.paths else "")
-                if needs_probe:
-                    self.signals.progress.emit(
-                        self.output,
-                        f"自动编码器：{self.settings.auto_encoder_choice or 'cpu'}")
             result = run_join(
                 self.paths, self.output,
                 on_progress=_phase,
                 on_ffmpeg_progress=_ffmpeg,
-                log_path=os.path.splitext(self.output)[0] + "_拼接_ffmpeg.log",
                 preset=self.preset, crf=self.crf, threads=self.threads,
                 settings=self.settings, cancel=self.cancel_event,
-                direct=self.direct, auto_fill_gaps=not self.direct,
+                direct=self.direct, auto_fill_gaps=not self.direct, encoder=self.encoder,
+                private_report=True,
             )
             self.signals.done.emit(self.output, result)
         except Exception as exc:  # noqa: BLE001
@@ -1022,7 +1012,7 @@ class MainWindow(QMainWindow):
             self, "键位",
             "空格        播放 / 暂停\n"
             "I           设为起点\n"
-            "O           设为终点（自动排进任务，接着标下一段）\n"
+            "O           设为终点（成功加入任务后清除起止标记）\n"
             "回车        把当前起止排进任务\n"
             "Esc         清掉起止标记（任务不动）\n"
             "← →         短按逐帧，长按快速浏览（Shift 1 秒，Ctrl 5 秒）\n"
@@ -1076,6 +1066,9 @@ class MainWindow(QMainWindow):
         if col == 5 and self._task_issues.get(row):
             self._show_task_issues(row)
             return
+        if col == 5 and self._task_results.get(row) == "completed":
+            self._open_job_output(row)
+            return
         parts = self._job_segment_indices(row)
         if not parts:
             return
@@ -1121,17 +1114,68 @@ class MainWindow(QMainWindow):
             return
         self.tbl_jobs.selectRow(row)
 
-    def _sync_jobs(self) -> None:
+    def _sync_jobs(self, *, preserve_progress: bool = False) -> None:
         """任务列表改动后只走这一个口：表格、轨道段块、选中态一次对齐。"""
-        if not self._task_progress_active:
+        self._reload_job_results(preserve_progress=preserve_progress)
+        self._refresh_jobs()
+        self.replan()
+        self._schedule_session_save()
+
+    def _job_output_refs(self, row: int, root: str) -> list[list[str]]:
+        job = self._jobs[row]
+        refs = list(reversed(output_refs(job.get("output_refs"))))
+        if self.files:
+            current = task_output_ref(root, self.files, job, self._job_no(job, row + 1))
+            refs = [current, *[r for r in refs if r != current]]
+        return refs
+
+    def _remember_job_output(self, row: int) -> None:
+        """改设置前保留旧身份，重试仍使用任务表上的新设置。"""
+        if not self.files:
+            return
+        refs = self._job_output_refs(row, self._current_segment_output())
+        self._jobs[row]["output_refs"] = list(reversed(refs))
+
+    def _reload_job_results(self, *, preserve_progress: bool = False) -> None:
+        if self._task_progress_active or self._background_job_running():
+            return
+        if not preserve_progress:
             self._task_progress_values.clear()
             self._task_results.clear()
             self._task_output_locations.clear()
             self._task_issues.clear()
             self._task_result_roots.clear()
-        self._refresh_jobs()
-        self.replan()
-        self._schedule_session_save()
+        if not self.files or not self._jobs:
+            return
+        root = self._current_segment_output()
+        for row, job in enumerate(self._jobs):
+            if preserve_progress and row in self._task_results:
+                continue
+            count = int(job.get("count") or 1)
+            refs = self._job_output_refs(row, root)
+            # 旧快照可能没记录切换前的主镜头。其他字段保持不变，只匹配已有成品的身份。
+            alternatives = (task_output_ref(root, self.files, {**job, "master": master},
+                                            self._job_no(job, row + 1))
+                            for master in ("", *self.files) if master != job.get("master"))
+            for ref in [*refs, *(candidate for candidate in alternatives if candidate not in refs)]:
+                try:
+                    status = read_task_output_status(ref, self.files, count)
+                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                    self.log("warn", f"读取任务输出状态失败：{ref[0]}，{exc}")
+                    continue
+                if status is None:
+                    continue
+                self._task_results[row] = status.result
+                self._task_output_locations[row] = status.locations
+                self._task_result_roots[row] = ref[0]
+                if ref not in refs:
+                    job["output_refs"] = [*output_refs(job.get("output_refs")), ref]
+                if status.issues:
+                    self._task_issues[row] = {
+                        (data[0], data[1]): _TaskIssue(*data) for data in status.issues}
+                if status.result == "completed":
+                    self._task_progress_values[row] = 100
+                break
 
     # ------------------------------------------------------------ 崩溃恢复快照
     def _schedule_session_save(self) -> None:
@@ -1168,7 +1212,9 @@ class MainWindow(QMainWindow):
                          "ranges": j.get("ranges") or "",
                          "master": j.get("master") or "",
                          "label": j.get("label") or "",
-                         "count": int(j.get("count") or 0)})
+                         "count": int(j.get("count") or 0),
+                         "master_selection": j.get("master_selection"),
+                         "output_refs": output_refs(j.get("output_refs"))})
         selected_rows = sorted({i.row() for i in self.tbl_jobs.selectedIndexes()})
         selected_job_no = None
         if selected_rows and 0 <= selected_rows[0] < len(self._jobs):
@@ -1262,7 +1308,7 @@ class MainWindow(QMainWindow):
                 continue
             text = str(job.get("ranges") or "")
             try:
-                pairs = parse_clock_ranges(text)
+                pairs = job_clock_ranges(job)
             except ValueError:
                 continue
             if not pairs:
@@ -1274,7 +1320,9 @@ class MainWindow(QMainWindow):
                 "no": int(no) if no.isdecimal() else len(restored) + 1,
                 "name": str(job.get("name") or ""), "ranges": text,
                 "master": files.get(master_key, ""),
-                "label": self._range_label(text, True), "count": len(pairs),
+                "label": str(job.get("label") or self._range_label(text, True)), "count": len(pairs),
+                "master_selection": job.get("master_selection"),
+                "output_refs": output_refs(job.get("output_refs")),
             })
         if not restored:
             QMessageBox.warning(self, "恢复本套任务", "快照里没有有效的分段任务。")
@@ -1385,7 +1433,7 @@ class MainWindow(QMainWindow):
                 continue
             text = str(j.get("ranges") or "").strip()
             try:
-                pairs = parse_clock_ranges(text)
+                pairs = job_clock_ranges(j)
             except ValueError:
                 dropped += 1
                 continue
@@ -1401,7 +1449,9 @@ class MainWindow(QMainWindow):
                              "no": int(no) if str(no).isdigit() else len(restored) + 1,
                              "name": str(j.get("name") or ""),
                              "label": str(j.get("label") or ""),
-                             "count": len(pairs)})
+                             "count": len(pairs),
+                             "master_selection": j.get("master_selection"),
+                             "output_refs": output_refs(j.get("output_refs"))})
         files = [p for p in (data.get("files") or [])
                  if isinstance(p, str) and os.path.exists(p)]
         dropped_files = len(data.get("files") or []) - len(files)
@@ -2260,7 +2310,7 @@ class MainWindow(QMainWindow):
         outrow = QHBoxLayout()
         outrow.addWidget(self._field("合并输出根"))
         self.ed_merge_root = QLineEdit()
-        self.ed_merge_root.setPlaceholderText("每个任务按文件夹名写入这里的子目录")
+        self.ed_merge_root.setPlaceholderText("选择输出根目录，成品放入与原素材同名的文件夹")
         outrow.addWidget(self.ed_merge_root, 1)
         btn_out = QPushButton("浏览…")
         btn_out.clicked.connect(self.pick_merge_root)
@@ -2280,6 +2330,13 @@ class MainWindow(QMainWindow):
         self.cmb_merge_mode.setCurrentIndex(-1)
         self.cmb_merge_mode.currentIndexChanged.connect(self._on_merge_mode_changed)
         mode_row.addWidget(self.cmb_merge_mode, 1)
+        mode_row.addWidget(QLabel("重编码"))
+        self.cmb_merge_encoder = QComboBox()
+        for text, value in ENCODER_CHOICES:
+            self.cmb_merge_encoder.addItem(text, value)
+        self.cmb_merge_encoder.setToolTip(
+            "仅在合并需要重编码时使用。硬件编码失败会回退 CPU；能快速复制时优先复制。")
+        mode_row.addWidget(self.cmb_merge_encoder)
         v.addLayout(mode_row)
         self._refresh_merge_start_button()
 
@@ -2488,6 +2545,20 @@ class MainWindow(QMainWindow):
                 self.tbl_frame_results.setItem(row, col, cell)
 
     @staticmethod
+    def _merge_direction(folder: str, videos: list[str]) -> str:
+        name = os.path.basename(os.path.normpath(folder)).casefold()
+        names = {"左": "左", "右": "右", "前": "前", "后": "后",
+                 "left": "左", "right": "右", "front": "前", "rear": "后", "back": "后",
+                 "l": "左", "r": "右", "f": "前", "b": "后"}
+        direction = names.get(name)
+        if direction:
+            return direction
+        if re.fullmatch(r"[左右前后](?:侧|置|镜头|侧镜头|置镜头)", name):
+            return name[0]
+        cameras = {names.get(split_camera(path)[1].casefold(), "") for path in videos}
+        return next(iter(cameras)) if len(cameras) == 1 else ""
+
+    @staticmethod
     def _videos_in_folder(folder: str) -> list[str]:
         exts = {".mp4", ".mov", ".mkv", ".avi", ".ts", ".m2ts",
                 ".mts", ".dav", ".flv", ".wmv"}
@@ -2497,7 +2568,7 @@ class MainWindow(QMainWindow):
             return []
         return [os.path.join(folder, n) for n in names
                 if os.path.isfile(os.path.join(folder, n))
-                and not n.lower().endswith("_合并.mp4")
+                and not n.lower().endswith(("_合并.mp4", "_merged.mp4"))
                 and os.path.splitext(n)[1].lower() in exts]
 
     def _merge_sources(self, task: dict) -> list[str]:
@@ -2536,7 +2607,7 @@ class MainWindow(QMainWindow):
             known.add(key)
             self._merge_tasks.append({
                 "folder": path, "status": "待处理", "progress": "0%",
-                "output": "",
+                "output": "", "source_root": folder,
             })
         self.refresh_merge_tasks()
 
@@ -2550,7 +2621,7 @@ class MainWindow(QMainWindow):
         known = {os.path.normcase(os.path.abspath(t["folder"])): t
                  for t in self._merge_tasks}
         for path in paths:
-            if os.path.basename(path).lower().endswith("_合并.mp4"):
+            if os.path.basename(path).lower().endswith(("_合并.mp4", "_merged.mp4")):
                 continue
             folder = os.path.dirname(os.path.abspath(path))
             key = os.path.normcase(folder)
@@ -2563,6 +2634,7 @@ class MainWindow(QMainWindow):
             task = {
                 "folder": folder, "status": "待处理",
                 "progress": "0%", "output": "", "files": [path],
+                "source_root": os.path.dirname(folder) if self._merge_direction(folder, []) else folder,
             }
             known[key] = task
             self._merge_tasks.append(task)
@@ -2597,10 +2669,12 @@ class MainWindow(QMainWindow):
         total_weight = 0.0
         done_weight = 0.0
         merge_root = self._selected_merge_root()
+        merge_mode = self.cmb_merge_mode.currentData()
         for task in self._merge_tasks:
             videos = self._merge_sources(task)
             weight = max(1, len(videos))
-            if task.get("merge_root") and task["merge_root"] != merge_root:
+            if task.get("merge_root") and (task["merge_root"] != merge_root
+                                           or task.get("merge_mode") != merge_mode):
                 task = {"folder": task["folder"]}
             pct = self._merge_progress_pct(task)
             total_weight += weight
@@ -2643,6 +2717,7 @@ class MainWindow(QMainWindow):
                 for name in names:
                     low = name.lower()
                     if not (low.endswith("_合并.mp4")
+                            or re.fullmatch(r"[左右前后]_merged\.mp4", low)
                             or re.search(r"_合并\.part\.[^.]+$", low)):
                         continue
                     path = os.path.join(base, name)
@@ -2653,7 +2728,7 @@ class MainWindow(QMainWindow):
                     except OSError:
                         mtime = 0.0
                     item = {
-                        "task": os.path.basename(base),
+                        "task": re.split(r"_合并|_merged", name, maxsplit=1, flags=re.IGNORECASE)[0],
                         "path": path,
                         "mtime": mtime,
                         "status": "失败" if ".part." in low else "完成",
@@ -2705,12 +2780,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "载入分段队列", "请先选中一条合并结果。")
             return
         selected = item.text()
-        group = os.path.normcase(os.path.dirname(os.path.dirname(selected)))
+        group = self._merge_result_group(selected)
         paths = []
         for index in range(self.tbl_merge_results.rowCount()):
             path = self.tbl_merge_results.item(index, 1).text()
             if (self.tbl_merge_results.item(index, 2).text() == "完成"
-                    and os.path.normcase(os.path.dirname(os.path.dirname(path))) == group
+                    and self._merge_result_group(path) == group
                     and os.path.isfile(path)):
                 paths.append(path)
         if not paths:
@@ -2731,10 +2806,13 @@ class MainWindow(QMainWindow):
         self.add_paths(paths)
         self.tabs.setCurrentIndex(1)
 
+    @staticmethod
+    def _merge_result_group(path: str) -> str:
+        return join_set_root(path) or os.path.normcase(os.path.dirname(os.path.abspath(path)))
+
     def _selected_merge_root(self) -> str:
         root = self.ed_merge_root.text().strip()
-        mode = self.cmb_merge_mode.currentText() if self.cmb_merge_mode.currentIndex() >= 0 else ""
-        return os.path.abspath(os.path.join(root, mode)) if root and mode else ""
+        return os.path.abspath(root) if root else ""
 
     def _on_merge_mode_changed(self) -> None:
         self._refresh_merge_start_button(not self._task_is_running())
@@ -2791,7 +2869,9 @@ class MainWindow(QMainWindow):
             return
         task = self._merge_tasks[row]
         if (task.get("status") not in ("失败", "已停止")
-                or (task.get("merge_root") and task["merge_root"] != self._selected_merge_root())):
+                or (task.get("merge_root") and (
+                    task["merge_root"] != self._selected_merge_root()
+                    or task.get("merge_mode") != self.cmb_merge_mode.currentData()))):
             QMessageBox.information(self, "重试本路", "这一路没有失败或停止。")
             return
         self.start_merge_one(task["folder"])
@@ -2801,6 +2881,7 @@ class MainWindow(QMainWindow):
             return
         if not self._merge_queue:
             self.cmb_merge_mode.setEnabled(True)
+            self.cmb_merge_encoder.setEnabled(True)
             self._refresh_merge_start_button()
             self.btn_merge_pause.setEnabled(False)
             self.btn_merge_pause.setText("暂停")
@@ -2833,48 +2914,59 @@ class MainWindow(QMainWindow):
             self._run_next_merge()
             return
         name = clean_component(os.path.basename(os.path.normpath(folder)), 80)
-        direct = self.cmb_merge_mode.currentData() == "direct"
+        merge_mode = self.cmb_merge_mode.currentData()
+        encoder = self.cmb_merge_encoder.currentData()
         merge_root = self._selected_merge_root()
-        parent = os.path.normcase(os.path.dirname(os.path.abspath(folder)))
-        siblings = [entry for entry in self._merge_tasks
-                    if os.path.normcase(os.path.dirname(os.path.abspath(entry["folder"]))) == parent]
-        group = tuple(sorted(entry["folder"] for entry in siblings))
-        sources = [path for sibling in siblings for path in self._merge_sources(sibling)]
+        source_root = os.path.abspath(task.get("source_root") or folder)
+        set_name = os.path.basename(os.path.normpath(source_root))
+        direction = self._merge_direction(folder, videos)
+        output_dir = os.path.join(merge_root, set_name)
+        output = os.path.join(output_dir, f"{direction}_merged.mp4")
         try:
+            if not os.path.isdir(merge_root):
+                raise OSError("请先创建并选择合并输出目录")
+            if not set_name or not direction:
+                raise OSError("无法识别镜头方向，请检查左、右、前、后方向文件夹的名称")
+            if os.path.normcase(os.path.realpath(output_dir)) == os.path.normcase(os.path.realpath(source_root)):
+                raise OSError("成品目录和原素材目录重合，请选择其他输出根目录")
+            for other in self._merge_tasks:
+                other_root = os.path.abspath(other.get("source_root") or other["folder"])
+                if (os.path.normcase(other_root) != os.path.normcase(source_root)
+                        and os.path.normcase(os.path.basename(other_root)) == os.path.normcase(set_name)):
+                    raise OSError(f"有不同来源同名的素材套「{set_name}」，请分开选择输出根目录")
+            if os.path.isdir(output_dir) and any(
+                    not re.fullmatch(r"[左右前后]_merged\.mp4", entry, re.IGNORECASE)
+                    or not os.path.isfile(os.path.join(output_dir, entry))
+                    for entry in os.listdir(output_dir)):
+                raise OSError(f"同名输出目录已有其他内容，请选择空目录：{output_dir}")
             input_signature = []
             for path in videos:
                 st = os.stat(path)
                 input_signature.append((os.path.normcase(path), st.st_size, st.st_mtime_ns))
-            if (task.get("merge_root") == merge_root and task.get("group") == group
-                    and os.path.isdir(task.get("batch") or "")
-                    and (task.get("status") in ("失败", "已停止")
-                         or task.get("input_signature") == input_signature)):
-                batch = task["batch"]
-            else:
-                batch = source_set_dir(merge_root, sources, create=True)
-            out_dir = os.path.join(batch, name)
-            os.makedirs(out_dir, exist_ok=True)
         except OSError as exc:
-            task.update(status="失败", error=str(exc))
-            self.log("error", f"合并输出目录不可用：{exc}")
+            task.update(status="失败", error=str(exc), merge_root=merge_root, merge_mode=merge_mode)
+            self.refresh_merge_tasks()
+            self.log("error", f"合并输入或输出目录不可用：{exc}")
             self._run_next_merge()
             return
-        output = os.path.join(out_dir, f"{name}_合并.mp4")
-        task.update(merge_root=merge_root, group=group, batch=batch,
-                    input_signature=input_signature, output=output)
-        if os.path.isfile(output) and join_set_root(output) == os.path.normcase(batch):
-            task.update(status="完成", progress="100%")
-            task.pop("error", None)
+        if (task.get("status") == "完成" and task.get("merge_root") == merge_root
+                and task.get("merge_mode") == merge_mode
+                and task.get("merge_encoder") == encoder
+                and task.get("input_signature") == input_signature and task.get("output") == output
+                and os.path.isfile(output)):
             self.refresh_merge_tasks()
             self.log("info", f"保留已完成的合并结果：{output}")
             self._run_next_merge()
             return
+        task.update(merge_root=merge_root, merge_mode=merge_mode, merge_encoder=encoder,
+                    input_signature=input_signature, output=output)
         task.pop("error", None)
         task["status"] = "处理中"
         task["progress"] = "0%"
         self.refresh_merge_tasks()
         self._merge_current_folder = folder
         self.cmb_merge_mode.setEnabled(False)
+        self.cmb_merge_encoder.setEnabled(False)
         self.btn_join.setEnabled(False)
         self.btn_merge_pause.setEnabled(True)
         self.btn_merge_pause.setText("暂停")
@@ -2890,7 +2982,8 @@ class MainWindow(QMainWindow):
             self.log("info", "低配置保护：合并重编码切换到 veryfast，CRF 保持 20")
         self._join_task = _JoinTask(
             videos, output, preset=preset, crf=20, threads=encode_threads(),
-            settings=run_settings, direct=direct)
+            settings=run_settings, direct=merge_mode == "direct",
+            encoder=encoder)
         self._join_task.signals.progress.connect(self._on_merge_progress)
         self._join_task.signals.done.connect(self._on_merge_done)
         self._join_task.signals.error.connect(self._on_merge_error)
@@ -3048,13 +3141,7 @@ class MainWindow(QMainWindow):
         self.cmb_preset.setCurrentText("medium")
         row4.addWidget(self.cmb_preset)
         self.cmb_encoder = QComboBox()
-        for text, value in (
-                ("CPU（兼容）", "cpu"),
-                ("硬件自动", "auto"),
-                ("NVIDIA NVENC", "h264_nvenc"),
-                ("Intel QSV", "h264_qsv"),
-                ("AMD AMF", "h264_amf"),
-                ("Windows MFT", "h264_mf")):
+        for text, value in ENCODER_CHOICES:
             self.cmb_encoder.addItem(text, value)
         self.cmb_encoder.setToolTip(
             "默认使用 CPU x264。硬件编码仅在所选编码器可用时生效，"
@@ -3129,6 +3216,8 @@ class MainWindow(QMainWindow):
         self.cmb_preset.setCurrentText(s.preset)
         self.cmb_encoder.setCurrentIndex(
             max(0, self.cmb_encoder.findData(s.hardware_encoder)))
+        self.cmb_merge_encoder.setCurrentIndex(
+            max(0, self.cmb_merge_encoder.findData(s.merge_encoder or s.hardware_encoder)))
         self._sync_encoder_combo_text()
         self.ed_wallclock.setText(s.base_wallclock)
         self.ck_verify.setChecked(s.verify_after)
@@ -3222,6 +3311,7 @@ class MainWindow(QMainWindow):
         s.crf = self.sp_crf.value()
         s.preset = self.cmb_preset.currentText()
         s.hardware_encoder = self.cmb_encoder.currentData() or "cpu"
+        s.merge_encoder = self.cmb_merge_encoder.currentData() or "cpu"
         s.base_wallclock = self.ed_wallclock.text().strip()
         s.verify_after = self.ck_verify.isChecked()
         s.keep_pts = self.ck_keep_pts.isChecked()
@@ -3544,8 +3634,11 @@ class MainWindow(QMainWindow):
                 if anchor is None or not getattr(anchor, "ok", False):
                     value = float(seconds)
                 else:
-                    value = float(master_anchor.pts_of_epoch(
-                        anchor.osd_epoch_at(seconds)))
+                    epoch = anchor.osd_epoch_at(seconds)
+                    near = getattr(master_anchor, "pts_near_epoch", None)
+                    value = float(near(epoch, seconds, master_info.duration)
+                                  if callable(near) and master_info is not None
+                                  else master_anchor.pts_of_epoch(epoch))
             if master_info is not None:
                 value = min(max(0.0, value), float(master_info.duration or value))
             return value
@@ -3557,6 +3650,8 @@ class MainWindow(QMainWindow):
         value = max(0.0, float(seconds))
         if master_info is not None:
             value = min(value, float(master_info.duration or value))
+        info = (self.cur_info if path == self.cur_path else
+                (self.cache.get(path) or {}).get("info"))
         if (master_anchor is not None and getattr(master_anchor, "ok", False)
                 and self._timeline_base_epoch is not None
                 and master_path
@@ -3564,9 +3659,10 @@ class MainWindow(QMainWindow):
             anchor = self._anchor_for_path(path)
             if anchor is not None and getattr(anchor, "ok", False):
                 target_epoch = master_anchor.osd_epoch_at(value)
-                value = float(anchor.pts_of_epoch(target_epoch))
-        info = (self.cur_info if path == self.cur_path else
-                (self.cache.get(path) or {}).get("info"))
+                near = getattr(anchor, "pts_near_epoch", None)
+                value = float(near(target_epoch, value, info.duration)
+                              if callable(near) and info is not None
+                              else anchor.pts_of_epoch(target_epoch))
         if info is not None:
             value = min(max(0.0, value), info.duration)
         return max(0.0, float(value))
@@ -3907,7 +4003,7 @@ class MainWindow(QMainWindow):
                     os.path.normcase(os.path.abspath(path)):
                 continue
             segs = self._job_geometry.segments(
-                path, anchor, info, job.get("ranges") or "")
+                path, anchor, info, job.get("ranges") or "", job)
             if segs:
                 out.append((
                     f"{self._job_no(job, owner + 1):02d}", owner, segs))
@@ -4037,11 +4133,10 @@ class MainWindow(QMainWindow):
         if os.path.normcase(job.get("master") or "") == os.path.normcase(master):
             return False
         self._snapshot()
+        self._remember_job_output(row)
         job["master"] = master
-        self._refresh_jobs()
+        self._sync_jobs(preserve_progress=True)
         self.tbl_jobs.selectRow(row)
-        self._sync_tracks()
-        self._schedule_session_save()
         return True
 
     def _auto_master(self, paths: list[str]) -> str:
@@ -4146,7 +4241,7 @@ class MainWindow(QMainWindow):
         items: list[tuple[float, float, int]] = []
         for idx, job in enumerate(self._jobs):
             try:
-                pairs = parse_clock_ranges(job.get("ranges") or "")
+                pairs = job_clock_ranges(job)
             except ValueError:
                 continue
             for a, b in pairs:
@@ -4209,6 +4304,9 @@ class MainWindow(QMainWindow):
         if owner < 0 or owner >= len(self._jobs):
             self.lbl_mark.setText(f"{text} 找不到对应任务，未删除")
             return
+        if not self._confirm_remove_jobs([owner], "删除轨道任务"):
+            return
+        self._remove_saved_job_rows([owner])
         job = self._jobs[owner]
         self._snapshot()
         self._jobs.pop(owner)
@@ -4924,15 +5022,16 @@ class MainWindow(QMainWindow):
             self.lbl_plan.setText(
                 "<span style='color:#ff8a80'>未读到画面时间水印，无法按画面时间切分</span>")
             return
+        pinned = any(marked_master_range(job) for job in self._jobs)
         try:
-            ranges_osd = parse_clock_ranges(self._plan_ranges_text())
+            ranges_osd = parse_clock_ranges(self._plan_ranges_text()) if not pinned else []
         except ValueError as exc:
             self.cur_segments = []
             self._seg_owner = []
             self.timeline.set_segments([])
             self.lbl_plan.setText(f"<span style='color:#ff8a80'>{html.escape(str(exc))}</span>")
             return
-        if not ranges_osd:
+        if not ranges_osd and not pinned:
             self.cur_segments = []
             self._seg_owner = []
             self.timeline.set_segments([])
@@ -4942,6 +5041,17 @@ class MainWindow(QMainWindow):
                 + (f"（已排 {n} 条）" if n else "") + "</span>")
             return
         # 输入时间四舍五入到最近整秒，段长按帧数固定（四个镜头帧数一致）
+        if pinned:
+            items = [(seg, row) for row, job in enumerate(self._jobs)
+                     for seg in self._job_geometry.segments(
+                         self.cur_path, anchor, info, job.get("ranges") or "", job)]
+            items.sort(key=lambda item: item[0].start)
+            self.cur_segments = [replace(seg, idx=index) for index, (seg, _) in enumerate(items, 1)]
+            self._seg_owner = [row for _, row in items]
+            self._cur_clock_pairs = []
+            self.timeline.set_segments(self._display_segments(self.cur_segments))
+            self.lbl_plan.setText(f"{len(items)} 段｜选区按主镜头实际位置保留")
+            return
         ranges, clock_notes, day0, clock_pairs = clock_ranges_to_pts(
             ranges_osd, anchor, info.duration, fps)
         if not ranges:
@@ -5207,8 +5317,8 @@ class MainWindow(QMainWindow):
         return _dt.datetime.combine(d.date(), _dt.time()).timestamp()
 
     def _mark_source(self) -> tuple[str, object | None, object | None]:
-        """新建任务使用当前预览轨道自己的时钟；横轴仍由已选任务决定。"""
-        path = self.cur_path or (self.cmb_master.currentData() or "")
+        """选段和横轴统一使用主镜头；预览其他镜头时仍保留主镜头口径。"""
+        path = self._timeline_master_path(self._sibling_tracks(self.cur_path)) or self.cur_path
         anchor = self._anchor_for_path(path) if path else None
         info = (self.cur_info if path == self.cur_path else
                 (self.cache.get(path) or {}).get("info"))
@@ -5333,24 +5443,9 @@ class MainWindow(QMainWindow):
         if which == "out":
             before = len(self._jobs)
             self.commit_mark_range(snapshot=False)
-            if len(self._jobs) > before:      # 真排进去了才接着标下一段
-                self._chain_next()
-
-    def _chain_next(self) -> None:
-        """排完一段就接着标下一段：播放头跳到终点，起点接到终点，终点留空。
-
-        连标 11 段时不用反复把播放器拖回去；标错了 Ctrl+Z 一步退回。
-        """
-        if self.mark_out is None:
-            return
-        end = self.mark_out
-        self.seek_preview(end)
-        self.mark_in, self.mark_out = end, None
-        self.ed_mark_in.setText(self._mark_text(end))
-        self.ed_mark_out.clear()
-        self._sync_marks()
-        self.lbl_mark.setText(
-            f"已排 {len(self._jobs)} 条｜起点接到 {self._mark_text(end)}，接着标终点")
+            if len(self._jobs) > before:
+                self.clear_marks()
+                self.lbl_mark.setText(f"已排 {len(self._jobs)} 条｜下一段请先设起点")
 
     def on_mark_moved(self, which: str, seconds: float) -> None:
         """在时间轴上拖动「起」/「止」标记。"""
@@ -5446,6 +5541,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "时间段有误", "终点必须大于起点。")
             return
         mark_master, _mark_anchor, _mark_info = self._mark_source()
+        selection = None
         if self.clock_mode():
             path, anchor, info = self._mark_source()
             if not path or anchor is None or not anchor.ok:
@@ -5462,18 +5558,21 @@ class MainWindow(QMainWindow):
             eo = anchor.osd_epoch_at(local_out)
             start = round(ei - self._day_base(ei)) % 86400
             end = round(eo - self._day_base(eo)) % 86400
-            if end <= start:
-                QMessageBox.information(
-                    self, "这一段跨了零点",
-                    "时间段是「当天时:分:秒」口径，跨零点请分两次各标一段。")
-                return
             # 标记也吸附到整秒，进度条上看得到实际会切的位置
             d_in = int((ei - base) // 86400)
             d_out = int((eo - base) // 86400)
             snapped_in = base + d_in * 86400 + start
             snapped_out = base + d_out * 86400 + end
-            local_in = anchor.pts_of_epoch(snapped_in)
-            local_out = anchor.pts_of_epoch(snapped_out)
+            mapped_in = anchor.pts_of_epoch(snapped_in)
+            mapped_out = anchor.pts_of_epoch(snapped_out)
+            if (end <= start or getattr(anchor, "jump_crossing", lambda *_: False)(
+                    max(0.0, local_in - 1.0), local_out + 1.0)
+                    or abs(mapped_in - local_in) > 1.0 or abs(mapped_out - local_out) > 1.0):
+                start, end = int(ei - base), int(eo - base)
+                selection = {"source": path, "pts": [local_in, local_out],
+                             "clock": [start, end], "day": base}
+            else:
+                local_in, local_out = mapped_in, mapped_out
             if info is not None:
                 local_in = min(max(0.0, local_in), info.duration)
                 local_out = min(max(0.0, local_out), info.duration)
@@ -5489,7 +5588,7 @@ class MainWindow(QMainWindow):
                                  f"{format_tc_short(self.cur_info.duration)}，超出部分会被截断")
             line = f"{format_tc_short(start)}-{format_tc_short(end)}"
         self._sync_marks()
-        self._push_job(line, master=mark_master, snapshot=snapshot)
+        self._push_job(line, master=mark_master, snapshot=snapshot, selection=selection)
         self._schedule_replan()
 
     # ------------------------------------------------------------ 撤销
@@ -5529,13 +5628,14 @@ class MainWindow(QMainWindow):
         """
         return max((self._job_no(j, 0) for j in self._jobs), default=0) + 1
 
-    def _push_job(self, text: str, master: str | None = None, snapshot: bool = True) -> bool:
+    def _push_job(self, text: str, master: str | None = None, snapshot: bool = True,
+                  selection: dict | None = None) -> bool:
         """把一段「起-止」排进任务列表；同一段 + 同一主镜头不重复加。"""
         if not allow_run("add_job"):
             return False
         text = (text or "").strip()
         try:
-            pairs = parse_clock_ranges(text)
+            pairs = job_clock_ranges({"ranges": text, "master_selection": selection})
         except ValueError as exc:
             QMessageBox.warning(self, "时间段有误", str(exc))
             return False
@@ -5544,6 +5644,7 @@ class MainWindow(QMainWindow):
         if master is None:
             master = self.cur_path or (self.cmb_master.currentData() or "")
         if any(j.get("ranges") == text and (j.get("master") or "") == master
+               and j.get("master_selection") == selection
                for j in self._jobs):
             self.lbl_mark.setText(f"{text} 已在任务列表里（换个终点或换主镜头会另排一条）")
             return False
@@ -5553,7 +5654,7 @@ class MainWindow(QMainWindow):
             self._snapshot()
         no = self._next_job_no()
         self._jobs.append({"ranges": text, "master": master, "no": no, "name": "",
-                           "label": label, "count": len(pairs)})
+                           "label": label, "count": len(pairs), "master_selection": selection})
         self._sync_jobs()                     # 表格 + 轨道段块一起更新，别只更新一半
         self._select_job(len(self._jobs) - 1)
         self.tbl_jobs.scrollToBottom()
@@ -5585,10 +5686,14 @@ class MainWindow(QMainWindow):
         self._refresh_jobs()
 
     def del_job(self) -> None:
-        rows = sorted({i.row() for i in self.tbl_jobs.selectedIndexes()}, reverse=True)
+        rows = sorted({i.row() for i in self.tbl_jobs.selectedIndexes()
+                       if 0 <= i.row() < len(self._jobs)}, reverse=True)
         if not rows:
             QMessageBox.information(self, "提示", "先在任务列表里选一行（可按住 Ctrl 多选）。")
             return
+        if not self._confirm_remove_jobs(rows, "删除所选任务"):
+            return
+        self._remove_saved_job_rows(rows)
         self._snapshot()
         for r in rows:
             if 0 <= r < len(self._jobs):
@@ -5601,12 +5706,94 @@ class MainWindow(QMainWindow):
         if not self._jobs:
             self._clear_track_selection()
             return
+        if not self._confirm_remove_jobs(list(range(len(self._jobs))), "清空任务列表"):
+            return
+        self._remove_saved_job_rows(list(range(len(self._jobs))))
         self._snapshot()
         self._jobs.clear()
         self._job_geometry.clear()
         self._sync_jobs()                       # 立刻把轨道上的段块也清掉，别留残影
         self._clear_track_selection()
         self.log("info", "已清空任务列表")
+
+    def _remove_saved_job_rows(self, rows: list[int]) -> None:
+        """从每个相关素材套的恢复快照移除同一任务，保留其他已保存的条目。"""
+        current = self._current_segment_output() if self.files else ""
+        keys_by_root: dict[str, set[str]] = {}
+        for row in rows:
+            for root, _, identity in self._job_output_refs(row, current):
+                keys_by_root.setdefault(root, set()).add(identity)
+        for root, identities in keys_by_root.items():
+            snapshot = load_session_snapshot(batch_dir=root)
+            if snapshot is None:
+                continue
+            files = snapshot.get("files")
+            jobs = snapshot.get("jobs")
+            if not isinstance(files, list) or not all(isinstance(p, str) for p in files) or not isinstance(jobs, list):
+                continue
+            kept = []
+            for i, job in enumerate(jobs, 1):
+                if isinstance(job, dict):
+                    ref = task_output_ref(root, files, job, self._job_no(job, i))
+                    known = {ref[2], *(item[2] for item in output_refs(job.get("output_refs")))}
+                    if identities & known:
+                        continue
+                kept.append(job)
+            if len(kept) != len(jobs):
+                ok, message = save_session_snapshot(kept, {}, files, batch_dir=root)
+                if not ok:
+                    self.log("warn", f"未能更新删除后的任务快照：{root}（{message}）")
+
+    def _confirm_remove_jobs(self, rows: list[int], title: str) -> bool:
+        if self._background_job_running() or self._pending_job_rows:
+            QMessageBox.information(self, title, "请等正在处理或排队的任务结束后再删除。")
+            return False
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.question(
+            self, title,
+            f"是否同步删除这 {len(rows)} 条任务的输出？\n\n"
+            "是：将对应的视频、抽帧图片、清单、日志和待调整产物移入回收站。\n"
+            "否：只删除任务，保留输出。\n"
+            "取消：保留任务和输出。",
+            buttons.Yes | buttons.No | buttons.Cancel, buttons.No)
+        if answer == buttons.No:
+            return True
+        if answer != buttons.Yes:
+            return False
+
+        refs = []
+        current_root = self._current_segment_output()
+        for row in rows:
+            job = self._jobs[row]
+            refs.extend(output_refs(job.get("output_refs")))
+            if self.files:
+                for root in {current_root, self._task_result_roots.get(row)} - {None, ""}:
+                    refs.append(task_output_ref(root, self.files, job, self._job_no(job, row + 1)))
+        try:
+            media, records = collect_task_outputs(
+                refs, frames_root=self.ed_frames_out.text().strip(), sources=self.files)
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            QMessageBox.warning(self, title, f"未能确认任务的输出路径，已保留任务。\n{exc}")
+            return False
+        removed = 0
+        for group in (media, records):
+            failures = []
+            for path in group:
+                if not path.exists():
+                    continue
+                ok, _ = QFile.moveToTrash(str(path))
+                if ok:
+                    removed += 1
+                else:
+                    failures.append(str(path))
+            if failures:
+                QMessageBox.warning(
+                    self, title, f"已移入回收站 {removed} 项，以下输出未能移入。"
+                    "\n任务仍在列表中，可处理后重试。\n\n"
+                    + "\n".join(failures[:8]) + ("\n……" if len(failures) > 8 else ""))
+                return False
+        self.log("info", f"任务输出已移入回收站 {removed} 项" if removed else "未找到可确认归属的任务输出")
+        return True
 
     # ------------------------------------------------------ 任务表：改时间 / 批量主镜头 / 复制行
     def _jobs_context_menu(self, pos) -> None:
@@ -5621,6 +5808,10 @@ class MainWindow(QMainWindow):
             if parts:
                 self._add_job_segment_actions(menu.addMenu("定位到分段"), row, parts)
                 menu.addSeparator()
+            if self._task_output_locations.get(row) or any(
+                    issue.pending for issue in self._task_issues.get(row, {}).values()):
+                open_output = menu.addAction("打开这条任务的输出目录")
+                open_output.triggered.connect(lambda _checked=False, r=row: self._open_job_output(r))
         sub = menu.addMenu(f"选中 {len(rows)} 条：主镜头设为")
         cams = [p for p in self.files]
         seen: set[str] = set()
@@ -5654,9 +5845,10 @@ class MainWindow(QMainWindow):
         self._snapshot()
         for r in rows:
             if 0 <= r < len(self._jobs):
+                self._remember_job_output(r)
                 self._jobs[r]["master"] = master
                 n += 1
-        self._sync_jobs()
+        self._sync_jobs(preserve_progress=True)
         who = camera_tag(master) if master else "自动"
         self.log("info", f"{n} 条任务的主镜头设为 {who}")
 
@@ -5672,6 +5864,7 @@ class MainWindow(QMainWindow):
         for r in rows:
             if 0 <= r < len(self._jobs):
                 j = dict(self._jobs[r])
+                j.pop("output_refs", None)
                 j["no"] = self._next_job_no()
                 if (j.get("name") or "").strip():
                     j["name"] = ""
@@ -5697,6 +5890,10 @@ class MainWindow(QMainWindow):
     def reset_jobs(self) -> None:
         """重置：任务列表、轨道上的段块、首尾标记、选中态一起清空。"""
         n = len(self._jobs)
+        if n and not self._confirm_remove_jobs(list(range(n)), "重置任务列表"):
+            return
+        if n:
+            self._remove_saved_job_rows(list(range(n)))
         self._snapshot()
         self._jobs.clear()
         self.clear_marks()
@@ -5761,6 +5958,8 @@ class MainWindow(QMainWindow):
                             item.setToolTip("点击定位到本任务的起点")
                     elif j == 5:
                         item.setToolTip("点击查看异常" if self._task_issues.get(i)
+                                        else "上次输出已完成，点击打开这条任务的成品目录"
+                                        if self._task_results.get(i) == "completed"
                                         else "显示任务的处理进度或最终结果")
                         item.setIcon(self._status_dot(v))
                     # 名称、时间段直接双击就地编辑，其余列保持只读
@@ -5814,9 +6013,14 @@ class MainWindow(QMainWindow):
     def _job_row_action(self, row: int) -> None:
         if not allow_run("job_row_action"):
             return
-        if self._task_results.get(row) != "completed":
-            self.start_job_one(row)
-            return
+        self.start_job_one(row)
+
+    def _open_job_output(self, row: int) -> None:
+        for issue in self._task_issues.get(row, {}).values():
+            path = pending_output_dir(issue.folder) if issue.pending and issue.folder else ""
+            if path:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+                return
         for root, meta in self._task_output_locations.get(row, []):
             payload = load_payload(meta)
             for entry in rows_from_payload(payload or {}):
@@ -5856,6 +6060,7 @@ class MainWindow(QMainWindow):
             if name == old:
                 return
             self._snapshot()
+            self._remember_job_output(row)
             job["name"] = name
             self.log("info", f"任务 {self._job_no(job, row + 1):02d} 名称改为 {name}")
             self.status_label.setText("任务名称已修改")
@@ -5875,7 +6080,9 @@ class MainWindow(QMainWindow):
                 self._show_task_edit_error(item, job.get("label", old), "没读到有效的时间段。")
                 return
             self._snapshot()
+            self._remember_job_output(row)
             job["ranges"] = text
+            job.pop("master_selection", None)
             job["label"] = self._range_label(text, True)
             job["count"] = len(pairs)
             self.log("info", f"任务 {self._job_no(job, row + 1):02d} 时间段改为 {job['label']}")
@@ -5915,6 +6122,7 @@ class MainWindow(QMainWindow):
             return 0
         self._snapshot()
         for row, name in real:
+            self._remember_job_output(row)
             self._jobs[row]["name"] = name
         self._sync_jobs()
         self._resync_selection()
@@ -6127,11 +6335,13 @@ class MainWindow(QMainWindow):
         if profile and float(profile.get("elapsed") or 0.0) > 0:
             return max(1.0, float(profile["elapsed"]))
         job = self._jobs[row]
+        selection = marked_master_range(job)
         try:
-            pairs = parse_clock_ranges(job.get("ranges") or "")
+            pairs = job_clock_ranges(job)
         except (TypeError, ValueError):
             pairs = []
-        span = max(1.0, sum(max(0.0, b - a) for a, b in pairs))
+        spans = [selection[1]] if selection else pairs
+        span = max(1.0, sum(max(0.0, b - a) for a, b in spans))
         if rate is None:
             rate = self._task_eta_rate()
         if rate > 0:
@@ -6276,7 +6486,8 @@ class MainWindow(QMainWindow):
         if self._task_issues.get(row):
             tooltip = "点击查看异常"
         elif not tooltip:
-            tooltip = ("该任务已处理完成" if self._task_results.get(row) == "completed"
+            tooltip = ("上次输出已完成，点击打开这条任务的成品目录"
+                       if self._task_results.get(row) == "completed"
                        else "显示任务的处理进度或最终结果")
         if item.toolTip() != tooltip:
             item.setToolTip(tooltip)
@@ -6384,10 +6595,13 @@ class MainWindow(QMainWindow):
         buttons = QDialogButtonBox()
         preview = buttons.addButton("定位预览", QDialogButtonBox.ButtonRole.ActionRole)
         preview.setProperty("resultAction", True)
-        folder = buttons.addButton("打开对应目录", QDialogButtonBox.ButtonRole.ActionRole)
+        folder = buttons.addButton("打开输出目录", QDialogButtonBox.ButtonRole.ActionRole)
         buttons.addButton("关闭", QDialogButtonBox.ButtonRole.RejectRole)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
+
+        def output_dir(issue: _TaskIssue) -> str:
+            return pending_output_dir(issue.folder) if issue.pending and issue.folder else issue.folder
 
         def update(index: int) -> None:
             if index < 0:
@@ -6399,7 +6613,7 @@ class MainWindow(QMainWindow):
                 not issue.segment or issue.local_start >= 0 or (issue.segment <= len(parts) and
                                       (issue.source == self.cur_path or
                                        self._same_group(self.cur_path, issue.source)))))
-            folder.setEnabled(bool(issue.folder and os.path.isdir(issue.folder)))
+            folder.setEnabled(os.path.isdir(output_dir(issue)))
 
         def locate() -> None:
             r, issue = entries[listing.currentRow()]
@@ -6419,7 +6633,7 @@ class MainWindow(QMainWindow):
                 self._preview_anomaly(issue.source, start, lead=0)
 
         def open_folder() -> None:
-            path = entries[listing.currentRow()][1].folder
+            path = output_dir(entries[listing.currentRow()][1])
             if os.path.isdir(path):
                 QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
@@ -6473,8 +6687,7 @@ class MainWindow(QMainWindow):
             if row == self._starting_job_row or row == running_row:
                 text, enabled = "进行", False
             elif result == "completed":
-                enabled = bool(self._task_output_locations.get(row))
-                text = "查看" if enabled else "完成"
+                text, enabled = "重试", not self._task_progress_active and row not in self._pending_job_rows
             elif row in self._pending_job_rows:
                 text, enabled = "排队", False
             elif result in ("failed", "stopped"):
@@ -6483,7 +6696,7 @@ class MainWindow(QMainWindow):
                 text, enabled = "开始", 0 <= row < len(self._jobs)
             button.setText(text)
             button.setEnabled(enabled)
-            button.setToolTip("打开这条任务的成品目录" if text == "查看"
+            button.setToolTip("按当前任务设置重试；上次结果可从总进度列打开" if text == "重试" and result == "completed"
                               else "只处理当前这条任务")
             button.setStyleSheet("")
 
@@ -6575,6 +6788,8 @@ class MainWindow(QMainWindow):
         self.btn_frames_all.setEnabled(True)
         self._repair_task = None
         self.refresh_frame_jobs()
+        self._reload_job_results()
+        self._refresh_jobs()
         if data.get("ok"):
             self.status_label.setText("待调整复验通过")
             self.log("ok", f"复验 {data.get('checked', 0)} 项；"
@@ -6714,7 +6929,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "提示", "任务里的时间段是空的，请先填入时间。")
                 return
             try:
-                pairs = parse_clock_ranges(text)
+                pairs = job_clock_ranges(job)
             except ValueError as exc:
                 QMessageBox.warning(self, "时间段有误",
                                     f"{job.get('label') or text}\n{exc}")
@@ -6735,6 +6950,14 @@ class MainWindow(QMainWindow):
             self.log("error", f"无法创建素材套目录：{exc}")
             QMessageBox.warning(self, "输出目录不可用", str(exc))
             return
+        for index, (row, job) in enumerate(zip(run_rows, jobs), 1):
+            if 0 <= row < len(self._jobs):
+                ref = task_output_ref(root, pending, job, self._job_no(job, index))
+                refs = output_refs(self._jobs[row].get("output_refs"))
+                if ref not in refs:
+                    refs.append(ref)
+                self._jobs[row]["output_refs"] = job["output_refs"] = refs
+        self._schedule_session_save()
         self._save_set_tasks(root, all_jobs or jobs)
         self._last_batch = root
         self._last_run_id = time.strftime("%Y%m%d_%H%M%S")
@@ -7215,6 +7438,9 @@ class MainWindow(QMainWindow):
         self._sync_job_buttons()
         self.refresh_frame_jobs()
         self.worker = None
+        if frames_only:
+            self._reload_job_results()
+            self._refresh_jobs()
         QTimer.singleShot(0, self._continue_work_queue)
 
     # ------------------------------------------------------------ 输出/校验
@@ -7225,6 +7451,8 @@ class MainWindow(QMainWindow):
                                                   self.ed_out.text() or output_root())
         if folder:
             self.ed_out.setText(folder)
+            self._reload_job_results()
+            self._refresh_jobs()
 
     def open_output_dir(self) -> None:
         if not allow_run("open_output_dir"):

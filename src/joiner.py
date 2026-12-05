@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import math
 import os
 import tempfile
@@ -13,8 +14,9 @@ from typing import Callable
 from .clock import read_clock, read_clock_boundaries
 from .config import Settings, save_settings
 from .ffmpeg_bin import run_ffmpeg
+from .paths import logs_dir
 from .probe import MediaInfo, probe_media
-from .segmenter import encoder_candidates, encoder_codec_args
+from .segmenter import benchmark_auto_encoder, encoder_candidates, encoder_codec_args
 
 
 @dataclass
@@ -323,6 +325,13 @@ def join_report_path(path: str) -> str:
     return os.path.splitext(path)[0] + "_拼接记录.csv"
 
 
+def _private_join_report(path: str, media: str) -> str:
+    stat = os.stat(media)
+    identity = os.path.normcase(os.path.abspath(path)), stat.st_size, stat.st_mtime_ns
+    key = hashlib.sha256(repr(identity).encode("utf-8")).hexdigest()
+    return os.path.join(logs_dir(), "合并记录", f"{key}.csv")
+
+
 def join_set_root(path: str) -> str:
     """识别由合并页生成的分套产物所属根目录。"""
     folder = os.path.dirname(os.path.abspath(path))
@@ -334,8 +343,9 @@ def join_set_root(path: str) -> str:
     return ""
 
 
-def write_join_report(plan: JoinPlan, out_path: str, *, auto_fill_gaps: bool = False) -> str:
-    path = join_report_path(out_path)
+def write_join_report(plan: JoinPlan, out_path: str, *, auto_fill_gaps: bool = False,
+                      report_path: str = "") -> str:
+    path = report_path or join_report_path(out_path)
     with open(path, "x", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(["顺序", "源文件", "画面起点", "画面终点",
@@ -363,7 +373,10 @@ def read_join_gaps(path: str) -> list[dict]:
     """读取合并记录里的接缝位置，供轨道展示以及避开已补画面。"""
     result = []
     try:
-        with open(join_report_path(path), encoding="utf-8-sig", newline="") as f:
+        report = join_report_path(path)
+        if not os.path.isfile(report):
+            report = _private_join_report(path, path)
+        with open(report, encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
                 kind = row.get("接缝处理")
                 if kind not in ("待核对", "已确认缺画面"):
@@ -419,7 +432,8 @@ def run_join(paths: list[str], out_path: str,
              settings: Settings | None = None,
              cancel: threading.Event | None = None,
              confirm_gap: Callable[[JoinClip], bool] | None = None,
-             direct: bool = False, auto_fill_gaps: bool = False) -> dict:
+             direct: bool = False, auto_fill_gaps: bool = False,
+             encoder: str | None = None, private_report: bool = False) -> dict:
     output_key = os.path.normcase(os.path.abspath(out_path))
     if any(os.path.normcase(os.path.abspath(p)) == output_key for p in paths):
         raise RuntimeError("输出文件不能覆盖任何一个输入视频，请换一个文件名")
@@ -486,8 +500,12 @@ def run_join(paths: list[str], out_path: str,
             mode = "encode"
     if mode == "encode":
         codec_settings = settings or Settings(preset=preset, crf=crf)
-        configured = codec_settings.hardware_encoder or "cpu"
-        candidates = encoder_candidates(codec_settings)
+        configured = encoder or codec_settings.hardware_encoder or "cpu"
+        if encoder == "auto":
+            if on_progress and not codec_settings.auto_encoder_choice:
+                on_progress("自动编码器首次本机测速中…")
+            benchmark_auto_encoder(codec_settings, paths[0])
+        candidates = encoder_candidates(codec_settings, configured=configured)
         for candidate in candidates:
             if cancel is not None and cancel.is_set():
                 rc, err = -2, "用户取消"
@@ -557,13 +575,17 @@ def run_join(paths: list[str], out_path: str,
     try:
         if mode != "copy":
             _check_join_duration(part, plan)
-        report = write_join_report(plan, out_path, auto_fill_gaps=auto_fill_gaps)
+        report_path = _private_join_report(out_path, part) if private_report else ""
+        if report_path:
+            os.makedirs(os.path.dirname(report_path), exist_ok=True)
+        report = write_join_report(plan, out_path, auto_fill_gaps=auto_fill_gaps,
+                                   report_path=report_path)
         if os.name == "nt":
             os.rename(part, out_path)
         else:
             os.link(part, out_path)
     except Exception:
-        if report == join_report_path(out_path):
+        if report:
             os.unlink(report)
         raise
     finally:

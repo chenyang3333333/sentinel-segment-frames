@@ -171,15 +171,16 @@ def _previous_second(value: str) -> str:
         return ""
 
 
-def verify_output_osd(path: str, clock_start: str, clock_end: str) -> dict:
+def verify_output_osd(path: str, clock_start: str, clock_end: str,
+                      *, start_only: bool = False, master_last: str = "") -> dict:
     """核对正式视频首帧与末帧 OSD；时间区间按 [起点, 终点) 解释。"""
     from .clock import _Ocr, _frame_probe
 
     info = probe_media(path)
     fps = info.fps_float or 30.0
-    probe = _frame_probe(path, _Ocr(), 1.0 / fps, info.duration)
+    probe = _frame_probe(path, _Ocr(), 1.0 / fps, info.duration, nearby=False)
     _, start_epoch = probe(0.0)
-    _, last_epoch = probe(max(0.0, info.duration - 1.0 / fps))
+    last_epoch = None if start_only else probe(max(0.0, info.duration - 1.0 / fps))[1]
     actual_start = ("" if start_epoch is None else _dt.datetime.fromtimestamp(
         start_epoch).strftime("%Y-%m-%d %H:%M:%S"))
     actual_last = ("" if last_epoch is None else _dt.datetime.fromtimestamp(
@@ -188,15 +189,19 @@ def verify_output_osd(path: str, clock_start: str, clock_end: str) -> dict:
     # OSD 只有整秒精度。最后一帧的 PTS 可能位于终点前不足一帧的位置，
     # 此时画面已经显示终点整秒；只要视频时长/PTS 校验通过，两种末帧都有效。
     valid_last = {expected_last, clock_end}
+    if master_last:
+        master_time = _dt.datetime.fromisoformat(master_last)
+        valid_last = {(master_time + _dt.timedelta(seconds=offset)).isoformat(sep=" ")
+                      for offset in (-1, 0, 1)}
     return {
-        "ok": bool(actual_start and actual_last
-                   and actual_start == clock_start
-                   and actual_last in valid_last),
+        "ok": bool(actual_start and actual_start == clock_start
+                   and (start_only or actual_last in valid_last)),
         "actual_start": actual_start,
         "actual_last": actual_last,
         "expected_start": clock_start,
         "expected_last": expected_last,
         "boundary_last": clock_end,
+        "duration": info.duration,
     }
 
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import math
 import re
 
 _ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -357,3 +358,25 @@ def parse_clock_ranges(text: str) -> list[tuple[float, float]]:
             raise ValueError(
                 f"时间段重叠：{format_clock(s1)}-{format_clock(e1)} 与 {format_clock(s2)} 之后")
     return out
+
+
+def marked_master_range(job: dict):
+    """读取任务快照里的主镜头选区，允许画面时钟在 PTS 区间内回拨。"""
+    selection = job.get("master_selection")
+    if not isinstance(selection, dict) or not isinstance(selection.get("source"), str):
+        return None
+    try:
+        start, end = map(float, selection["pts"])
+        clock_start, clock_end = map(float, selection["clock"])
+        day = float(selection["day"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if (not selection["source"] or not all(map(math.isfinite, (start, end, clock_start, clock_end, day)))
+            or not 0 <= start < end):
+        return None
+    return selection["source"], (start, end), (clock_start, clock_end), day
+
+
+def job_clock_ranges(job: dict, fallback: str = "") -> list[tuple[float, float]]:
+    selection = marked_master_range(job)
+    return [selection[2]] if selection else parse_clock_ranges(job.get("ranges") or fallback)

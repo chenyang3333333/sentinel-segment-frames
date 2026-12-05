@@ -332,6 +332,37 @@ def task_segment_name(action: str, ext: str, index: int, total: int) -> str:
     return f"{stem}.{ext}"
 
 
+def task_storage_name(job: dict, no: int, ranges: str) -> str:
+    name = clean_component(str(job.get("name") or "").strip(), 40)
+    if name:
+        return name
+    label = str(job.get("label") or ranges)
+    fallback = clean_component(label.replace("→", "__").replace(" ", ""), 34)
+    return f"任务{no:02d}" + (f"_{fallback}" if fallback else "")
+
+
+def task_identity(files: list[str], no: int, name: str, ranges: str, master: str) -> str:
+    """分段与输出管理共用的任务身份，保持现有清单和状态可识别。"""
+    sources = []
+    for path in files:
+        key = os.path.normcase(os.path.abspath(path))
+        try:
+            st = os.stat(path)
+            sources.append([key, int(st.st_size), int(st.st_mtime)])
+        except OSError:
+            sources.append([key, -1, -1])
+    payload = {
+        "no": int(no),
+        "name": name,
+        "ranges": " ".join((ranges or "").replace("→", "-").split()),
+        "master": os.path.normcase(os.path.abspath(master)) if master else "",
+        "sources": sorted(sources),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
 def frame_index_name(seg: Segment) -> str:
     """每段一份清单：平铺在同一目录里，靠段号区分，不打成一堆同名 _index.csv。"""
     return f"_index_seg{seg.idx:04d}.csv"

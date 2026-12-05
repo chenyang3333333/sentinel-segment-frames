@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from ..clock import clock_ranges_to_pts
 from ..planner import Segment, plan_ranges
-from ..timecode import parse_clock_ranges
+from ..timecode import marked_master_range, parse_clock_ranges
 
 
 class TaskGeometryCache:
@@ -30,11 +30,26 @@ class TaskGeometryCache:
             self._items.pop(cache_key, None)
 
     def segments(self, master_path: str, anchor, info,
-                 ranges_text: str) -> tuple[Segment, ...]:
+                 ranges_text: str, job: dict | None = None) -> tuple[Segment, ...]:
         ranges_text = str(ranges_text or "").strip()
         if not master_path or anchor is None or not getattr(anchor, "ok", False) \
                 or info is None or not ranges_text:
             return ()
+        saved = marked_master_range(job or {})
+        if saved:
+            source, (start, end), pair, day0 = saved
+            if self._path_key(source) != self._path_key(master_path):
+                target = day0 + pair[0]
+                near = getattr(anchor, "pts_near_epoch", None)
+                projected = (near(target, start, info.duration) if callable(near)
+                             else anchor.pts_of_epoch(target))
+                start, end = projected, projected + (end - start)
+            # 选区坐标为真实 PTS，无须按关键帧吸附或反查画面时钟。
+            try:
+                segs, _stats = plan_ranges([(start, end)], [], info.duration, info.fps_float, "floor", "encode")
+            except ValueError:
+                return ()
+            return tuple(replace(seg, ts_offset=pair[0], ts_end=pair[1]) for seg in segs)
         key = (
             self._path_key(master_path),
             id(anchor),

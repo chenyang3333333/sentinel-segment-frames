@@ -68,6 +68,38 @@ def read_descriptor(folder: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def pending_output_dir(folder: str) -> str:
+    """打开待调整产物所在的目录，也兼容记录仍单独保存的旧任务。"""
+    data = read_descriptor(folder)
+    if not isinstance(data, dict) or not data:
+        return ""
+    root = os.path.realpath(str(data.get("root") or folder))
+    keys = ("pending_file", "pending_video", "pending_images")
+    if data.get("kind") == "frame_extract":
+        keys = ("pending_images", "pending_file", "pending_video")
+    for key in keys:
+        value = data.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        path = os.path.realpath(os.path.join(folder, value))
+        try:
+            if os.path.commonpath((root, path)) != root or path == root:
+                continue
+        except ValueError:
+            continue
+        if key == "pending_images" and os.path.isdir(path):
+            try:
+                with os.scandir(path) as entries:
+                    if any(entry.is_file() and entry.name.lower().endswith((".jpg", ".jpeg", ".png"))
+                           for entry in entries):
+                        return path
+            except OSError:
+                continue
+        elif key != "pending_images" and os.path.isfile(path):
+            return os.path.dirname(path)
+    return ""
+
+
 def frame_retry_records(root: str, meta_dir: str) -> dict[int, tuple[str, dict]]:
     """找到正式清单中仍需补抽的各段及其独立待调整目录。"""
     wanted = os.path.normcase(os.path.abspath(meta_dir))

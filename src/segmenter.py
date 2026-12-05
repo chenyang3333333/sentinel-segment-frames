@@ -54,9 +54,9 @@ def encoder_codec_args(encoder: str, settings: Settings) -> list[str]:
             "-crf", str(settings.crf)]
 
 
-def encoder_candidates(settings: Settings) -> list[str]:
+def encoder_candidates(settings: Settings, *, configured: str | None = None) -> list[str]:
     """按设置给出实际尝试顺序，硬件失败时最后回退 CPU。"""
-    configured = settings.hardware_encoder or "cpu"
+    configured = configured or settings.hardware_encoder or "cpu"
     if configured == "auto":
         choice = settings.auto_encoder_choice
         return [choice, "cpu"] if choice else [

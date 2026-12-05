@@ -26,6 +26,9 @@ class Segment:
     target_end: float = 0.0
     ts_offset: float = -1.0      # 段文件时间戳基准；<0 表示沿用 start（视频内相对时间）
     ts_end: float = -1.0         # 段名用的标称画面终点；<0 表示按 ts_base+dur 推算
+    bound_photos: bool = False   # 主镜头同步任务只在成品的实际片长内抽帧
+    photo_limit: int = -1        # 跟随镜头以主镜头实际抽帧张数为上限
+    sample_span: float = 0.0    # 跨时钟跳变的手选段按实际画面时长抽帧
 
     @property
     def dur(self) -> float:
