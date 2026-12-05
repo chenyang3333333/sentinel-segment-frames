@@ -5,6 +5,7 @@ import os
 import sys
 import time
 import traceback
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -108,13 +109,20 @@ def main() -> int:
         return 0
     if "--selftest" in sys.argv:
         return _selftest()
+    args = sys.argv[1:]
+    if (len(args) == 5 and args[0] == "--install-update"
+            and args[4].isdigit() and getattr(sys, "frozen", False)):
+        from src.updater import install_update
+        return install_update(Path(args[1]), args[2], args[3], int(args[4]))
+    update_startup = len(args) == 3 and args[0] == "--update-startup"
+    update_failed = args == ["--update-failed"]
     # 带参数的调用走命令行批量模式；双击（无参数）才开窗
-    if any(a.startswith("-") for a in sys.argv[1:]):
+    if not (update_startup or update_failed) and any(a.startswith("-") for a in args):
         from src.cli import main as cli_main
         return cli_main(sys.argv[1:])
 
     # 界面模块按需导入：命令行模式下不加载 QtWidgets
-    from PyQt6.QtCore import QSharedMemory, Qt
+    from PyQt6.QtCore import QSharedMemory, Qt, QTimer
     from PyQt6.QtGui import QFont, QIcon
     from PyQt6.QtWidgets import QApplication, QMessageBox
 
@@ -145,7 +153,26 @@ def main() -> int:
 
     window = MainWindow()
     window.show()
+    if update_startup:
+        from src.updater import mark_started
+
+        def acknowledge_update():
+            ready = Path(args[1])
+            if mark_started(ready, args[2]):
+                window.statusBar().showMessage(f"已更新到 {TOOL_VERSION}", 7000)
+                QTimer.singleShot(8000, lambda: clean_update_helper(ready))
+
+        QTimer.singleShot(300, acknowledge_update)
+    elif update_failed:
+        window.statusBar().showMessage("更新失败，已保留原版本。", 12000)
     return app.exec()
+
+
+def clean_update_helper(ready: Path) -> None:
+    try:
+        (ready.parent / "updater.exe").unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":

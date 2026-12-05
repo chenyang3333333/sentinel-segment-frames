@@ -1,5 +1,14 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-05 单文件版更新流程
+
+- 单文件版在出现主窗口后检查 GitHub 最新正式版。也可从「帮助 → 检查更新」进入。更新说明以纯文本显示，点击「下载更新」才下载，校验大小和 SHA256 后显示「重启并更新」。
+- 更新会先保存当前任务，待旧进程退出后换包。新版未确认主窗口启动时自动回退。旧 EXE 保存在程序目录下的 `.sentinel-update-*` 内，可手工换回。目录版仍需整包替换。
+- 仓库已按要求公开，下载无需登录。发行附件实际文件名使用 `SentinelSegmentFrames-版本号.exe`，可设置中文显示名。每次发布需填写更新说明，GitHub 附件摘要用于客户端校验。
+- 验证更新模块可运行 `python -B -m unittest tests.test_updater tests.test_task_guard`。1.0.47 和更早版本需先手动替换成带更新功能的单文件版。
+- 本机产物为 `dist/哨兵分段抽帧_1.0.48/` 和 `dist/哨兵分段抽帧_单文件.exe`。用下方 Windows x64 环境执行 `python -m PyInstaller --clean sentinel.spec` 可重建。两版通过自检，单文件在仅含该 EXE 的目录正常打开主窗口。
+- 目录版沿用 1.0.47 的配置。上一版 EXE、目录版与配置保存在 `build/package-backup-1.0.48`。发行单文件大小 214301896 字节，SHA256 为 `916a2e9fb9ad5c80910e4bc7ef680b637529376ce12c5ae1e2d426da530856a6`。[GitHub 发行版 v1.0.48](https://github.com/chenyang3333333/sentinel-segment-frames/releases/tag/v1.0.48)
+
 ## 2026-12-05 Windows 发行版 1.0.47
 
 - 本机产物为 `dist/哨兵分段抽帧_1.0.47/` 和 `dist/哨兵分段抽帧_单文件.exe`。用下方 Windows x64 锁定环境运行 `python -m PyInstaller --clean sentinel.spec` 可重建。两版通过自检，单文件在独立目录正常启动并退出。

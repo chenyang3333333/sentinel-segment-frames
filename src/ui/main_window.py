@@ -56,6 +56,7 @@ from ..worker import JobWorker
 from .resource_policy import configure_thread_pools, release_idle_resources
 from .styles import dark_qss
 from .task_geometry import TaskGeometryCache
+from .update_controls import UpdateControls
 from .widgets import DropTable, SmoothProgressBar, TimelineTrack, TimelineWidget, VideoPlayer
 
 LEVEL_COLOR = {"info": "#b8bec5", "ok": "#7bdc8a", "warn": "#ffb020", "error": "#ff8a80"}
@@ -1588,6 +1589,7 @@ class MainWindow(QMainWindow):
         for b in (self.btn_perf, self.btn_repair, self.btn_archive_pending,
                   self.btn_audit, self.btn_open):
             bar.addWidget(b)
+        self._updates = UpdateControls(self, bar)
         root.addLayout(bar)
 
         self.btn_add.clicked.connect(self.add_files)
@@ -7516,5 +7518,6 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         save_settings(self.collect_settings())
-        self._save_before_exit()
+        if not getattr(self, "_closing_for_update", False):
+            self._save_before_exit()
         super().closeEvent(event)
