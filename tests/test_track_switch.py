@@ -198,24 +198,30 @@ class MasterFollowTest(unittest.TestCase):
         w.table.blockSignals(False)
         w.cur_path, w.cur_info = self.left, info
         w._refresh_master_combo()
-        w._jobs = [{"ranges": "00:00:10-00:00:20", "master": self.left, "no": 1}]
-        w._refresh_jobs()
-        w.tbl_jobs.selectRow(0)
+        w.cmb_master.setCurrentIndex(w.cmb_master.findData(self.left))
         w.timeline.setFocus()
         with mock.patch.object(w._scan_pool, "start"), \
                 mock.patch.object(w, "_load_clock"), mock.patch.object(w, "_prefetch_siblings"), \
                 mock.patch.object(w.vplayer, "open"), mock.patch.object(w, "_hint_quality"):
-            for digit, row in ((3, 2), (4, 3), (1, 0), (2, 1)):
-                with self.subTest(digit=digit):
-                    event = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_0 + digit,
-                                      Qt.KeyboardModifier.NoModifier)
-                    self.assertTrue(w.eventFilter(w, event))
-                    path = paths[row]
-                    self.assertIn(path, w._rescan_inflight)
-                    self.assertEqual(w.cur_path, path)
-                    self.assertEqual(w._jobs[0]["master"], path)
-                    self.assertEqual(w.cmb_master.currentData(), path)
-                    self.assertEqual([t.key for t in w.timeline.tracks if t.master], [path])
+            for has_task in (False, True):
+                if has_task:
+                    w._jobs = [{"ranges": "00:00:10-00:00:20", "master": self.left, "no": 1}]
+                    w._refresh_jobs()
+                    w.tbl_jobs.selectRow(0)
+                w._rescan_inflight.clear()
+                for digit, path in ((3, self.right), (4, rear), (1, front), (2, self.left)):
+                    with self.subTest(has_task=has_task, digit=digit):
+                        event = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_0 + digit,
+                                          Qt.KeyboardModifier.NoModifier)
+                        self.assertTrue(w.eventFilter(w, event))
+                        self.assertIn(path, w._rescan_inflight)
+                        self.assertEqual(w.cur_path, path)
+                        self.assertEqual(w.cmb_master.currentData(), path)
+                        self.assertEqual([t.key for t in w.timeline.tracks if t.master], [path])
+                        if has_task:
+                            self.assertEqual(w._jobs[0]["master"], path)
+                        else:
+                            self.assertEqual(w._jobs, [])
 
 
 class TrackClockMapTest(unittest.TestCase):

@@ -1,5 +1,10 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-06 无选中任务时跟随主镜头 1.6.2
+
+- 按 1–4 同时切换预览和主镜头。未选任务时更新下拉框及轨道标记，选中任务时还会保存该行主镜头。用 `python -B -m unittest tests.test_track_switch.MasterFollowTest.test_digits_update_master_even_when_preview_starts_a_scan` 可复核。
+- 1.6.2 的发行标签为 `v1.6.2`，软件内更新识别的附件名为 `SentinelSegmentFrames-1.6.2.exe`。1.6.1 的 Release 保留为草稿。
+
 ## 2026-12-06 主镜头联动、输出目录和任务快照
 
 - 选中分段任务后按 1–4，可在素材扫描期间同步切换预览和任务主镜头。快捷键表已更新。

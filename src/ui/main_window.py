@@ -979,7 +979,7 @@ class MainWindow(QMainWindow):
         self.seek_preview(target, immediate=True)
 
     def _switch_track(self, index: int, *, set_master: bool = False) -> bool:
-        """切换预览。数字键还会更新当前选中任务的主镜头。"""
+        """切换预览。数字键同时更新主镜头。"""
         tracks = self.timeline.tracks
         if len(tracks) < 2:
             return False
@@ -990,10 +990,9 @@ class MainWindow(QMainWindow):
         if index != self.timeline.active:
             self._on_track_clicked(key)
         # 切预览会触发素材扫描，扫描可以与修改任务主镜头并行。
-        if (set_master and key in self.rows and not self._background_job_running()
-                and any(cell.row() == self.tbl_jobs.currentRow()
-                        for cell in self.tbl_jobs.selectedIndexes())):
-            self._apply_master_to_current_job(key)
+        if set_master and key in self.rows and not self._background_job_running():
+            if not self._apply_master_to_current_job(key) and self._set_master_combo(key):
+                self.replan()
         return True
 
     def _jump_segment(self, forward: bool) -> bool:
@@ -1021,7 +1020,7 @@ class MainWindow(QMainWindow):
             "Esc         清掉起止标记（任务不动）\n"
             "← →         短按逐帧，长按快速浏览（Shift 1 秒，Ctrl 5 秒）\n"
             "Home / End  跳到片头 / 片尾\n"
-            "1 2 3 4     切换预览，联动选中任务的主镜头\n"
+            "1 2 3 4     切换预览和主镜头\n"
             "Ctrl+Tab    切到下一路轨道\n"
             "Tab         跳到下一个段块开头（Shift+Tab 跳上一个）\n"
             "Ctrl+Z      撤销一步（标记与任务列表一起回退）\n"
@@ -1035,12 +1034,7 @@ class MainWindow(QMainWindow):
         changed = False
         if rows and 0 <= rows[0] < len(self._jobs):
             master = self._jobs[rows[0]].get("master") or ""
-            idx = self.cmb_master.findData(master)
-            if idx >= 0 and idx != self.cmb_master.currentIndex():
-                self.cmb_master.blockSignals(True)
-                self.cmb_master.setCurrentIndex(idx)
-                self.cmb_master.blockSignals(False)
-                changed = True
+            changed = self._set_master_combo(master)
         if changed:
             self.replan()
         else:
@@ -1979,7 +1973,7 @@ class MainWindow(QMainWindow):
             "当前选中任务的主镜头定下横轴和画面内置时间（如 18:03:30-18:03:40），"
             "其余镜头各自读自己的画面时间，在各自的视频里找同一段内置时间再切，"
             "因此每段画面上的秒数与主镜头一致；读不到本镜头画面时间时改按主镜头的切点切。\n"
-            "按 1~4 切换预览并更新当前选中任务的主镜头。双击轨道或按 Ctrl+Tab 只切换预览；"
+            "按 1~4 同时切换预览和主镜头，选中任务时也会写回任务。双击轨道或按 Ctrl+Tab 只切换预览；"
             "新建任务时使用当前预览轨道作为主镜头。")
         self._refresh_master_combo()
         # 换主镜头后编号与「主」字标要立刻换到那一路，别等下次重排
@@ -4165,10 +4159,19 @@ class MainWindow(QMainWindow):
         if not self._apply_master_to_current_job(master) and self.cur_path:
             self._sync_tracks()
 
+    def _set_master_combo(self, master: str) -> bool:
+        index = self.cmb_master.findData(master)
+        if index < 0 or index == self.cmb_master.currentIndex():
+            return False
+        with QSignalBlocker(self.cmb_master):
+            self.cmb_master.setCurrentIndex(index)
+        return True
+
     def _apply_master_to_current_job(self, master: str) -> bool:
         """把新主镜头写回当前选中任务，让编号和选区跟着任务走。"""
         row = self.tbl_jobs.currentRow()
-        if not master or not (0 <= row < len(self._jobs)):
+        if (not master or not (0 <= row < len(self._jobs))
+                or not self.tbl_jobs.selectionModel().isRowSelected(row)):
             return False
         job = self._jobs[row]
         if os.path.normcase(job.get("master") or "") == os.path.normcase(master):
@@ -4176,10 +4179,7 @@ class MainWindow(QMainWindow):
         self._snapshot()
         self._remember_job_output(row)
         job["master"] = master
-        index = self.cmb_master.findData(master)
-        if index >= 0:
-            with QSignalBlocker(self.cmb_master):
-                self.cmb_master.setCurrentIndex(index)
+        self._set_master_combo(master)
         self._sync_jobs(preserve_progress=True)
         self.tbl_jobs.selectRow(row)
         return True
