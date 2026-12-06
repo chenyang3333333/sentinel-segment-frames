@@ -88,6 +88,82 @@ class AnalyzeIndexTest(unittest.TestCase):
         self.assertEqual(len(r.defects), 4000)
         self.assertEqual(min(d.missing for d in r.defects), 5)
 
+    def test_majority_halved_fps_still_uses_nominal_baseline(self):
+        # 超过一半时间掉到半帧率，仍应识别原标称 30fps 并报出降帧区间
+        r = analyze_index(_idx([(120, 1), (360, 2)], timescale=30), 30.0)
+        self.assertAlmostEqual(r.fps, 30.0, places=3)
+        self.assertFalse(r.ok)
+        self.assertEqual(len(r.defects), 1)
+        self.assertEqual(r.defects[0].kind, "sparse")
+        self.assertEqual(r.defects[0].missing, 360)
+
+    def test_sustained_mild_fps_drop_detected_as_sparse(self):
+        # 持续 2 秒从 30fps 降到约 21.4fps（delta=1.4x，未超 1.55x）仍应标为帧率不足
+        r = analyze_index(_idx([(300, 10), (45, 14), (300, 10)], timescale=300), 30.0)
+        self.assertFalse(r.ok)
+        self.assertEqual(len(r.defects), 1)
+        self.assertEqual(r.defects[0].kind, "sparse")
+        self.assertGreaterEqual(r.defects[0].missing, 15)
+        self.assertAlmostEqual(r.defects[0].span, 2.1, places=2)
+
+    def test_scan_packets_aggregates_contiguous_drops_and_reports_progress(self):
+        from unittest import mock
+        from src.integrity import _scan_packets
+
+        # 构造 30fps 序列，中间一段连续 20 帧降到 15fps
+        pts = [i / 30.0 for i in range(60)]
+        t = pts[-1]
+        for _ in range(20):
+            t += 2.0 / 30.0
+            pts.append(t)
+        for _ in range(60):
+            t += 1.0 / 30.0
+            pts.append(t)
+
+        def fake_list(_path, duration=0.0, on_progress=None):
+            if on_progress is not None:
+                on_progress(0.5)
+            return pts, ""
+
+        seen = []
+        with mock.patch("src.integrity._list_packet_pts", fake_list):
+            r = _scan_packets("dummy.ts", 30.0, t, 0.0, on_progress=seen.append)
+        self.assertEqual(seen, [0.5])
+        self.assertAlmostEqual(r.fps, 30.0, places=2)
+        self.assertFalse(r.ok)
+        self.assertEqual(len(r.defects), 1)
+        self.assertEqual(r.defects[0].kind, "sparse")
+        self.assertGreaterEqual(r.defects[0].missing, 19)
+
+
+class PacketReaderTest(unittest.TestCase):
+    def test_streaming_ts_parses_side_data_and_normalizes_start(self):
+        from src.integrity import _list_packet_pts
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "clip.ts")
+            subprocess.run([ffmpeg_path(), "-v", "error", "-f", "lavfi", "-i",
+                            "color=s=64x64:r=25:d=1", "-c:v", "mpeg2video", "-f", "mpegts", source],
+                           check=True, capture_output=True)
+            progress = []
+            pts, error = _list_packet_pts(source, duration=1.0, on_progress=progress.append)
+            self.assertEqual(error, "")
+            self.assertEqual(len(pts), 25)
+            self.assertEqual(pts[0], 0.0)
+            self.assertAlmostEqual(pts[-1], 0.96)
+            self.assertTrue(progress)
+            self.assertEqual(_list_packet_pts(source), (pts, ""))
+
+    def test_streaming_timeout_without_output(self):
+        from unittest import mock
+        from src.integrity import _list_packet_pts
+
+        popen = subprocess.Popen
+        with mock.patch("src.integrity._PACKET_SCAN_TIMEOUT", 0.25),                 mock.patch("src.integrity.subprocess.Popen",
+                           side_effect=lambda _cmd, **kw: popen(
+                               [sys.executable, "-c", "import time; time.sleep(5)"], **kw)):
+            self.assertEqual(_list_packet_pts("unused.ts", 1.0, lambda _: None), ([], "ffprobe 超时"))
+
 
 class DescribeTest(unittest.TestCase):
     def test_drop_text(self):

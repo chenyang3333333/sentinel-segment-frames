@@ -113,7 +113,7 @@ class TrackMarkPaintTest(unittest.TestCase):
         w.resize(1000, w.minimumHeight())
         w.show()
         self.app.processEvents()
-        hits = self._scan(w, lambda r, g, b: r == 228 and g == 76 and b == 87)
+        hits = self._scan(w, lambda r, g, b: r >= 180 and 60 <= g <= 85 and 70 <= b <= 95)
         self.assertTrue(hits)
         self.assertLessEqual(len({y for _, y in hits}), 3)
         self.assertGreaterEqual(min(x for x, _ in hits), w._x(2.0))

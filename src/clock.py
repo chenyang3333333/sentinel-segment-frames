@@ -32,7 +32,7 @@ from .paths import config_dir, long_path
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _CACHE_NAME = "clock_cache.json"
-_SCAN_VERSION = 2
+_SCAN_VERSION = 3
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _PTS_RE = re.compile(r"pts_time:\s*(-?[\d.]+)")
@@ -589,7 +589,7 @@ def _split_frame_pipe(data: bytes, stderr_text: str) -> tuple[list[float], list[
 def _run_frame_pipe_progress(cmd: list[str], timeout: float, duration: float,
                              on_progress=None
                              ) -> tuple[list[float], list[bytes]]:
-    """边顺序解码边报告 out_time；stdout 仍按 PNG 管道接收。"""
+    """边顺序解码边报告 out_time；超时或尾部报错时保留已解出的完整帧。"""
     try:
         cp = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -599,6 +599,7 @@ def _run_frame_pipe_progress(cmd: list[str], timeout: float, duration: float,
 
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
+    timed_out = False
 
     def _read_out() -> None:
         while True:
@@ -614,19 +615,28 @@ def _run_frame_pipe_progress(cmd: list[str], timeout: float, duration: float,
                 break
             err_chunks.append(line)
             text = line.decode("utf-8", "replace").strip()
-            if not text.startswith("out_time=") or duration <= 0:
+            if duration <= 0:
                 continue
-            value = text.split("=", 1)[1]
-            try:
-                h, m, s = value.split(":")
-                seconds = int(h) * 3600 + int(m) * 60 + float(s)
-                if on_progress is not None:
+            seconds: float | None = None
+            if text.startswith("out_time_us="):
+                raw = text.split("=", 1)[1]
+                if raw not in ("N/A", ""):
                     try:
-                        on_progress(max(0.0, min(0.99, seconds / duration)))
-                    except Exception:  # noqa: BLE001
-                        pass
-            except (TypeError, ValueError):
-                continue
+                        seconds = int(raw) / 1_000_000.0
+                    except ValueError:
+                        seconds = None
+            elif text.startswith("out_time="):
+                value = text.split("=", 1)[1]
+                try:
+                    h, m, s = value.split(":")
+                    seconds = int(h) * 3600 + int(m) * 60 + float(s)
+                except (TypeError, ValueError):
+                    seconds = None
+            if seconds is not None and on_progress is not None:
+                try:
+                    on_progress(max(0.0, min(0.99, seconds / duration)))
+                except Exception:  # noqa: BLE001
+                    pass
 
     out_thread = threading.Thread(target=_read_out, daemon=True)
     err_thread = threading.Thread(target=_read_err, daemon=True)
@@ -635,6 +645,7 @@ def _run_frame_pipe_progress(cmd: list[str], timeout: float, duration: float,
     try:
         cp.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
+        timed_out = True
         cp.kill()
         cp.wait()
     finally:
@@ -647,11 +658,12 @@ def _run_frame_pipe_progress(cmd: list[str], timeout: float, duration: float,
                 cp.stderr.close()
         except OSError:
             pass
-    if cp.returncode != 0:
-        return [], []
     data = b"".join(out_chunks)
     stderr_text = b"".join(err_chunks).decode("utf-8", "replace")
-    return _split_frame_pipe(data, stderr_text)
+    pts, frames = _split_frame_pipe(data, stderr_text)
+    if (timed_out or cp.returncode != 0) and not frames:
+        return [], []
+    return pts, frames
 
 
 def grab_head_frames(path: str, count: int = 48,
@@ -672,15 +684,20 @@ def grab_head_frames(path: str, count: int = 48,
 
 
 def grab_frames_window(path: str, start: float, span: float,
-                       timeout: float = 60.0) -> tuple[list[float], list[bytes]]:
+                       timeout: float = 60.0,
+                       fps: float = 0.0) -> tuple[list[float], list[bytes]]:
     """一次连续解码 [start, start+span]，保留原 PTS 与逐帧 PNG。"""
     if span <= 0:
         return [], []
+    vf = "scale='min(960,iw)':-2:flags=fast_bilinear,format=gray"
+    if fps > 0:
+        vf += f",fps={fps:.3f}"
+    vf += ",showinfo"
     cmd = [
         ffmpeg_path(), "-hide_banner", "-nostdin", "-v", "info",
         "-ss", f"{max(0.0, start):.3f}", "-i", long_path(path),
         "-copyts", "-to", f"{max(0.0, start) + span:.3f}",
-        "-vf", "scale='min(960,iw)':-2:flags=fast_bilinear,format=gray,showinfo",
+        "-vf", vf,
         "-fps_mode", "passthrough",
         "-f", "image2pipe", "-vcodec", "png", "-",
     ]
@@ -775,8 +792,8 @@ def grab_clock_samples(path: str, duration: float, interval: float = 90.0,
     """
     if duration <= 0:
         return [], []
-    interval = max(30.0, float(interval))
-    limit = timeout if timeout > 0 else max(180.0, min(900.0, duration * 0.12))
+    interval = max(15.0, float(interval))
+    limit = timeout if timeout > 0 else max(240.0, min(1200.0, duration * 0.20))
     expr = (
         f"select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,{interval - 0.5:.3f}),"
         "scale=min(960\\,iw):-2:flags=fast_bilinear,format=gray,showinfo"
@@ -824,7 +841,8 @@ def _epoch_text(epoch: float) -> str:
 
 
 def _bisect_jump(path: str, reader, lo: float, hi: float, off: float,
-                 delta: float, frame: float, *, quantized: bool = False
+                 delta: float, frame: float, *, quantized: bool = False,
+                 stop_span: float = 0.0
                  ) -> "tuple[float, float] | None":
     """在 (lo, hi) 内二分定位一次 OSD 跳变，返回 (跳变后第一帧 pts, 跳变后 offset)。
 
@@ -832,16 +850,30 @@ def _bisect_jump(path: str, reader, lo: float, hi: float, off: float,
     作为二分判据（跳变可正可负，符号跟着 delta 走）。
     """
     cache: dict[float, "tuple[float, float] | None"] = {}
+    window_frames: list[tuple[float, bytes]] | None = None
+
+    def _window_at(t: float):
+        nonlocal window_frames
+        if not path or window_frames is None:
+            return None
+        for p_item, png in window_frames:
+            if p_item + 1e-4 >= t:
+                return p_item, png
+        return window_frames[-1] if window_frames else None
 
     def residual_at(t: float):
         key = round(t, 3)
         if key in cache:
             return cache[key]
-        try:
-            p, png = grab_frame_at(path, t)
-        except Exception:  # noqa: BLE001
-            cache[key] = None
-            return None
+        got_win = _window_at(t)
+        if got_win is not None:
+            p, png = got_win
+        else:
+            try:
+                p, png = grab_frame_at(path, t)
+            except Exception:  # noqa: BLE001
+                cache[key] = None
+                return None
         value = reader.read(png) if png else None
         predicted = math.floor(off + p + 0.0001) if quantized else off + p
         val = None if value is None else (p, value.timestamp() - predicted)
@@ -850,9 +882,18 @@ def _bisect_jump(path: str, reader, lo: float, hi: float, off: float,
 
     half = delta / 2.0
     left, right = float(lo), float(hi)
+    limit = stop_span if stop_span > 0 else frame * 1.5
     for _ in range(64):
-        if right - left <= frame * 1.5:
+        if right - left <= limit:
             break
+        if path and window_frames is None and right - left <= 4.0 and limit < 1.0:
+            try:
+                w_pts, w_pngs = grab_frames_window(
+                    path, max(0.0, left - frame), (right - left) + frame * 3.0)
+                if w_pts and w_pngs:
+                    window_frames = list(zip(w_pts, w_pngs))
+            except Exception:  # noqa: BLE001
+                window_frames = None
         mid = (left + right) / 2.0
         got = residual_at(mid)
         if got is None:                      # 偶发识别失败：挪两帧再试
@@ -879,15 +920,14 @@ def _confirm_small_step(path, reader, read_at, guess, duration):
     """在候选跳点前后短窗多次读秒，排除整秒量化和缓慢漂移。"""
     start, end = max(0.0, guess - 3.0), min(duration, guess + 3.0)
     points = []
-    pts, images = [], []
     if path:
         try:
-            pts, images = grab_frames_window(path, start, end - start)
+            pts, images = grab_frames_window(path, start, end - start, fps=6.0)
         except (OSError, subprocess.SubprocessError, RuntimeError):
             pts, images = [], []
         last = -math.inf
         for stamp, image in zip(pts, images):
-            if stamp - last < 0.19:
+            if stamp - last < 0.14:
                 continue
             value = reader.read(image)
             if value is not None:
@@ -901,7 +941,7 @@ def _confirm_small_step(path, reader, read_at, guess, duration):
 
     def phase(samples):
         offsets = [epoch - stamp for stamp, epoch in samples]
-        if len(offsets) < 5 or max(offsets) - min(offsets) > 1.1:
+        if len(offsets) < 3 or max(offsets) - min(offsets) > 1.1:
             return None
         return (max(offsets) + min(offsets) + 1.0) / 2
 
@@ -910,7 +950,7 @@ def _confirm_small_step(path, reader, read_at, guess, duration):
     if before is None or after is None:
         return None
     step = round(after - before)
-    if not step or abs(after - before - step) > 0.30:
+    if not step or abs(after - before - step) > 0.35:
         return None
     # 从两端都能稳定解释的读数中定位分界。单帧误读不能单独成为跳点。
     scores = [(int(math.floor(before + p + 0.0001) != e),
@@ -934,7 +974,12 @@ def _confirm_small_step(path, reader, read_at, guess, duration):
         if gaps:
             _, lo, hi = min(gaps)
             if path:
-                fine = [(p, value.timestamp()) for p, image in zip(pts, images)
+                try:
+                    fine_pts, fine_imgs = grab_frames_window(
+                        path, max(0.0, lo - 0.05), (hi - lo) + 0.10)
+                except (OSError, subprocess.SubprocessError, RuntimeError):
+                    fine_pts, fine_imgs = [], []
+                fine = [(p, value.timestamp()) for p, image in zip(fine_pts, fine_imgs)
                         if lo <= p <= hi and (value := reader.read(image)) is not None]
             else:
                 fine = [got for index in range(math.ceil((hi - lo) * 30) + 1)
@@ -970,33 +1015,44 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
         except RuntimeError:
             return [], []
 
-    # 每 ~90 秒一个采样点，6~90 个：长片不漏远处的跳变，短片不浪费时间。
-    # 200 秒一档太稀：两次对时靠得近时，小跳变会被漂移吸收掉（实测漏检后加密）
-    n = steps or max(6, min(90, int(duration // 90) + 1))
+    # 每 ~45 秒一个采样点，6~240 个：兼顾长片覆盖率与"先跳后回"漏检风险。
+    n = steps or max(6, min(240, int(math.ceil(duration / 45.0)) + 1))
+    interval = duration / max(1, n)
     frame = 1.0 / 30.0
     sample_pts: list[float] = []
     sample_pngs: list[bytes] = []
     if path:
         try:
             sample_pts, sample_pngs = grab_clock_samples(
-                path, duration, interval=duration / max(1, n),
+                path, duration, interval=interval,
                 on_progress=on_decode)
         except Exception:  # noqa: BLE001
             sample_pts, sample_pngs = [], []
+
+    max_sample_dist = max(5.0, interval * 0.75)
 
     def read_at(t: float, *, precise: bool = False):
         if sample_pngs and not precise:
             best = min(range(len(sample_pts)),
                        key=lambda i: abs(sample_pts[i] - t))
-            for idx in (best, best - 1, best + 1):
-                if 0 <= idx < len(sample_pngs):
-                    value = reader.read(sample_pngs[idx])
-                    if value is not None:
-                        return sample_pts[idx], value.timestamp()
-        # OCR 偶尔认空一帧（运动模糊/遮挡），±0.5s 各补一次，别让整个采样点空过
-        for tt in (t, t - 0.5, t + 0.5):
+            if abs(sample_pts[best] - t) <= max_sample_dist:
+                for idx in (best, best - 1, best + 1):
+                    if (0 <= idx < len(sample_pngs)
+                            and abs(sample_pts[idx] - t) <= max_sample_dist):
+                        value = reader.read(sample_pngs[idx])
+                        if value is not None:
+                            return sample_pts[idx], value.timestamp()
+        # OCR 偶尔认空一帧（运动模糊/遮挡），±0.5s、±1.5s 补抽，避免直接跳过采样点
+        tried: list[float] = []
+        for delta_t in (0.0, -0.5, 0.5, -1.5, 1.5):
+            tt = min(max(0.0, t + delta_t), max(0.0, duration - 0.05))
+            if any(abs(tt - prev) < 0.05 for prev in tried):
+                continue
+            tried.append(tt)
             try:
                 p, png = grab_frame_at(path, tt)
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError("校验画面时间时解码超时") from exc
             except Exception:  # noqa: BLE001
                 continue
             value = reader.read(png) if png else None
@@ -1023,6 +1079,8 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
     samples: list = []
     off = anchor.offset
     last_pts = 0.0
+    rejected_q_residual: float | None = None
+    missed_samples = 0
     for i in range(1, n + 1):
         t = min(max(1.0, duration - 0.3), duration * i / n)
         if t <= last_pts + 0.5:
@@ -1034,21 +1092,39 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
                 on_sample = None
         got = read_at(t)
         if got is None:
+            missed_samples += 1
+            if missed_samples >= 4:
+                break
             continue
+        missed_samples = 0
         p, ep = got
         anchor_pts, big = p, 0
         missing = None
         pre_off = off                           # 跳变前偏移量，界面要显示「跳了多少秒」
         residual = ep - (off + p)
         quantized = ep - math.floor(off + p + 0.0001)
-        if quantized and abs(residual) < jump_min and p - last_pts > 2.0:
+        same_phase_bias = (
+            abs(quantized) == 1
+            and rejected_q_residual is not None
+            and abs(residual - rejected_q_residual) <= 0.06
+        )
+        if (quantized and abs(residual) < jump_min and p - last_pts > 2.0
+                and not same_phase_bias):
+            # 后续由 _confirm_small_step 在 ±3s 窗口内精确定位，二分停在 1.5s 即可
             found = _bisect_jump(path, reader, last_pts, p, off, quantized, frame,
-                                 quantized=True)
+                                 quantized=True, stop_span=1.5)
             if found:
                 confirmed = _confirm_small_step(path, reader, read_at, found[0], duration)
                 if confirmed and last_pts < confirmed[0] <= p:
                     anchor_pts, pre_off, off, missing = confirmed
                     big = 1
+                    rejected_q_residual = None
+                else:
+                    rejected_q_residual = residual if abs(quantized) == 1 else None
+            else:
+                rejected_q_residual = residual if abs(quantized) == 1 else None
+        elif not quantized:
+            rejected_q_residual = None
         search_start = anchor_pts if big else last_pts
         for _attempt in range(3):
             residual = ep - (off + p)
@@ -1065,12 +1141,14 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
                 anchor_pts, off = pos, offset
                 big = 1
                 missing = None
+                rejected_q_residual = None
             search_start = anchor_pts
             big = 1
         if not big and abs(residual) >= 1.1:
             # OSD 只有整秒精度，采样点落在秒中间时天然有 -1~0 秒残差。
             # 不足 1.1 秒不能拿来改偏移，否则短片片尾会被误判成时钟漂移。
             off = ep - p                      # 缓慢漂移：按采样点跟进偏移
+            rejected_q_residual = None
         step = [round(anchor_pts, 3), round(off, 3), big, round(pre_off, 3)]
         jumps.append(step if missing is None else [*step, missing])
         samples.append([round(p, 3), _epoch_text(off + p), _epoch_text(ep),
@@ -1155,20 +1233,29 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
         _say("正在扫描全片时钟…")
         jumps, samples = scan_clock_jumps(
             path, duration, anchor, reader=reader,
-            on_sample=lambda i, n: _say(f"正在扫描全片时钟 {i}/{n}…"),
+            on_sample=lambda i, n: _say(
+                f"正在校验全片时钟 {65 + int(34 * i / max(1, n))}%（{i}/{n}）"),
             on_decode=lambda value: _say(
-                f"正在顺序扫描全片时钟 {int(value * 100)}%"))
+                f"正在顺序扫描全片时钟 {5 + int(value * 60)}%"))
         anchor.jumps = jumps
-        anchor.scanned = True
+        points = [0.0, *(float(sample[0]) for sample in samples), duration]
+        interval = duration / max(6, min(240, int(math.ceil(duration / 45.0)) + 1))
+        anchor.scanned = bool(samples) and max(b - a for a, b in zip(points, points[1:])) <= max(5.0, interval * 2.5)
         anchor.scan_version = _SCAN_VERSION
-        if samples:
-            anchor.samples = samples
-        if samples:
+        anchor.samples = samples
+        if not anchor.scanned:
+            anchor.message += "｜全片扫描未完成，部分区间没有可校验的画面时间"
+        else:
             n_missing = len(anchor.missing_time_events())
+            n_rollback = sum(
+                1 for ev in anchor.jump_events()
+                if float(ev.get("delta") or 0.0) < 0)
             if n_missing:
                 anchor.message += f"｜全片扫描发现 {n_missing} 处画面时间缺失"
             else:
                 anchor.message += f"｜全片扫描 {len(samples)} 个采样点，未发现跳过的画面时间"
+            if n_rollback:
+                anchor.message += f"（另有 {n_rollback} 处时钟回拨）"
     elif duration > 1.0:
         for ratio in (0.45, 0.85):
             t = max(1.0, min(duration - 0.5, duration * ratio))
@@ -1188,7 +1275,7 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
 
     # 有对不上的采样点也照常缓存：这些恰恰是带跳变的片子，最需要缓存——
     # 不然每次点它都要全片重扫一遍（采样对不上只是提示「可能有跳变」，不是读失败）
-    if use_cache and anchor.ok:
+    if use_cache and anchor.ok and (not scan or duration <= 4.0 or anchor.scanned):
         _save_cache(key, anchor)
     _say("读取完成")
     return anchor

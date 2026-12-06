@@ -599,11 +599,7 @@ class TimelineWidget(QWidget):
 
     # -------------------------------------------------- 标记构建
     def _rebuild_track_marks(self, track: TimelineTrack) -> None:
-        """把时钟跳变标成位置，把码流丢帧标成紫色区间。
-
-        按严重程度排序后再决定谁先占标签道——跳变永远优先，丢帧只给缺 6 帧以上
-        的、且最多 12 个标出帧数，否则几百处碎丢帧会把轨道写成一片。
-        """
+        """生成缺时、缺帧标记和悬停明细。"""
         marks: list[dict] = []
         for ev in track.jumps:
             try:
@@ -614,9 +610,9 @@ class TimelineWidget(QWidget):
             if delta <= 0:
                 continue
             marks.append({
-                "pts": pts, "span": 0.0, "anchor": "center", "width": 1,
+                "pts": pts, "span": 0.0, "anchor": "center",
                 "color": self.JUMP_FORWARD,
-                "text": "", "tip": self._jump_tip(ev), "rank": 4e9, "kind": "clock_point",
+                "tip": self._jump_tip(ev), "rank": 4e9, "kind": "clock_point",
             })
 
         for ev in track.clock_errors:
@@ -630,9 +626,9 @@ class TimelineWidget(QWidget):
             reason = str(ev.get("reason") or "合并时确认存在画面缺口")
             filled = bool(ev.get("filled"))
             marks.append({
-                "pts": pts, "span": span, "anchor": "start", "width": 1,
+                "pts": pts, "span": span, "anchor": "start",
                 "color": QColor("#e44c57"),
-                "text": "", "tip": reason + ("\n分段将跳过该区间" if filled else ""),
+                "tip": reason + ("\n分段将跳过该区间" if filled else ""),
                 "rank": 3e9, "kind": "join_gap",
             })
 
@@ -646,21 +642,12 @@ class TimelineWidget(QWidget):
             if missing <= 0:
                 continue
             marks.append({
-                "pts": pts, "span": max(0.0, span), "anchor": "start", "width": 2,
-                "alpha": 78, "dash": False, "color": self.DEFECT,
-                "text": f"缺{missing}帧" if missing >= 6 else "",
+                "pts": pts, "span": max(0.0, span), "anchor": "start",
+                "color": self.DEFECT,
                 "tip": self._defect_tip(ev), "rank": float(missing), "kind": "defect",
-                "missing": missing,
             })
 
         marks.sort(key=lambda m: (-m["rank"], m["pts"]))
-        labelled = 0
-        for m in marks:
-            if m["kind"] != "defect" or not m["text"]:
-                continue
-            labelled += 1
-            if labelled > 12:
-                m["text"] = ""
         track.marks = marks
 
     @staticmethod
@@ -854,96 +841,29 @@ class TimelineWidget(QWidget):
                 p.setBrush(color)
                 p.drawRoundedRect(QRectF(x1c, top + 1, max(1, x2c - x1c - 1),
                                          bottom - top - 2), 3, 3)
-        # 码流丢帧：大缺口铺紫区，零散的一两帧只在轨道下缘点一道刻度。
-        if track.marks:
-            cols: dict[int, int] = {}
-            ticks: list[int] = []
-            for m in track.marks:
-                if m["kind"] != "defect":
-                    continue
-                if not self._in_view(m["pts"], m["pts"] + max(0.0, m["span"])):
-                    continue
-                left = min(max(self._left() + self.PAD, self._x(m["pts"])),
-                           self.width() - self.PAD)
-                right = left
-                if m["span"] > 0:
-                    right = min(max(left, self._x(m["pts"] + m["span"])),
-                                self.width() - self.PAD)
-                if right - left >= 3 and m.get("missing", 0) >= 6:
-                    for cx in range(left, right + 1):
-                        cols[cx] = 1
-                else:
-                    ticks.append(left)
-            if cols:
-                runs: list[list[int]] = []
-                for cx in sorted(cols):
-                    if runs and cx == runs[-1][1] + 1:
-                        runs[-1][1] = cx
-                    else:
-                        runs.append([cx, cx])
+        # 瞬间跳时用红色竖刻度，缺帧和合并缺口沿轨道下沿画出实际范围。
+        left_edge, right_edge = self._left() + self.PAD, self.width() - self.PAD
+        painted: set[tuple[str, int, int]] = set()
+        for mark in track.marks:
+            end = mark["pts"] + mark["span"]
+            if not self._in_view(mark["pts"], end):
+                continue
+            left = max(left_edge, min(right_edge, self._x(mark["pts"])))
+            right = max(left, min(right_edge, self._x(end)))
+            kind = mark["kind"]
+            key = (kind, left, right)
+            if key in painted:
+                continue
+            painted.add(key)
+            color = QColor(mark["color"])
+            color.setAlpha(235 if active else 190)
+            if kind == "clock_point":
+                p.setPen(QPen(color, 2 if active else 1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(left, top + 5, left, bottom - 5)
+            else:
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(self.DEFECT))
-                p.setOpacity(0.42 if active else 0.34)
-                for a, b in runs:
-                    p.drawRect(QRect(a, top + 1, b - a + 1, max(1, bottom - top - 1)))
-                p.setOpacity(1.0)
-                p.setPen(QPen(QColor(192, 123, 255, 210 if active else 140), 1))
-                for a, b in runs:
-                    p.drawLine(a, top + 1, a, bottom)
-                    p.drawLine(b, top + 1, b, bottom)
-            if ticks:
-                tail = bottom - max(7, (bottom - top) // 3)
-                p.setPen(QPen(QColor(192, 123, 255, 165 if active else 150), 1))
-                for x in ticks:
-                    p.drawLine(x, tail, x, bottom)
-
-        # 画面时钟跳变显示为点，其他异常按原范围绘制。
-        if track.marks:
-            mark_x = [self._x(v) for v in (self.mark_in, self.mark_out)
-                      if v is not None] if active else []
-            lanes: list[list[tuple[float, float]]] = [
-                [(x - 16, x + 2) for x in mark_x], [], []]
-            lane_y = (top + 2, top + 18, top + 34)
-            old_font = p.font()
-            p.setFont(QFont("Consolas", 7))
-            for m in track.marks:
-                if not self._in_view(m["pts"], m["pts"] + max(0.0, m["span"])):
-                    continue
-                x = self._x(m["pts"])
-                left = x - m["width"] // 2 if m["anchor"] == "center" else x
-                right = left + m["width"]
-                if m["span"] > 0:
-                    right = max(right, self._x(m["pts"] + m["span"]))
-                if m["kind"] == "join_gap":
-                    p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(m["color"])
-                    p.drawRect(QRectF(left, bottom - 4, max(1.0, right - left), 3))
-                elif m["kind"] == "clock_point":
-                    p.setPen(QPen(m["color"], 2 if active else 1))
-                    p.drawLine(x, top + 4, x, bottom - 3)
-                    p.drawLine(x - 2, top + 4, x + 2, top + 4)
-                text = m["text"] if active else ""
-                if not text:
-                    continue
-                tw = p.fontMetrics().horizontalAdvance(text) + 8
-                mid = (left + right) // 2
-                lx = min(max(self._left() + self.PAD, mid - tw // 2),
-                         max(self._left() + self.PAD,
-                             self.width() - self.PAD - tw))
-                lane = next((i for i, used in enumerate(lanes)
-                             if not any(lx < b and lx + tw > a for a, b in used)), None)
-                if lane is None:                      # 三条道都占满了就不写字，只留色带
-                    continue
-                if lane_y[lane] + 12 > bottom:        # 多轨时轨道矮，放不下就不写
-                    continue
-                lanes[lane].append((lx - 2, lx + tw + 2))
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(m["color"])
-                p.drawRoundedRect(QRectF(lx, lane_y[lane], tw, 12), 3, 3)
-                p.setPen(QColor("#14171a"))
-                p.drawText(QRect(lx, lane_y[lane], tw, 12),
-                           Qt.AlignmentFlag.AlignCenter, text)
-            p.setFont(old_font)
+                p.setBrush(color)
+                p.drawRoundedRect(QRectF(left, bottom - 5, max(2, right - left), 3), 1.5, 1.5)
 
         # 切点
         if track.segments and active:

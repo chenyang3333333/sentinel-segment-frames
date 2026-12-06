@@ -13,20 +13,27 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import statistics
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 
-from .ffmpeg_bin import run_ffprobe
+from .ffmpeg_bin import ffprobe_path, run_ffprobe
 from .mp4index import read_track_index
 from .paths import config_dir, long_path
 
+_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_BELOW_NORMAL = 0x00004000 if os.name == "nt" else 0
 GAP_RATIO = 1.55          # 间隔超过「一帧」的 1.55 倍就算丢了帧（25fps: 40→62ms）
+MILD_DROP_RATIO = 1.20    # 连续偏慢超过 1.20 倍且持续 >=1s 判定为降帧
 _MAX_DEFECTS = 4000       # 事件上限，坏得离谱的文件不至于把界面拖死
 _CACHE_NAME = "defect_cache.json"
 _CACHE_VERSION = 1
-_CACHE_ALGO_VERSION = "integrity-1"
+_CACHE_ALGO_VERSION = "integrity-3"
+_PACKET_SCAN_TIMEOUT = 900.0
 _cache_lock = threading.Lock()
 
 
@@ -110,11 +117,40 @@ def _summarize(report: IntegrityReport) -> str:
             + "、".join(parts))
 
 
-def analyze_index(idx, fps_hint: float = 0.0, duration: float = 0.0) -> IntegrityReport:
-    """按 stts 表判断丢帧。纯计算，不碰文件，便于单测。"""
-    report = IntegrityReport(source="index")
-    base = idx.base_delta
+def _nominal_delta(idx, fps_hint: float = 0.0) -> int:
+    """选取基准帧时长：避免大面积降帧把低帧率误当成正常基准。"""
+    weight: dict[int, int] = {}
+    for n, d in idx.entries:
+        if d > 0 and n > 0:
+            weight[d] = weight.get(d, 0) + n
+    if not weight:
+        return idx.base_delta
+    modal = max(weight.items(), key=lambda kv: kv[1])[0]
+    total = sum(weight.values())
     ts = idx.timescale or 1
+    if fps_hint > 0:
+        min_count = max(5, int(total * 0.05))
+        matches = [
+            (w, d) for d, w in weight.items()
+            if w >= min_count and abs((ts / d) - fps_hint) / fps_hint <= 0.08
+        ]
+        if matches:
+            best_d = max(matches)[1]
+            if modal > best_d * 1.35:
+                return best_d
+    min_fast_count = max(10, int(total * 0.15))
+    fast = [(w, d) for d, w in weight.items()
+            if w >= min_fast_count and modal >= d * 1.45]
+    if fast:
+        return max(fast)[1]
+    return modal
+
+
+def analyze_index(idx, fps_hint: float = 0.0, duration: float = 0.0) -> IntegrityReport:
+    """按 stts 表判断丢帧与降帧。纯计算，不碰文件，便于单测。"""
+    report = IntegrityReport(source="index")
+    ts = idx.timescale or 1
+    base = _nominal_delta(idx, fps_hint)
     if base <= 0:
         report.message = "索引里的帧时长全为 0，无法判断丢帧"
         return report
@@ -131,11 +167,28 @@ def analyze_index(idx, fps_hint: float = 0.0, duration: float = 0.0) -> Integrit
     missing_total = 0
     max_gap = 0.0
     pos = 0.0
+    slow_start = 0.0
+    slow_frames = 0
+    slow_ticks = 0
+
+    def _flush_slow() -> None:
+        nonlocal slow_frames, slow_ticks, missing_total, max_gap
+        if slow_frames >= 10 and slow_ticks / ts >= 1.0:
+            span_sec = slow_ticks / ts
+            est_missing = max(1, int(round(slow_ticks / base)) - slow_frames)
+            missing_total += est_missing
+            max_gap = max(max_gap, span_sec)
+            defects.append(Defect(slow_start, est_missing, span_sec, "sparse"))
+        slow_frames = 0
+        slow_ticks = 0
+
     for count, delta in idx.entries:
         span = count * delta / ts
         if delta <= 0:                       # 该帧时长为 0：时间戳重复
+            _flush_slow()
             defects.append(Defect(pos, 0, 0.0, "dup"))
         elif delta > base * GAP_RATIO:
+            _flush_slow()
             # delta / base 是「这一帧实际占了几帧的时间」，多出来的就是缺掉的
             each = max(1, int(round(delta / base)) - 1)
             missing_total += count * each
@@ -145,13 +198,23 @@ def analyze_index(idx, fps_hint: float = 0.0, duration: float = 0.0) -> Integrit
             defects.append(Defect(pos, count * each,
                                   span if count > 1 else each * base / ts,
                                   "drop" if count == 1 else "sparse"))
+        elif delta > base * MILD_DROP_RATIO:
+            if slow_frames == 0:
+                slow_start = pos
+            slow_frames += count
+            slow_ticks += count * delta
+        else:
+            _flush_slow()
         pos += span
+    _flush_slow()
 
     report.missing = missing_total
     report.max_gap = max_gap
     report.defects = _trim(defects, report)
     report.ok = not report.defects
     report.message = _summarize(report)
+    if report.truncated:
+        report.message += f"（异常超过 {_MAX_DEFECTS} 处，已保留最严重部分）"
 
     # 容器标称帧率与实际写入不一致（VFR 或 fps 标签写错）时点一句，
     # 免得用户拿 probe 的 fps 去核帧数，越核越糊涂。
@@ -170,30 +233,83 @@ def _scan_index(path: str, fps_hint: float, duration: float,
     return report
 
 
-def _list_packet_pts(path: str) -> tuple[list[float], str]:
-    rc, out, err = run_ffprobe([
-        "-v", "error", "-select_streams", "v:0", "-show_packets",
+def _list_packet_pts(path: str, duration: float = 0.0,
+                     on_progress=None) -> tuple[list[float], str]:
+    cmd = [
+        ffprobe_path(), "-hide_banner", "-v", "error",
+        "-select_streams", "v:0", "-show_packets",
         "-show_entries", "packet=pts_time", "-of", "csv=p=0", long_path(path),
-    ], timeout=900.0)
-    if rc != 0:
-        return [], f"ffprobe 读取失败：{err.strip() or '无输出'}"
+    ]
     pts: list[float] = []
-    for line in out.splitlines():
-        raw = line.strip().strip(",")
-        if not raw or raw == "N/A":
-            continue
+
+    def append_pts(line: str) -> bool:
+        # MPEG-TS 的 CSV 会在时间戳后带 side data 字段。
         try:
-            pts.append(float(raw))
+            val = float(line.partition(",")[0].strip())
         except ValueError:
-            continue
+            return False
+        if not math.isfinite(val):
+            return False
+        pts.append(val)
+        return True
+
+    if on_progress is None or duration <= 0:
+        rc, out, err = run_ffprobe(cmd[2:], timeout=_PACKET_SCAN_TIMEOUT)
+        if rc != 0:
+            return [], f"ffprobe 读取失败：{err.strip() or '无输出'}"
+        for line in out.splitlines():
+            append_pts(line)
+    else:
+        try:
+            cp = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                creationflags=_CREATE_NO_WINDOW | _BELOW_NORMAL,
+            )
+        except OSError as exc:
+            return [], f"ffprobe 启动失败：{exc}"
+
+        errors: list[str] = []
+
+        def read_packets() -> None:
+            origin = None
+            last_emit = time.monotonic() - 1
+            with cp.stdout as stream:
+                for line in stream:
+                    if not append_pts(line):
+                        if line.strip() not in ("", "N/A") and len(errors) < 5:
+                            errors.append(line.strip())
+                        continue
+                    if origin is None:
+                        origin = pts[-1]
+                    now = time.monotonic()
+                    if now - last_emit >= 0.25:
+                        on_progress(max(0.0, min(0.99, (pts[-1] - origin) / duration)))
+                        last_emit = now
+
+        reader = threading.Thread(target=read_packets, daemon=True)
+        reader.start()
+        try:
+            cp.wait(timeout=_PACKET_SCAN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            cp.kill()
+            cp.wait()
+            reader.join()
+            return [], "ffprobe 超时"
+        reader.join()
+        if cp.returncode != 0:
+            return [], f"ffprobe 读取失败：{' '.join(errors) or '无输出'}"
     pts.sort()
+    if pts and pts[0] != 0.0:
+        origin = pts[0]
+        pts = [value - origin for value in pts]
     return pts, ""
 
 
 def _scan_packets(path: str, fps_hint: float, duration: float,
-                  t0: float) -> IntegrityReport:
+                  t0: float, on_progress=None) -> IntegrityReport:
     report = IntegrityReport(source="packets")
-    pts, error = _list_packet_pts(path)
+    pts, error = _list_packet_pts(path, duration=duration, on_progress=on_progress)
     if not pts:
         report.message = error or "没读到视频帧"
         report.elapsed = time.perf_counter() - t0
@@ -205,7 +321,22 @@ def _scan_packets(path: str, fps_hint: float, duration: float,
         report.elapsed = time.perf_counter() - t0
         return report
 
-    step = (pts[-1] - pts[0]) / (len(pts) - 1)          # 平均帧间隔
+    # 用主流帧间隔中位数作为标称步长，避免中间大量丢帧把平均步长拉偏
+    deltas = [b - a for a, b in zip(pts, pts[1:]) if b - a > 1e-6]
+    if len(deltas) > 20000:
+        stride = max(1, len(deltas) // 10000)
+        step = statistics.median(deltas[::stride])
+    elif deltas:
+        step = statistics.median(deltas)
+    else:
+        step = 1.0 / fps_hint if fps_hint > 0 else 0.0
+    if fps_hint > 0 and step > 0 and abs((1.0 / step) - fps_hint) / fps_hint > 0.25:
+        # 若文件大半区间降帧，参考探测帧率修正标称步长
+        hint_step = 1.0 / fps_hint
+        fast_count = sum(1 for d in deltas[:5000] if abs(d - hint_step) <= hint_step * 0.15)
+        if fast_count >= min(10, len(deltas[:5000]) * 0.10):
+            step = hint_step
+
     report.fps = 1.0 / step if step > 0 else fps_hint
     report.frames = len(pts)
     report.duration = duration or (pts[-1] - pts[0])
@@ -214,21 +345,56 @@ def _scan_packets(path: str, fps_hint: float, duration: float,
     defects: list[Defect] = []
     missing_total = 0
     max_gap = 0.0
+    run_start = 0.0
+    run_span = 0.0
+    run_frames = 0
+    run_severe = False
+
+    def _flush_run() -> None:
+        nonlocal run_frames, run_span, run_severe, missing_total, max_gap
+        if run_frames == 0:
+            return
+        if run_frames == 1 and run_severe:
+            each = max(1, int(round(run_span / step)) - 1)
+            missing_total += each
+            max_gap = max(max_gap, run_span)
+            defects.append(Defect(run_start, each, each * step, "drop"))
+        elif run_severe or (run_frames >= 10 and run_span >= 1.0):
+            est = max(1, int(round(run_span / step)) - run_frames)
+            missing_total += est
+            max_gap = max(max_gap, run_span)
+            defects.append(Defect(run_start, est, run_span, "sparse"))
+        run_frames = 0
+        run_span = 0.0
+        run_severe = False
+
     for a, b in zip(pts, pts[1:]):
         d = b - a
         if d <= 1e-6:
+            _flush_run()
             defects.append(Defect(a, 0, 0.0, "dup"))
         elif d > step * GAP_RATIO:
-            each = max(1, int(round(d / step)) - 1)
-            missing_total += each
-            max_gap = max(max_gap, d)
-            defects.append(Defect(a, each, 0.0, "drop"))
+            if run_frames == 0:
+                run_start = a
+            run_frames += 1
+            run_span += d
+            run_severe = True
+        elif d > step * MILD_DROP_RATIO:
+            if run_frames == 0:
+                run_start = a
+            run_frames += 1
+            run_span += d
+        else:
+            _flush_run()
+    _flush_run()
 
     report.missing = missing_total
     report.max_gap = max_gap
     report.defects = _trim(defects, report)
     report.ok = not report.defects
     report.message = _summarize(report)
+    if report.truncated:
+        report.message += f"（异常超过 {_MAX_DEFECTS} 处，已保留最严重部分）"
     report.elapsed = time.perf_counter() - t0
     return report
 
@@ -306,7 +472,8 @@ def _cache_put(path: str, key: str, report: IntegrityReport) -> None:
 
 def scan_integrity(path: str, duration: float = 0.0,
                    fps: float = 0.0,
-                   cache_path: str | os.PathLike | None = None) -> IntegrityReport:
+                   cache_path: str | os.PathLike | None = None,
+                   on_progress=None) -> IntegrityReport:
     """检测一个素材的码流完整性。不抛异常，失败写进 report.message。"""
     t0 = time.perf_counter()
     signature = _file_signature(path)
@@ -325,7 +492,7 @@ def scan_integrity(path: str, duration: float = 0.0,
     try:
         report = _scan_index(path, fps, duration, t0)
         if report is None:
-            report = _scan_packets(path, fps, duration, t0)
+            report = _scan_packets(path, fps, duration, t0, on_progress=on_progress)
     except Exception as exc:  # noqa: BLE001
         report = IntegrityReport(
             message=f"检测失败：{exc}", elapsed=time.perf_counter() - t0)

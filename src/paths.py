@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "哨兵分段抽帧"
-TOOL_VERSION = "1.6.5"
+TOOL_VERSION = "1.6.6"
 
 _ALLOWED: set[str] = set()
 

@@ -311,6 +311,8 @@ class TaskGuardTest(unittest.TestCase):
         self.assertIn("旧套正在处理", w.progress.toolTip())
         w.start_job_one(0)
         self.assertEqual(list(w._pending_job_rows), [1])
+        self.assertEqual(w.tbl_jobs.item(0, 5).text(), "排队")
+        self.assertEqual(w._job_buttons[0].text(), "排队")
         w._on_task_finished(0, "completed")
         with mock.patch.object(w, "refresh_frame_jobs"):
             w._on_finished(True, "测试完成")
@@ -327,7 +329,45 @@ class TaskGuardTest(unittest.TestCase):
             w._on_finished(True, "测试完成")
         self.assertEqual(w._jobs[0]["name"], "新套准备")
         self.assertIsNone(w._jobs_running_in_other_set)
-        self.assertEqual(w.tbl_jobs.item(0, 5).text(), "未开始")
+        with mock.patch("src.ui.main_window.JobWorker") as queued_worker:
+            w._continue_work_queue()
+        args, options = queued_worker.call_args
+        self.assertEqual((args[0], args[2]), ([str(right)], roots[1]))
+        self.assertEqual(options["jobs"][0]["name"], "新套准备")
+
+    def test_batch_output_queues_across_sets_without_switching_preview(self):
+        w = self.w
+        root = str(Path(self.tmp) / "输出")
+        w.ed_out.setText(root)
+        sets = []
+        for name in ("041", "042", "043"):
+            source = Path(self.tmp) / name / "前_merged.mp4"
+            source.parent.mkdir()
+            source.touch()
+            files = [str(source)]
+            folder = source_set_dir(root, files, create=True)
+            job = {"no": 1, "name": name, "ranges": "00:00:04-00:00:06", "master": files[0]}
+            self.assertTrue(save_session_snapshot([job], {}, files, batch_dir=folder)[0])
+            sets.append((folder, files))
+        with mock.patch.object(w, "_start_probe"), mock.patch.object(w, "_prefetch_siblings"),                 mock.patch.object(w, "refresh_frame_jobs"), mock.patch("src.ui.main_window.JobWorker") as worker:
+            for folder, files in sets:
+                w._switch_source_set(folder, root)
+                self.assertEqual(w.files, files)
+                w._on_task_run_control()
+                if folder != sets[0][0]:
+                    self.assertEqual(w.btn_start_unstarted.text(), "任务已排队")
+                    self.assertEqual(w.tbl_jobs.item(0, 5).text(), "排队")
+                    self.assertEqual(worker.call_count, 1)
+            for i in range(3):
+                args, kwargs = worker.call_args
+                self.assertEqual((args[2], args[0]), sets[i])
+                self.assertEqual(kwargs["jobs"][0]["name"], str(41 + i).zfill(3))
+                self.assertEqual(w.files, sets[-1][1])
+                w._on_task_finished(0, "completed")
+                w._on_finished(True, "测试完成")
+                w._continue_work_queue()
+            self.assertEqual(worker.call_count, 3)
+            self.assertFalse(w._set_work)
 
     def test_switch_restores_saved_playhead_and_zoom_after_probe(self):
         w = self.w

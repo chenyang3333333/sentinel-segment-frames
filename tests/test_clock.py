@@ -580,6 +580,97 @@ class TestScanJumps(unittest.TestCase):
         self.assertAlmostEqual(big[1][0], 700.0, delta=2.0 / FPS)
         self.assertAlmostEqual(big[1][1] - DAY0, 361.0, delta=1.1)
 
+    def test_partial_keyframe_batch_falls_back_for_missing_tail(self):
+        """顺序抽样未覆盖片尾时，尾部点应回退单帧抽取而不复用过远的关键帧。"""
+        base = ClockAnchor(ok=True, offset=DAY0)
+        pts = [100.0, 200.0, 300.0, 400.0]
+        pngs = [f"{p:.6f}".encode() for p in pts]
+        reader = self._Reader([(520.0, 60.0)])
+        fallback_calls = []
+
+        def fake_grab(path, t, timeout=60.0):
+            p = round(t * FPS) / FPS
+            fallback_calls.append(p)
+            return p, f"{p:.6f}".encode()
+
+        with mock.patch("src.clock.grab_clock_samples", return_value=(pts, pngs)), \
+                mock.patch("src.clock.grab_frame_at", fake_grab):
+            jumps, _samples = scan_clock_jumps(
+                "source.mp4", 600.0, base, reader=reader, steps=6)
+        big = [j for j in jumps if j[2]]
+        self.assertTrue(any(c >= 480.0 for c in fallback_calls), fallback_calls)
+        self.assertEqual(len(big), 1, jumps)
+        self.assertAlmostEqual(big[0][0], 520.0, delta=0.2)
+
+    def test_constant_subsecond_phase_bias_does_not_repeat_bisect(self):
+        """整秒边界量化误差在首点排除后不应每个采样点重复二分，后续真 +1s 跳变仍能检出。"""
+        base = ClockAnchor(ok=True, offset=DAY0 - 0.8)
+
+        class _BiasedReader:
+            def read(self, png):
+                p = float(png.decode())
+                extra = 1.0 if p >= 350.0 else 0.0
+                return dt.datetime.fromtimestamp(int(DAY0 + p + extra))
+
+        calls = []
+
+        def tracked_confirm(path, reader, read_at, guess, duration):
+            calls.append(guess)
+            return None
+
+        with mock.patch("src.clock.grab_frame_at", self._grab), \
+                mock.patch("src.clock._confirm_small_step", side_effect=tracked_confirm):
+            scan_clock_jumps("", 600.0, base, reader=_BiasedReader(), steps=10)
+        # 前半段恒定 +0.8s 偏差最多触发一次确认，到 350s 真跳 +1s 后才再次触发
+        self.assertEqual(len(calls), 2, calls)
+
+    def test_progress_pipe_keeps_decoded_frames_on_timeout(self):
+        """顺序解码超时时保留已解出的完整帧，避免全盘重来。"""
+        import subprocess
+        from src.clock import _PNG_SIG, _run_frame_pipe_progress
+
+        class _FakeProc:
+            def __init__(self):
+                self.returncode = -1
+                self.stdout = _FakeStream([
+                    _PNG_SIG + b"a", _PNG_SIG + b"b", b""])
+                self.stderr = _FakeStream([
+                    b"[Parsed_showinfo_0] n:0 pts_time:10.0\n",
+                    b"out_time_us=10000000\n",
+                    b"[Parsed_showinfo_0] n:1 pts_time:100.0\n",
+                    b"out_time_us=100000000\n",
+                    b"",
+                ])
+
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    raise subprocess.TimeoutExpired("ffmpeg", timeout)
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+
+        class _FakeStream:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+
+            def read(self, _n):
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def readline(self):
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def close(self):
+                pass
+
+        seen = []
+        with mock.patch("src.clock.subprocess.Popen", return_value=_FakeProc()):
+            pts, frames = _run_frame_pipe_progress(
+                ["ffmpeg"], 1.0, 200.0, on_progress=seen.append)
+        self.assertEqual(pts, [10.0, 100.0])
+        self.assertEqual(len(frames), 2)
+        self.assertTrue(any(abs(v - 0.5) < 0.01 for v in seen), seen)
+
 
 class TestJumpEvents(unittest.TestCase):
     """界面标记用的事件表：只留突变，带跳变前后的画面时间与跳变量。"""

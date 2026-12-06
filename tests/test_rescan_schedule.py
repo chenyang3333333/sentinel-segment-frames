@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import tempfile
 import sys
 import unittest
 from unittest import mock
@@ -19,6 +21,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication          # noqa: E402
 
 from src.clock import ClockAnchor
+from src.integrity import Defect, IntegrityReport
+from src.paths import source_set_dir
+from src.session_backup import load_session_snapshot, save_session_snapshot
 from src.ui.main_window import MainWindow, RESCAN_LIMIT  # noqa: E402
 
 BASE = os.path.join("E:", "哨兵", "t")
@@ -36,6 +41,7 @@ class RescanScheduleTest(unittest.TestCase):
     def setUp(self):
         from tests._isolate_session import isolate
         isolate(self)
+        self.enterContext(mock.patch("src.ui.main_window.save_settings"))
         self.win = MainWindow()
         self.launched: list[str] = []
         # 不真的跑 OCR：只记录谁被起了，由用例自己模拟完成回调
@@ -111,6 +117,47 @@ class RescanScheduleTest(unittest.TestCase):
             self._finish(next(iter(self.win._rescan_inflight)))
         self.assertEqual(self.win.lbl_jumps.text(), "时钟 100%")
         self.assertEqual(self.win.lbl_defects.text(), "码流 100%")
+
+    def test_扫描切套后排队和回填保持独立(self):
+        w = self.win
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(w, "_start_probe"):
+            output = str(Path(folder) / "输出")
+            w.ed_out.setText(output)
+            sets = []
+            for name in ("041", "042", "043"):
+                path = Path(folder) / name / "前_merged.mp4"
+                path.parent.mkdir()
+                path.touch()
+                root = source_set_dir(output, [str(path)], create=True)
+                self.assertTrue(save_session_snapshot([], {}, [str(path)], batch_dir=root)[0])
+                sets.append((root, str(path)))
+            first, second, visible = sets
+            w._switch_source_set(first[0], output)
+            w.scan_all_queue()
+            w._switch_source_set(second[0], output)
+            self.assertTrue(w.btn_scan.isEnabled())
+            w.scan_all_queue()
+            self.assertEqual(w.btn_scan.text(), "扫描已排队")
+            self.assertEqual(w.table.item(0, 3).text(), "时钟 排队｜码流 排队")
+            w._switch_source_set(visible[0], output)
+            report = IntegrityReport(ok=False, frames=100, defects=[Defect(2.0, 3, 0.1, "drop")])
+            anchor = ClockAnchor(ok=True, offset=100.0, scanned=True,
+                                 jumps=[[12.0, 101.0, 1, 100.0, 1]])
+            w._on_rescan_defects(first[1], report)
+            w._on_rescan_clock(first[1], anchor)
+            w._continue_work_queue()
+            self.assertEqual(w._rescan_inflight, {second[1]: "defects"})
+            record = load_session_snapshot(batch_dir=first[0])["scan_records"][first[1]]
+            self.assertEqual([event["pts"] for event in record["jumps"]], [12.0])
+            self.assertEqual(record["defects"][0]["missing"], 3)
+            self.assertEqual(w.files, [visible[1]])
+            self.assertNotIn(first[1], w._track_data)
+            self.assertNotIn("100%", w.lbl_jumps.text())
+            w._on_rescan_error(second[1], "测试超时")
+            w._on_rescan_clock(second[1], anchor)
+            w._switch_source_set(first[0], output)
+            self.assertEqual(w._track_data[first[1]]["jumps"][0]["pts"], 12.0)
+            self.assertTrue(load_session_snapshot(batch_dir=second[0])["scan_records"][second[1]]["defect_failed"])
 
     def test_单条采样进度按全队列折算(self):
         paths = _paths(4)
@@ -192,6 +239,55 @@ class RescanScheduleTest(unittest.TestCase):
             self.win._rescan_mtime[p] = self.win._file_mtime(p)
         self._queue_all(paths)
         self.assertEqual(self.launched, [])
+
+    def test_校验阶段百分比优先于采样计数且可刷新码流进度(self):
+        paths = _paths(2)
+        self.win.files = list(paths)
+        self.win.scan_all_queue()
+        # 模拟一条正在跑时钟、另一条正在跑码流
+        clock_path, defect_path = paths[0], paths[1]
+        self.win._rescan_queue.clear()
+        self.win._rescan_inflight = {clock_path: "clock", defect_path: "defects"}
+        self.win._on_clock_progress(clock_path, "正在校验全片时钟 78%（8/20）")
+        self.assertEqual(self.win.lbl_jumps.text(), "时钟 39%")
+        self.win._on_defect_progress(defect_path, "码流 60%")
+        self.assertEqual(self.win.lbl_defects.text(), "码流 30%")
+
+    def test_轨道绘制红色竖线与紫色短条并保留悬停(self):
+        from PyQt6.QtGui import QColor, QImage, QPainter
+        from src.ui.widgets import TimelineTrack, TimelineWidget
+
+        widget = TimelineWidget()
+        widget.resize(500, 60)
+        widget.set_axis_duration(100)
+        track = TimelineTrack("前")
+        track.jumps = [{"pts": 20, "delta": 1}, {"pts": 55, "delta": -1}]
+        track.defects = [{"pts": 60, "span": 5, "missing": 150}, {"pts": 70, "missing": 0}]
+        widget.set_tracks([track])
+        image = QImage(500, 60, QImage.Format.Format_ARGB32)
+        image.fill(QColor("#14171a"))
+        painter = QPainter(image)
+        widget._paint_track_body(painter, track, 10, 46, True)
+        painter.end()
+        x = widget._x(20)
+        self.assertGreater(image.pixelColor(x, 22).red(), 200)
+        self.assertLess(image.pixelColor(x + 2, 15).red(), 100)
+        x = widget._x(62)
+        self.assertGreater(image.pixelColor(x, 42).blue(), 200)
+        self.assertLess(image.pixelColor(x, 20).blue(), 100)
+        self.assertIn("150", widget._mark_at(x, track)["tip"])
+        self.assertEqual(len(track.marks), 2)
+        widget.deleteLater()
+
+    def test_回拨事件记录日志但不标红轨道(self):
+        path = _paths(1)[0]
+        self.win.cur_path = path
+        anchor = ClockAnchor(ok=True, offset=100.0, scanned=True,
+                             jumps=[[20.0, 85.0, 1, 100.0]])
+        self.win._apply_jumps(anchor)
+        self.assertEqual(self.win.lbl_jumps.text(), "时钟 100%")
+        self.assertIn("回拨", self.win.lbl_jumps.toolTip())
+        self.assertEqual(anchor.missing_time_events(), [])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,13 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-07 1.6.6 切套队列和本地打包
+
+- 本地 `dist/哨兵分段抽帧_单文件.exe` 与 `dist/哨兵分段抽帧/哨兵分段抽帧.exe` 已更新到 1.6.6。旧包保存在 `build/local-release-v1.6.6/previous-dist`。如需回退，退出应用后把备份中的单文件或整个目录版放回原位置。任务和软件配置在对应 EXE 旁的 `config` 中，套快照在各套输出目录。替换程序前备份这些数据，恢复时保留原有素材和输出目录结构，避免破坏快照中的相对路径。
+- 扫描和输出的跨套请求按点击先后串行执行，同一套扫描内部最多同时跑四路。切套保存原套并还原目标套的任务和轨道。排队请求保存在当前进程，恢复会话后可从已保存的任务重新点击开始。后台扫描只更新所属套的扫描记录。缺帧与跳时的悬停说明仍保留。
+- 复现用三套已保存素材。启动第一套扫描或输出，切第二、第三套并依次排队，等第一套结束后检查启动顺序、当前预览和各套的扫描记录。定向用例共 193 项，通过结果见 `build/test-local-1.6.6.log` 和 `build/test-visual-local-1.6.6.log`。现场 041 素材仍需用实际视频复扫。
+- Windows x64（10.0.26300），本机 Python 为 `D:/开发环境/Python311/python.exe` 3.11.9，PyQt6 6.12.1、PyInstaller 6.22.3。工具和依赖来源沿用下方 Windows x64 环境，锁定版本见 `requirements-windows-x64.lock.txt`。源码启动用 `python -B main.py`，打包用 `python -B -m PyInstaller --clean --noconfirm --distpath build/local-release-v1.6.6/dist --workpath build/local-release-v1.6.6/work sentinel.spec`。
+- 两个包已检查各自的 `--selftest`，单文件在仅有 EXE 的目录成功开窗。出厂自检、单文件大小和 SHA256 记录位于 `build/local-release-v1.6.6/verified.txt` 和同目录两个 `*-selftest.txt`。1.6.6 为本地打包。
+
 ## 2026-12-07 1.6.5 同步状态
 
 - 源码及 `v1.6.5` 标签已推送，标签对应提交 `e814f0c`。本地 `dist` 已安装 1.6.5。

@@ -169,7 +169,7 @@ class UpdateControls(QObject):
     def _install(self):
         window = self.window
         if (window._task_is_running() or window._merge_queue
-                or window._pending_job_rows or window._scan_waiting):
+                or window._pending_job_rows or window._set_work):
             QMessageBox.information(window, "软件更新", "请等当前任务和队列处理完，再重启更新。")
             return
         if not window.save_current_tasks():
