@@ -1,5 +1,11 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-07 1.6.5 同步状态
+
+- 源码及 `v1.6.5` 标签已推送，标签对应提交 `e814f0c`。本地 `dist` 已安装 1.6.5。
+- GitHub Release 草稿已创建。通过 `gh release upload` 及附件 API 上传时连接中断，远端正式版本仍为 1.6.4。
+- 恢复发布时使用已自检的 `build/github-release-v1.6.5/isolated-launch/SentinelSegmentFrames-1.6.5.exe`。校验远端附件的名称、大小和 SHA256 一致后，即可发布草稿。
+
 ## 2026-12-06 1.6.5 发行交接
 
 - Windows x64 依赖见 `requirements-windows-x64.lock.txt`，从仓库根目录执行 `python -B -m PyInstaller --clean --distpath build/github-release-v1.6.5/dist --workpath build/github-release-v1.6.5/work sentinel.spec`。对两个产物分别运行 `--selftest`，检查各自 `logs/selftest.txt` 的版本及 `selftest=OK`，另将单文件拷到独立目录确认开窗。

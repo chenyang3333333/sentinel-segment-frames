@@ -1,10 +1,15 @@
 # 开发日志
 
+## 2026-12-07 1.6.5 同步状态
+
+- 源码已推送，发行标签 `v1.6.5` 指向 `e814f0c`。本地两种发行包已打包、自检并替换。
+- GitHub 单文件附件上传多次在传输中途断开。1.6.5 保留为发行草稿，正式更新仍为 1.6.4。
+
 ## 2026-12-06 Windows 发行 1.6.5
 
 - 从 1.6.4 升级至 1.6.5，包含下方的选段、扫描、任务结果、切套、快捷键和更新提示改动。
 - Windows x64、Python 3.11.9、PyQt6 6.12.1、PyInstaller 6.22.3。21 项定向测试、两个 EXE 自检及单文件独立开窗通过，已核对内置源码、图标和更新证书依赖。
-- 已替换本地 `dist` 中固定名称的两个产物，旧包备份到 `build/github-release-v1.6.5/previous-dist`。GitHub 单文件附件为 `SentinelSegmentFrames-1.6.5.exe`，大小 214422886 字节，SHA256 为 `ec4dbbf50f18e4e01e95359d4b522305dbb0513a9ecf40f9d0da544b82d60e3f`。
+- 已替换本地 `dist` 中固定名称的两个产物，旧包备份到 `build/github-release-v1.6.5/previous-dist`。待发布单文件 `SentinelSegmentFrames-1.6.5.exe` 大小 214422886 字节，SHA256 为 `ec4dbbf50f18e4e01e95359d4b522305dbb0513a9ecf40f9d0da544b82d60e3f`。
 
 ## 2026-12-06 选段、扫描与结果查看
 
