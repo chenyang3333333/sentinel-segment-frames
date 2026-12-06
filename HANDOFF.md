@@ -4,6 +4,7 @@
 
 - 按 1–4 同时切换预览和主镜头。未选任务时更新下拉框及轨道标记，选中任务时还会保存该行主镜头。用 `python -B -m unittest tests.test_track_switch.MasterFollowTest.test_digits_update_master_even_when_preview_starts_a_scan` 可复核。
 - 1.6.2 的发行标签为 `v1.6.2`，软件内更新识别的附件名为 `SentinelSegmentFrames-1.6.2.exe`。1.6.1 的 Release 保留为草稿。
+- 本地交付仍使用 `dist/哨兵分段抽帧_单文件.exe` 和 `dist/哨兵分段抽帧/`。单文件 SHA256 为 `1b302cc4dee36bd08641d9aac0b264c558caa8e0e9c13125a268ba0de7246991`，目录版和单文件版均通过 `--selftest`。
 
 ## 2026-12-06 主镜头联动、输出目录和任务快照
 
