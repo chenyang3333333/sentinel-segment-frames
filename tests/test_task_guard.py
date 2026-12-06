@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -327,6 +328,33 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual(w._jobs[0]["name"], "新套准备")
         self.assertIsNone(w._jobs_running_in_other_set)
         self.assertEqual(w.tbl_jobs.item(0, 5).text(), "未开始")
+
+    def test_switch_restores_saved_playhead_and_zoom_after_probe(self):
+        w = self.w
+        source = Path(self.tmp) / "042" / "右_merged.mp4"
+        source.parent.mkdir()
+        source.touch()
+        files = [str(source)]
+        output = str(Path(self.tmp) / "输出")
+        w.ed_out.setText(output)
+        batch = source_set_dir(output, files, create=True)
+        self.assertTrue(save_session_snapshot([], {}, files, batch_dir=batch, context={
+            "active_file": files[0], "timeline_view": {"playhead": 42.0, "start": 35.0, "span": 20.0},
+        })[0])
+        with mock.patch.object(w, "_start_probe"), mock.patch.object(w, "_prefetch_siblings"):
+            w._switch_source_set(batch, output)
+        self.assertEqual(w.cur_path, files[0])
+        self.assertIsNotNone(w._pending_set_view)
+        info = SimpleNamespace(duration=120.0, fps_float=30.0, rotation=0,
+                               width=1920, height=1080)
+        with mock.patch.object(w.vplayer, "open"), mock.patch.object(w.vplayer, "seek") as seek, \
+                mock.patch.object(w, "_hint_quality"), mock.patch.object(w, "_load_clock"), \
+                mock.patch.object(w, "_load_defects"), mock.patch.object(w, "_prefetch_siblings"):
+            w._on_probe_done(files[0], {"info": info})
+        self.assertEqual(w.timeline.playhead, 42.0)
+        self.assertEqual(w.timeline.view_start, 35.0)
+        self.assertEqual(w.timeline.view_span, 20.0)
+        seek.assert_called_once_with(42.0, immediate=True)
 
     def test_batch_button_resumes_same_worker_without_starting_again(self):
         w = self.w

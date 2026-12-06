@@ -171,7 +171,7 @@ class TimelineTrack:
 
     __slots__ = ("key", "label", "sub", "duration", "keyframes", "segments",
                  "segment_indices",
-                 "jumps", "drift", "defects", "clock_errors", "marks", "badges",
+                 "jumps", "defects", "clock_errors", "marks", "badges",
                  "master", "state")
 
     def __init__(self, key: str = "", label: str = "主镜头",
@@ -184,7 +184,6 @@ class TimelineTrack:
         self.segments: list = []
         self.segment_indices: list[int] = []
         self.jumps: list[dict] = []
-        self.drift: list[dict] = []
         self.defects: list[dict] = []
         self.clock_errors: list[dict] = []
         self.marks: list[dict] = []
@@ -216,7 +215,6 @@ class TimelineWidget(QWidget):
     PAD = 10
     LEFT = 72                               # 多轨时左侧镜头名栏的宽度
     JUMP_FORWARD = QColor("#ff6b5a")        # 画面时钟前跳：那段时间的画面不存在
-    JUMP_BACKWARD = QColor("#ffb020")       # 画面时钟回退：那段时间的画面会重复
     DEFECT = QColor("#c07bff")              # 码流丢帧：这几帧真的没录上
     SEL_TINT = "#477ed2"                    # 蓝色强调当前片段
 
@@ -601,7 +599,7 @@ class TimelineWidget(QWidget):
 
     # -------------------------------------------------- 标记构建
     def _rebuild_track_marks(self, track: TimelineTrack) -> None:
-        """把两类事件统一成可绘制的标记：时钟跳变（9px 竖带）与码流丢帧（紫色区间）。
+        """把时钟跳变标成位置，把码流丢帧标成紫色区间。
 
         按严重程度排序后再决定谁先占标签道——跳变永远优先，丢帧只给缺 6 帧以上
         的、且最多 12 个标出帧数，否则几百处碎丢帧会把轨道写成一片。
@@ -613,57 +611,29 @@ class TimelineWidget(QWidget):
                 delta = float(ev.get("delta") or 0.0)
             except (TypeError, ValueError):
                 continue
-            marks.append({
-                "pts": pts, "span": 0.0, "anchor": "center", "width": 9,
-                "alpha": 58, "dash": True,
-                "color": self.JUMP_FORWARD if delta >= 0 else self.JUMP_BACKWARD,
-                "text": ("+" if delta >= 0 else "-") + f"{abs(delta):.0f}s",
-                "tip": self._jump_tip(ev), "rank": 1e9, "kind": "jump",
-            })
-
-        for ev in track.drift:
-            try:
-                pts = float(ev.get("pts") or 0.0)
-                delta = float(ev.get("delta") or 0.0)
-            except (TypeError, ValueError):
+            if delta <= 0:
                 continue
-            realign = bool(ev.get("realign"))
             marks.append({
-                "pts": pts, "span": 0.0, "anchor": "center",
-                "width": 9 if realign else 7,
-                "alpha": 78 if realign else 66, "dash": True,
-                "color": QColor("#19d7ff"),
-                "text": "重对齐" if realign else f"漂移{delta:+.1f}s",
-                "rank": 1.5e9, "kind": "jump",
-                "tip": (("四条轨道从此处开始按慢轨内置时间重新对齐\n"
-                         if realign else
-                         f"本轨道累计时间漂移 {delta:+.2f} 秒\n")
-                        + f"码流位置 {format_tc(pts)}\n"
-                        + "建议从该标记附近避开或重新对齐时间"),
+                "pts": pts, "span": 0.0, "anchor": "center", "width": 1,
+                "color": self.JUMP_FORWARD,
+                "text": "", "tip": self._jump_tip(ev), "rank": 4e9, "kind": "clock_point",
             })
 
         for ev in track.clock_errors:
+            if not ev.get("join_gap"):
+                continue
             try:
                 pts = float(ev.get("start") or 0.0)
                 span = max(0.0, float(ev.get("end") or pts) - pts)
             except (TypeError, ValueError):
                 continue
-            reason = str(ev.get("reason") or "曝光过重，画面时间不可读")
-            if ev.get("join_gap"):
-                filled = bool(ev.get("filled"))
-                marks.append({
-                    "pts": pts, "span": span, "anchor": "start", "width": 1,
-                    "alpha": 150, "dash": False,
-                    "color": QColor("#e44c57" if filled else "#cf9749"),
-                    "text": "", "tip": reason + ("\n分段将跳过该区间" if filled else ""),
-                    "rank": 3e9, "kind": "join_gap" if filled else "jump",
-                })
-                continue
+            reason = str(ev.get("reason") or "合并时确认存在画面缺口")
+            filled = bool(ev.get("filled"))
             marks.append({
-                "pts": pts, "span": span, "anchor": "start", "width": 4,
-                "alpha": 72, "dash": True, "color": QColor("#ff4fa3"),
-                "text": "OSD不可读", "tip": reason + "\n该段已跳过，其他段继续",
-                "rank": 2e9, "kind": "jump",
+                "pts": pts, "span": span, "anchor": "start", "width": 1,
+                "color": QColor("#e44c57"),
+                "text": "", "tip": reason + ("\n分段将跳过该区间" if filled else ""),
+                "rank": 3e9, "kind": "join_gap",
             })
 
         for ev in track.defects:
@@ -672,6 +642,8 @@ class TimelineWidget(QWidget):
                 missing = int(ev.get("missing") or 0)
                 span = float(ev.get("span") or 0.0)
             except (TypeError, ValueError):
+                continue
+            if missing <= 0:
                 continue
             marks.append({
                 "pts": pts, "span": max(0.0, span), "anchor": "start", "width": 2,
@@ -697,17 +669,9 @@ class TimelineWidget(QWidget):
         span = float(ev.get("span") or 0.0)
         pts = float(ev.get("pts") or 0.0)
         kind = str(ev.get("kind") or "drop")
-        if kind == "dup":
-            body = ["时间戳重复：这一帧的显示时长为 0",
-                    f"码流位置 {format_tc(pts)}",
-                    "播放时可能在这里卡一下；切段不受影响"]
-        else:
-            head = ("帧率不足" if kind == "sparse" else "丢帧")
-            body = [f"{head} {missing} 帧" + (f"，持续 {span:.2f} 秒" if span > 0 else ""),
-                    f"码流位置 {format_tc(pts)}"]
-            body.append("这一段画面码流里没有，切开后画面会直接跳到后面；"
-                        "要连续画面请避开这里" if kind != "sparse" else
-                        "这一段帧率低于标称，动作会一顿一顿的")
+        head = "帧率不足，缺" if kind == "sparse" else "缺"
+        body = [f"{head} {missing} 帧" + (f"，持续 {span:.2f} 秒" if span > 0 else ""),
+                f"码流位置 {format_tc(pts)}"]
         return "\n".join(body)
 
     @staticmethod
@@ -716,13 +680,9 @@ class TimelineWidget(QWidget):
         pts = float(ev.get("pts") or 0.0)
         before = str(ev.get("before") or "")[-8:]
         after = str(ev.get("after") or "")[-8:]
-        head = "画面时钟前跳" if delta >= 0 else "画面时钟回退"
-        body = [f"{head} {abs(delta):.0f} 秒",
+        body = [f"画面时间缺少 {delta:.0f} 秒",
                 f"{before} → {after}",
                 f"码流位置 {format_tc(pts)}"]
-        body.append("被跳过的这几秒画面在码流里并不存在，跨跳变的段会按真实内容收短"
-                    if delta >= 0 else
-                    "画面时间被拨回，这几秒内容会重复出现一次")
         return "\n".join(body)
 
     def _mark_at(self, x: int, track: TimelineTrack | None = None
@@ -937,7 +897,7 @@ class TimelineWidget(QWidget):
                 for x in ticks:
                     p.drawLine(x, tail, x, bottom)
 
-        # 画面时钟跳变：本轨道内的 9px 竖带 + 虚线；标签只给当前轨道，免得四条都在写字
+        # 画面时钟跳变显示为点，其他异常按原范围绘制。
         if track.marks:
             mark_x = [self._x(v) for v in (self.mark_in, self.mark_out)
                       if v is not None] if active else []
@@ -958,26 +918,10 @@ class TimelineWidget(QWidget):
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(m["color"])
                     p.drawRect(QRectF(left, bottom - 4, max(1.0, right - left), 3))
-                elif m["kind"] == "jump":
-                    # 色带只在本轨内画（上下各缩 2px）：四路同一处跳变时，四条带子
-                    # 各自独立，不会被看成一整条贯穿全屏的长竖线
-                    multi = len(self.tracks) > 1
-                    inset = 2 if multi else 1
-                    rect = QRectF(left, top + inset, max(1.0, right - left),
-                                  max(2.0, bottom - top - 2 * inset))
-                    fill = QColor(m["color"])
-                    fill.setAlpha(m["alpha"] if active else 85)
-                    p.setBrush(fill)
-                    p.setPen(QPen(QColor(m["color"]), 1) if multi
-                             else Qt.PenStyle.NoPen)
-                    p.drawRoundedRect(rect, 2, 2)
-                    if not multi:
-                        # 单轨：再用一条虚线挂到刻度上，方便对准位置
-                        p.setBrush(Qt.BrushStyle.NoBrush)
-                        p.setPen(QPen(m["color"], 1,
-                                      Qt.PenStyle.DashLine if m["dash"]
-                                      else Qt.PenStyle.SolidLine))
-                        p.drawLine(x, top + inset, x, bottom - inset)
+                elif m["kind"] == "clock_point":
+                    p.setPen(QPen(m["color"], 2 if active else 1))
+                    p.drawLine(x, top + 4, x, bottom - 3)
+                    p.drawLine(x - 2, top + 4, x + 2, top + 4)
                 text = m["text"] if active else ""
                 if not text:
                     continue
@@ -1706,14 +1650,13 @@ class VideoPlayer(QWidget):
         # ---- 控制条
         transport = QWidget()
         transport.setObjectName("previewTransport")
+        transport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         grid = QGridLayout(transport)
         grid.setContentsMargins(6, 3, 6, 4)
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(2)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(2, 1)
-        bar = QHBoxLayout()
-        bar.setSpacing(6)
         self.btn_play = QPushButton("▶")
         self.btn_play.setFixedSize(44, 30)
         self.btn_play.setObjectName("primary")
@@ -1743,7 +1686,7 @@ class VideoPlayer(QWidget):
             self.cmb_quality.addItem(text, h)
         self.cmb_quality.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self.cmb_quality.setMinimumWidth(134)
+        self.cmb_quality.setMinimumWidth(90)
         self.cmb_quality.setAccessibleName("预览画质")
         self.cmb_quality.setToolTip(
             "预览画质。选低画质时，程序会在后台按目标高度转一份小文件用来播放，"
@@ -1755,22 +1698,13 @@ class VideoPlayer(QWidget):
         self.sld_vol.setValue(80)
         self.sld_vol.setFixedWidth(72)
 
-        bar.addWidget(self.btn_play)
-        self.btn_prev_frame = QPushButton("上一帧")
-        self.btn_prev_frame.setToolTip("向前看一帧（←）")
-        self.btn_next_frame = QPushButton("下一帧")
-        self.btn_next_frame.setToolTip("向后看一帧（→）")
-        for button in (self.btn_prev_frame, self.btn_next_frame):
-            button.setFixedSize(58, 30)
-            button.setProperty("frameStep", True)
-            bar.addWidget(button)
-        self.btn_prev_frame.clicked.connect(lambda: self.step_frame(-1))
-        self.btn_next_frame.clicked.connect(lambda: self.step_frame(1))
-        bar.addStretch(1)
         grid.addWidget(self.slider, 0, 0, 1, 3)
-        grid.addLayout(bar, 1, 0)
+        grid.addWidget(self.btn_play, 1, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         grid.addWidget(self.lbl_time, 1, 1)
-        settings = QHBoxLayout()
+        self._preview_controls_grid = grid
+        self._preview_settings_group = QWidget(transport)
+        self._preview_controls_inline = False
+        settings = QHBoxLayout(self._preview_settings_group)
         settings.setContentsMargins(0, 0, 4, 0)
         settings.setSpacing(6)
         settings.addStretch(1)
@@ -1782,7 +1716,7 @@ class VideoPlayer(QWidget):
         for control in self._secondary_controls:
             control.setProperty("previewSecondary", True)
             settings.addWidget(control)
-        grid.addLayout(settings, 2, 0, 1, 3)
+        grid.addWidget(self._preview_settings_group, 2, 0, 1, 3)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -1821,6 +1755,29 @@ class VideoPlayer(QWidget):
     def show_probe_pending(self) -> None:
         if self.stack.currentWidget() is self._idle_preview:
             self._idle_message.setText("正在探测…")
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        grid = self._preview_controls_grid
+        settings = self._preview_settings_group
+        time_width = max(self.lbl_time.minimumWidth(),
+                         self.lbl_time.fontMetrics().horizontalAdvance("00:00:00.000 / 00:00:00.000") + 8)
+        margins = grid.contentsMargins()
+        required = (self.btn_play.width() + time_width
+                    + settings.minimumSizeHint().width() + 2 * grid.horizontalSpacing()
+                    + margins.left() + margins.right())
+        inline = event.size().width() >= required
+        if inline == self._preview_controls_inline:
+            return
+        self._preview_controls_inline = inline
+        grid.removeWidget(settings)
+        grid.setColumnStretch(0, 0 if inline else 1)
+        grid.setColumnStretch(1, 1 if inline else 0)
+        grid.setColumnStretch(2, 0 if inline else 1)
+        if inline:
+            grid.addWidget(settings, 1, 2, Qt.AlignmentFlag.AlignVCenter)
+        else:
+            grid.addWidget(settings, 2, 0, 1, 3)
 
     def set_clock(self, anchor) -> None:
         """传入 ClockAnchor：进度条悬停/拖动的时间标签才带上画面内置时间。"""

@@ -20,10 +20,7 @@ from .paths import cache_dir as app_cache_dir, long_path
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 # 预览档位：0 = 原画。数字是「短边目标高度」，ffmpeg 按比例缩放，不放大
-QUALITY_CHOICES = (("原画（最清晰，吃配置）", 0),
-                   ("1080p（推荐）", 1080),
-                   ("720p（更流畅）", 720),
-                   ("540p（最流畅）", 540))
+QUALITY_CHOICES = (("原画", 0), ("1080p", 1080), ("720p", 720), ("540p", 540))
 _MIN_SRC_HEIGHT = 240          # 源本身就比目标矮时不转，直接播原片
 _MAX_CACHE_BYTES = 4 * 1024 ** 3
 

@@ -532,6 +532,17 @@ class TestScanJumps(unittest.TestCase):
         self.assertEqual(len(big), 1)
         self.assertAlmostEqual(big[0][0], 270.0, delta=2.0 / FPS)
 
+    def test_only_a_skipped_osd_second_is_a_visible_gap(self):
+        for at, delta, expected in ((240.0, 1, 1), (240.0, 2, 2),
+                                    (240.9, 1, 0), (240.0, -2, 0)):
+            with self.subTest(at=at, delta=delta):
+                jumps, _ = self._scan(600.0, [(at, delta)], 6)
+                anchor = ClockAnchor(ok=True, offset=DAY0, scanned=True, jumps=jumps)
+                self.assertTrue(anchor.jump_events(), jumps)
+                self.assertEqual(sum(e["delta"] for e in anchor.missing_time_events()), expected)
+                self.assertAlmostEqual(anchor.osd_epoch_at(300.0), DAY0 + 300.0 + delta,
+                                       delta=0.2)
+
     def test_drift_not_flagged_as_jump(self):
         """缓慢漂移（每秒 6ms，600s 漂 3.6s）不误判成跳变：差异是渐变的。"""
         from unittest import mock

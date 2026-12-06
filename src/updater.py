@@ -63,6 +63,26 @@ def _open(url: str, accept: str, *, offset: int = 0):
         raise
 
 
+def _numbered_changes(body: str) -> str:
+    """优先采用发行正文里的条目，兼容只写普通文字的旧版说明。"""
+    items: list[str] = []
+    paragraphs: list[str] = []
+    for raw in body.lstrip("\ufeff").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or re.fullmatch(r"[-*_]{3,}", line):
+            continue
+        item = re.match(r"^(?:[-*+]\s+|\d+[.、)）]\s*)(.+)$", line)
+        if item:
+            items.append(item[1].strip())
+        elif items and raw[:1].isspace():
+            items[-1] += " " + line
+        else:
+            paragraphs.append(line)
+    changes = items or paragraphs
+    return ("\n".join(f"{index}. {change}" for index, change in enumerate(changes, 1))
+            if changes else "此版本未填写更新说明。")
+
+
 def _release_notes(latest: dict, current: tuple[int, ...]) -> str:
     newest = _version(latest["tag_name"])
     releases = {newest: latest}
@@ -91,8 +111,9 @@ def _release_notes(latest: dict, current: tuple[int, ...]) -> str:
     for number in sorted(releases, reverse=True):
         entry = releases[number]
         title = ".".join(map(str, number))
-        body = (entry.get("body") or "").strip() or "此版本未填写更新说明。"
-        sections.append(f"版本 {title}\n{body}")
+        body = entry.get("body")
+        heading = f"本次更新 · {title}" if number == newest else f"版本 {title}"
+        sections.append(f"### {heading}\n\n{_numbered_changes(body if isinstance(body, str) else '')}")
     if incomplete:
         sections.append("部分历史更新说明暂未获取，稍后可重新检查。")
     return "\n\n".join(sections)

@@ -46,6 +46,7 @@ class SegmentRow:
     rel_path: str = ""
     size_bytes: int = 0
     frames_extracted: int = 0
+    frames_expected: int = -1    # 旧清单未记录时保留未知状态
     frames_dir: str = ""
     mode: str = "copy"
     policy: str = "floor"
@@ -263,6 +264,22 @@ def rows_from_payload(payload: dict) -> list[SegmentRow]:
     return rows
 
 
+def frame_index_names(meta_dir: str, frames_dir: str, seg_idx: int) -> list[str] | None:
+    """读取段级抽帧索引，兼容索引仍保存在图片目录的旧版本。"""
+    for base in filter(None, (meta_dir, frames_dir)):
+        path = os.path.join(base, f"_index_seg{seg_idx:04d}.csv")
+        try:
+            with open(path, "r", encoding="utf-8-sig", newline="") as stream:
+                reader = csv.reader(stream)
+                header = next(reader, [])
+                col = header.index("文件名") if "文件名" in header else 0
+                return [record[col] for record in reader
+                        if len(record) > col and record[col]]
+        except (OSError, UnicodeError, csv.Error):
+            continue
+    return None
+
+
 def segments_from_payload(payload: dict):
     """从清单还原 Segment 列表，供「仅抽帧」复用。"""
     from .planner import Segment
@@ -292,6 +309,8 @@ def update_frames(job_dir: str, rows: list[SegmentRow]) -> None:
         if r is None:
             continue
         item["frames_extracted"] = r.frames_extracted
+        if r.frames_expected >= 0:
+            item["frames_expected"] = r.frames_expected
         item["frames_dir"] = r.frames_dir
         item["status"] = r.status
         item["error"] = r.error

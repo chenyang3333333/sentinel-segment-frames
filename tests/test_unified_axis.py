@@ -168,7 +168,7 @@ class UnifiedAxisTest(unittest.TestCase):
             before_span)
         self.assertEqual(after.badges, ["01"])
 
-    def test_new_task_clock_range_uses_current_preview_track(self) -> None:
+    def test_new_task_clock_range_uses_selected_master_while_previewing_other_track(self) -> None:
         self.w.cmb_master.setCurrentIndex(
             self.w.cmb_master.findData(self.front))
         self.w.cur_path = self.rear
@@ -186,7 +186,7 @@ class UnifiedAxisTest(unittest.TestCase):
             return format_clock(
                 int(round(epoch - MainWindow._day_base(epoch))) % 86400)
 
-        self.assertEqual(self.w._jobs[-1]["master"], self.rear)
+        self.assertEqual(self.w._jobs[-1]["master"], self.front)
         self.assertEqual(
             self.w._jobs[-1]["ranges"],
             f"{tod(123.25)}-{tod(133.25)}")
@@ -245,13 +245,12 @@ class UnifiedAxisTest(unittest.TestCase):
             self.assertAlmostEqual(
                 self.w.vplayer.seek.call_args.args[0], target, places=3)
 
-    def test_realign_marker_lands_on_same_axis_position_for_all_tracks(self) -> None:
+    def test_drift_adjusts_time_without_an_anomaly_marker(self) -> None:
         self.w._sync_tracks()
-        points = []
         for track in self.w.timeline.tracks:
-            event = next(ev for ev in track.drift if ev.get("realign"))
-            points.append(event["pts"])
-        self.assertAlmostEqual(points[0], points[1], places=3)
+            self.assertEqual(track.marks, [])
+        self.assertAlmostEqual(self.w._anchor_for_path(self.rear).offset_at(600.0),
+                               self.a2.offset + 1.2, places=3)
 
     def test_mark_near_realign_uses_current_track_osd_without_jumping(self) -> None:
         self.w.cache[self.rear]["info"].duration = 700.0

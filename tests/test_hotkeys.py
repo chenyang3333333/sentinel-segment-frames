@@ -98,17 +98,43 @@ class MarkKeyTest(HotkeyBase):
         self.press(Qt.Key.Key_I)
         self.assertEqual(self.w.mark_in, 30.0)
 
-    def test_o_commits_and_chains_to_next(self):
-        """终点一按：这一段排进任务，播放头落到终点，起点接上终点（接着标下一段）。"""
+    def test_standard_up_and_down_set_marks_but_keypad_and_table_keep_their_keys(self):
+        self.at(30.0)
+        self.assertFalse(self.press(Qt.Key.Key_Up, Qt.KeyboardModifier.KeypadModifier))
+        self.assertIsNone(self.w.mark_in)
+        self.assertTrue(self.press(Qt.Key.Key_Up))
+        self.assertEqual(self.w.mark_in, 30.0)
+        self.at(45.0)
+        self.assertTrue(self.press(Qt.Key.Key_Down))
+        self.assertEqual(self.w._jobs[0]["ranges"], "00:00:30-00:00:45")
+        self.w.tbl_jobs.setFocus()
+        self.app.processEvents()
+        self.assertFalse(self.press(Qt.Key.Key_Up))
+
+    def test_add_button_reads_both_typed_values_and_validates_order(self):
+        w = self.w
+        w.ed_mark_in.setText("00:00:30")
+        w.ed_mark_out.setText("00:00:20")
+        with mock.patch.object(QMessageBox, "warning") as warn:
+            w.btn_add_typed_range.click()
+        warn.assert_called_once()
+        self.assertEqual(w._jobs, [])
+        self.assertEqual(w.ed_mark_in.text(), "00:00:30")
+        w.ed_mark_out.setText("00:00:45")
+        w.btn_add_typed_range.click()
+        self.assertEqual([job["ranges"] for job in w._jobs], ["00:00:30-00:00:45"])
+        self.assertEqual((w.ed_mark_in.text(), w.ed_mark_out.text()), ("", ""))
+
+    def test_o_commits_and_clears_marks(self):
+        """终点一按，这一段排进任务并清空起止标记。"""
         self.at(30.0)
         self.press(Qt.Key.Key_I)
         self.at(40.0)
         self.press(Qt.Key.Key_O)
         self.assertEqual(len(self.w._jobs), 1)
         self.assertEqual(self.w._jobs[0]["ranges"], "00:00:30-00:00:40")
-        self.assertEqual(self.w.mark_in, 40.0)
+        self.assertIsNone(self.w.mark_in)
         self.assertIsNone(self.w.mark_out)
-        self.assertAlmostEqual(self.w.timeline.playhead, 40.0, delta=0.2)
 
     def test_escape_clears_marks_only(self):
         self.at(30.0)
@@ -450,6 +476,28 @@ class MiscTest(HotkeyBase):
         player = self.w.vplayer
         for control in (player.cmb_speed, player.cmb_quality, player.sld_vol):
             self.assertEqual(control.visibleRegion().boundingRect(), control.rect())
+
+    def test_preview_controls_fit_one_row_at_regular_width_and_wrap_when_narrow(self):
+        from src.ui.widgets import VideoPlayer
+
+        player = VideoPlayer()
+        player.resize(860, 330)
+        player.show()
+        try:
+            self.app.processEvents()
+            controls = (player.btn_play, player.lbl_time, player.cmb_speed,
+                        player.cmb_quality, player.sld_vol)
+            center = lambda widget: widget.mapTo(player, widget.rect().center()).y()
+            self.assertLessEqual(max(map(center, controls)) - min(map(center, controls)), 2)
+            player.resize(435, 330)
+            self.app.processEvents()
+            self.assertGreater(center(player.cmb_speed) - center(player.btn_play), 15)
+            player.resize(860, 330)
+            self.app.processEvents()
+            self.assertLessEqual(abs(center(player.cmb_speed) - center(player.btn_play)), 2)
+        finally:
+            player.close()
+            player.deleteLater()
 
     def test_main_workflows_have_separate_entries(self):
         self.assertEqual(self.w.btn_scan.text(), "扫描全队列")

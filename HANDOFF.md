@@ -1,5 +1,20 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-06 1.6.5 发行交接
+
+- Windows x64 依赖见 `requirements-windows-x64.lock.txt`，从仓库根目录执行 `python -B -m PyInstaller --clean --distpath build/github-release-v1.6.5/dist --workpath build/github-release-v1.6.5/work sentinel.spec`。对两个产物分别运行 `--selftest`，检查各自 `logs/selftest.txt` 的版本及 `selftest=OK`，另将单文件拷到独立目录确认开窗。
+- 本机可直接打开 `dist/哨兵分段抽帧_单文件.exe` 或目录版中的同名程序。旧包备份在 `build/github-release-v1.6.5/previous-dist`，需要回退时退出应用后替换相应产物。任务快照、配置和处理结果仍使用原路径。
+- 更新器识别 GitHub 正式发行 `v1.6.5` 下的 `SentinelSegmentFrames-1.6.5.exe`。附件大小 214422886 字节，SHA256 为 `ec4dbbf50f18e4e01e95359d4b522305dbb0513a9ecf40f9d0da544b82d60e3f`。新版发行说明按条编号。
+- 复核改动可运行 `python -B -m unittest tests.test_clock.TestScanJumps tests.test_rescan_schedule tests.test_track_marks tests.test_updater`。其余相关界面用例与 041 实际素材验证说明见下节。
+
+## 2026-12-06 选段与查看结果
+
+- 轨道的红色位置线提示实际跳过的画面时间，紫色提示缺帧。时钟偏移继续用于按主镜头画面时间匹配各路。旧素材可点「扫描全队列」用新口径重新扫描。实际的 041 素材仍需在本机复扫确认。
+- 「切换套」先保存原套，随后还原目标套的任务、浏览镜头、播放位置和时间轴缩放。保存失败会留在原套并提示。任务进度列进入各镜头的抽帧结果，缺少段级索引的旧清单会用现有产物记录显示张数。
+- 手输起止时间点「添加」。普通方向键 `↑` / `↓` 标起止，`←` / `→` 逐帧。预览栏按可用宽度在单行和紧凑两行之间切换。
+- 更新弹窗按版本渲染编号清单。后续 GitHub 正式发行说明每个改动独立成条，方便新旧客户端阅读。
+- 这批改动已随 1.6.5 打包，构建沿用下方 Windows x64 锁定环境。
+
 ## 2026-12-06 1.6.4
 
 - 分段任务栏末尾提供「开始任务／暂停任务」。批量暂停和单条暂停分别控制队列和当前任务。主镜头或 1–4 快捷键只更新当前预览、时间轴及新建任务。修改已有任务的主镜头用任务表右键菜单。

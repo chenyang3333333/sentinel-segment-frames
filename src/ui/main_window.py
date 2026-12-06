@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as _dt
 import html
 import json
+import math
 import os
 import re
 import threading
@@ -36,9 +37,9 @@ from ..integrity import describe_defect, scan_integrity
 from ..joblist import read_task_names
 from ..joiner import join_set_root, read_join_gaps, run_join
 from ..landing_cache import LandingCache
-from ..manifest import (camera_short, camera_tag, clean_component, load_payload,
+from ..manifest import (camera_short, camera_tag, clean_component, frame_index_names, load_payload,
                         rows_from_payload, split_camera, task_storage_name)
-from ..pending import archive_pending, pending_counts, pending_output_dir, repair_pending
+from ..pending import archive_pending, pending_counts, pending_output_dir, read_descriptor, repair_pending
 from ..paths import APP_NAME, TOOL_VERSION, allow_run, logs_dir, output_root, source_set_dir
 from ..planner import parse_ranges, plan, plan_ranges, resolve_targets
 from ..probe import keyframe_stats, list_keyframes, probe_media
@@ -92,6 +93,18 @@ class _TaskIssue:
     folder: str = ""
     pending: bool = False
     local_start: float = -1.0
+
+
+@dataclass(frozen=True)
+class _TaskResultDetail:
+    source: str
+    segment: int
+    expected: int | None
+    actual: int | None
+    indexed: bool
+    reason: str
+    folder: str
+    position: float
 
 
 class _TaskCellDelegate(QStyledItemDelegate):
@@ -479,9 +492,12 @@ class _ClockTask(QRunnable):
 
     def run(self) -> None:
         try:
+            duration = self.duration
+            if not duration:
+                duration = probe_media(self.path).duration
             self.signals.done.emit(
                 self.path,
-                read_clock(self.path, self.duration, force=self.force,
+                read_clock(self.path, duration, force=self.force,
                            on_progress=lambda text: self.signals.progress.emit(self.path, text)))
         except Exception as exc:  # noqa: BLE001
             self.signals.error.emit(self.path, str(exc))
@@ -619,7 +635,7 @@ class _TrackTask(QRunnable):
             anchor = read_clock(self.path, payload["duration"])
             if anchor.ok:
                 payload["anchor"] = anchor
-                payload["jumps"] = anchor.jump_events()
+                payload["jumps"] = anchor.missing_time_events()
                 payload["sub"] = anchor.osd_text_at(0.0, with_date=False)
         except Exception as exc:  # noqa: BLE001
             payload["clock_error"] = str(exc)
@@ -649,9 +665,9 @@ class MainWindow(QMainWindow):
         self.cur_segments: list = []
         self.cur_clock = None
         self._open_start = 0.0        # 切轨道时要落到的位置（探完再打开文件时用）
+        self._pending_set_view: tuple[str, float, float, float] | None = None
         self._open_display = 0.0
         self._keep_position = False   # 换镜头保持进度；换另一组素材才从片头
-        self._alignment_epoch: float | None = None
         self._timeline_base_epoch: float | None = None
         self._timeline_span = 0.0
         self._timeline_clock = None
@@ -671,6 +687,7 @@ class MainWindow(QMainWindow):
         self._logged_defects: set[tuple[str, float, int]] = set()
         # 四路轨道：每路的跳变 / 丢帧 / 画面时间起点，作为时间轴四条轨道的唯一数据源
         self._track_data: dict[str, dict] = {}
+        self._forced_scans: set[tuple[str, str]] = set()
         self._track_pending: set[str] = set()
         self._clock_single_inflight: set[str] = set()
         # 批量重扫：待扫队列 + 正在跑的任务（path → "clock"/"defects"），并发受 RESCAN_LIMIT 限制
@@ -910,6 +927,12 @@ class MainWindow(QMainWindow):
         if key == Qt.Key.Key_Space:
             self.vplayer.toggle()
             return True
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down) and mod == Qt.KeyboardModifier.NoModifier:
+            if self._item_focus() or self.cur_info is None:
+                return False
+            if not event.isAutoRepeat():
+                self.set_mark("in" if key == Qt.Key.Key_Up else "out")
+            return True
         if key == Qt.Key.Key_I:
             self.set_mark("in")
             return True
@@ -1026,8 +1049,8 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, "键位",
             "空格        播放 / 暂停\n"
-            "I           设为起点\n"
-            "O           设为终点（成功加入任务后清除起止标记）\n"
+            "I / ↑       设为起点\n"
+            "O / ↓       设为终点（成功加入任务后清除起止标记）\n"
             "回车        把当前起止排进任务\n"
             "Esc         清掉起止标记（任务不动）\n"
             "← →         短按逐帧，长按快速浏览（Shift 1 秒，Ctrl 5 秒）\n"
@@ -1065,11 +1088,9 @@ class MainWindow(QMainWindow):
         if (col == 6 or QApplication.keyboardModifiers() &
                 (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)):
             return
-        if col == 5 and self._jobs_running_in_other_set is None and self._task_issues.get(row):
-            self._show_task_issues(row)
-            return
-        if col == 5 and self._jobs_running_in_other_set is None and self._task_results.get(row) == "completed":
-            self._open_job_output(row)
+        if (col == 5 and self._jobs_running_in_other_set is None
+                and (row in self._task_results or self._task_issues.get(row))):
+            self._show_job_result(row)
             return
         parts = self._job_segment_indices(row)
         if not parts:
@@ -1260,7 +1281,7 @@ class MainWindow(QMainWindow):
                 continue
             record = {
                 key: data.get(key)
-                for key in ("jumps", "drift", "defects", "sub", "integrity",
+                for key in ("jumps", "defects", "sub", "integrity",
                             "duration", "fps", "done", "clock_done",
                             "clock_failed", "defect_done", "selection_map")
                 if key in data
@@ -1271,12 +1292,20 @@ class MainWindow(QMainWindow):
             elif isinstance(anchor, dict):
                 record["anchor"] = anchor
             scan_records[path] = record
+        view = (self.timeline.playhead, self.timeline.view_start, self.timeline.view_span)
+        if self._pending_set_view and self._pending_set_view[0] == self.cur_path:
+            view = self._pending_set_view[1:]
         return {
             "active_file": self.cur_path or "",
             "master_file": self.cmb_master.currentData() or "",
             "active_tab": int(self.tabs.currentIndex()),
             "selected_job_no": selected_job_no,
             "selected_segment": self.timeline.sel_segment,
+            "timeline_view": {
+                "playhead": view[0],
+                "start": view[1],
+                "span": view[2],
+            },
             "scan_records": scan_records,
             "clock_errors": {path: events for path, events in self._clock_errors_by_path.items()
                              if path in self.files},
@@ -1394,6 +1423,9 @@ class MainWindow(QMainWindow):
         dlg.setWindowTitle("切换套")
         dlg.resize(680, 360)
         layout = QVBoxLayout(dlg)
+        query = QLineEdit()
+        query.setPlaceholderText("搜索套名或素材路径")
+        layout.addWidget(query)
         choices = QListWidget()
         layout.addWidget(choices, 1)
         for folder in dict.fromkeys(os.path.normpath(path) for path in folders):
@@ -1407,7 +1439,16 @@ class MainWindow(QMainWindow):
                           for p in files) if isinstance(records, dict) else 0
             if not scanned:
                 scanned = sum(load_cached_clock(path) is not None for path in files)
-            item = QListWidgetItem(f"{os.path.basename(folder)} · {len(files)} 路 · 时钟已读取 {scanned}/{len(files)}\n"
+            jobs = data.get("jobs")
+            count = len(jobs) if isinstance(jobs, list) else 0
+            state = ""
+            if os.path.normcase(folder) == os.path.normcase(self._last_batch):
+                if self._queue_pause_started_at is not None or self._batch_run_paused:
+                    state = " · 已暂停"
+                elif self._task_progress_active or self._pending_job_rows:
+                    state = " · 处理中"
+            item = QListWidgetItem(f"{os.path.basename(folder)} · {len(files)} 路 · 时钟 {scanned}/{len(files)}"
+                                   f" · {count} 条任务{state}\n"
                                    + (os.path.dirname(files[0]) or folder))
             item.setToolTip(folder)
             item.setData(Qt.ItemDataRole.UserRole, folder)
@@ -1420,13 +1461,31 @@ class MainWindow(QMainWindow):
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
         choices.itemDoubleClicked.connect(lambda _item: dlg.accept())
+
+        def filter_sets(value: str) -> None:
+            words = value.casefold().split()
+            visible = []
+            for index in range(choices.count()):
+                item = choices.item(index)
+                haystack = f"{item.text()} {item.toolTip()}".casefold()
+                item.setHidden(not all(word in haystack for word in words))
+                if not item.isHidden():
+                    visible.append(item)
+            current = choices.currentItem()
+            if current not in visible:
+                choices.setCurrentItem(visible[0] if visible else None)
+            buttons.button(QDialogButtonBox.StandardButton.Open).setEnabled(bool(visible))
+
+        query.textChanged.connect(filter_sets)
         choices.setCurrentRow(0)
+        query.setFocus()
         layout.addWidget(buttons)
         answer = dlg.exec()
         if answer == 2:
             return QFileDialog.getExistingDirectory(self, "选择素材文件夹或已保存的输出套目录", root)
         chosen = choices.currentItem()
-        return chosen.data(Qt.ItemDataRole.UserRole) if answer == QDialog.DialogCode.Accepted and chosen else ""
+        return (chosen.data(Qt.ItemDataRole.UserRole)
+                if answer == QDialog.DialogCode.Accepted and chosen and not chosen.isHidden() else "")
 
     def _can_switch_source_set(self) -> bool:
         if self._scan_busy() or self._scan_waiting or self._starting_job_row >= 0:
@@ -1466,8 +1525,6 @@ class MainWindow(QMainWindow):
             return
         if (os.path.normcase(self._current_segment_output(root)) == os.path.normcase(folder)
                 and set(self.files) == set(files)):
-            if not self._task_is_running():
-                self.restore_set_tasks()
             return
         try:
             if os.path.normcase(source_set_dir(parent, files)) != os.path.normcase(folder):
@@ -1476,15 +1533,11 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, "切换套", str(exc))
             return
-        if self._jobs or self.files or self.mark_in is not None or self.mark_out is not None:
-            answer = QMessageBox.question(
-                self, "切换套", "保存当前素材套并切换？已启动的分段任务会继续在原套处理。",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
-                return
         if not self._can_switch_source_set():
             QMessageBox.information(self, "切换套", "后台状态已变化，请在扫描或其他后台操作结束后重试。")
+            return
+        if not self.files and (self._jobs or self.mark_in is not None):
+            QMessageBox.warning(self, "切换套", "当前套还有任务或标记，请先补回素材再切换。")
             return
         if self.files:
             try:
@@ -1533,6 +1586,7 @@ class MainWindow(QMainWindow):
         save_settings(self.settings)
         self._sync_jobs(preserve_progress=returning)
         self._select_saved_job(data)
+        self._restore_saved_set_view(data)
         self._refresh_source_set_header()
         self.log("ok", f"已切换素材套：{os.path.basename(folder) if folder != parent else os.path.basename(os.path.dirname(files[0]))}")
 
@@ -1560,6 +1614,28 @@ class MainWindow(QMainWindow):
                     self.mark_out = float(end)
                     self.ed_mark_out.setText(self._mark_text(self.mark_out))
                 self._sync_marks()
+
+    def _restore_saved_set_view(self, data: dict) -> None:
+        view = data.get("timeline_view")
+        if not isinstance(view, dict) or self.cur_path != data.get("active_file"):
+            return
+        values = tuple(view.get(key) for key in ("playhead", "start", "span"))
+        if all(isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+               for value in values):
+            self._pending_set_view = (self.cur_path, *values)
+            self._apply_saved_set_view()
+
+    def _apply_saved_set_view(self) -> None:
+        state = self._pending_set_view
+        if not state or state[0] != self.cur_path or not self.cur_info or self.timeline.duration <= 0:
+            return
+        self._pending_set_view = None
+        _, position, start, span = state
+        self.seek_preview(position, immediate=True)
+        if span > 0:
+            end = min(self.timeline.duration, start + span)
+            if start < end:
+                self.timeline.zoom_to(start, end, pad_ratio=0)
 
     def _restore_session(self) -> None:
         """启动时恢复崩溃前的任务/标记/队列。逐条校验，坏的丢弃并说明原因。
@@ -1658,7 +1734,7 @@ class MainWindow(QMainWindow):
                     continue
                 clean = {
                     key: record.get(key)
-                    for key in ("jumps", "drift", "defects", "sub", "integrity",
+                    for key in ("jumps", "defects", "sub", "integrity",
                                 "duration", "fps", "done", "clock_done",
                                 "clock_failed", "defect_done", "selection_map")
                     if key in record
@@ -1668,6 +1744,7 @@ class MainWindow(QMainWindow):
                     anchor = ClockAnchor.from_dict(anchor_data)
                     if anchor.ok:
                         clean["anchor"] = anchor
+                        clean["jumps"] = anchor.missing_time_events()
                         clean.setdefault("clock_done", True)
                 elif not clean.get("anchor"):
                     # 旧快照只存了 jumps/integrity；缓存仍在时直接补回时钟锚点，
@@ -1675,6 +1752,7 @@ class MainWindow(QMainWindow):
                     cached = load_cached_clock(target)
                     if cached is not None:
                         clean["anchor"] = cached
+                        clean["jumps"] = cached.missing_time_events()
                         clean.setdefault("clock_done", True)
                 self._track_data[target] = clean
                 restored_scans += 1
@@ -1699,6 +1777,7 @@ class MainWindow(QMainWindow):
     def _restore_session_selection(self, data: dict, restored_scans: int, dropped: int,
                                    missing_master: int, dropped_files: int) -> None:
         self._select_saved_job(data)
+        self._restore_saved_set_view(data)
         selected_segment = data.get("selected_segment")
         if isinstance(selected_segment, int) and 0 <= selected_segment < len(
                 self.cur_segments):
@@ -1903,7 +1982,7 @@ class MainWindow(QMainWindow):
             "2026-11-08 18:03:30 / 20261108180330（带日期也认）")
         self.btn_set_in = QPushButton("设为起点")
         self.btn_set_in.setFixedSize(70, 28)
-        self.btn_set_in.setToolTip("把播放器当前画面设为这一段起点；时间轴上的「起」标记也能拖")
+        self.btn_set_in.setToolTip("把播放器当前画面设为这一段起点（I 或 ↑），也可拖动时间轴上的「起」")
         mark.addWidget(self.ed_mark_in)
         mark.addWidget(self.btn_set_in)
 
@@ -1921,9 +2000,15 @@ class MainWindow(QMainWindow):
             "2026-11-08 18:04:00 / 20261108180400（带日期也认）")
         self.btn_set_out = QPushButton("设为终点")
         self.btn_set_out.setFixedSize(70, 28)
-        self.btn_set_out.setToolTip("设为终点，这一段直接排进任务列表")
+        self.btn_set_out.setToolTip("设为终点（O 或 ↓），这一段直接排进任务列表")
         mark.addWidget(self.ed_mark_out)
         mark.addWidget(self.btn_set_out)
+
+        self.btn_add_typed_range = QPushButton("添加")
+        self.btn_add_typed_range.setFixedSize(50, 28)
+        self.btn_add_typed_range.setToolTip("将输入框里的起点和终点添加到任务列表")
+        self.btn_add_typed_range.clicked.connect(self.add_typed_range)
+        mark.addWidget(self.btn_add_typed_range)
 
         self.btn_mark_undo = QPushButton("撤销")
         self.btn_mark_undo.setFixedSize(50, 28)
@@ -1946,7 +2031,7 @@ class MainWindow(QMainWindow):
         self.btn_keys = QPushButton("键位")
         self.btn_keys.setFixedSize(54, 24)
         self.btn_keys.setToolTip(
-            "快捷键：空格播放 · I/O 标起止 · ←→ 短按逐帧、长按快览 · 1~4 切轨道 · Tab 跳段")
+            "快捷键：空格播放 · I/O 或 ↑↓ 标起止 · ←→ 短按逐帧、长按快览 · 1~4 切轨道 · Tab 跳段")
         self.btn_keys.clicked.connect(self.show_shortcuts)
         mark.addWidget(self.btn_keys)
         lp.addWidget(mark_strip)
@@ -3634,6 +3719,7 @@ class MainWindow(QMainWindow):
             if keep:
                 self.timeline.set_playhead(display, follow=False)
             self.replan()
+            self._apply_saved_set_view()
             self._load_defects(path)
             if self.clock_mode() and self.cur_clock is None:
                 self._load_clock(path)
@@ -3678,10 +3764,12 @@ class MainWindow(QMainWindow):
         self.rows.clear()
         self.cache.clear()
         self.cur_path = ""
+        self._pending_set_view = None
         self.cur_info = None
         self.cur_keys = []
         self.cur_segments = []
         self._track_data.clear()
+        self._forced_scans.clear()
         self._track_pending.clear()
         self._clock_single_inflight.clear()
         self._clock_errors_by_path.clear()
@@ -3887,6 +3975,7 @@ class MainWindow(QMainWindow):
         path = item.data(Qt.ItemDataRole.UserRole)
         if path == self.cur_path:
             return
+        self._pending_set_view = None
         # 同组换镜头（点轨道/点队列）：接着看当前这一刻，别退回片头；
         # 换到另一组素材才从片头开始。
         keep = self._same_group(self.cur_path, path)
@@ -4119,56 +4208,6 @@ class MainWindow(QMainWindow):
             return sub, "ok"
         return sub, ""
 
-    def _refresh_drift_marks(self, master_path: str = "") -> None:
-        """每条轨道独立检查自身累计 OSD 漂移，不跨轨比较。"""
-        if not self.cur_path:
-            return
-        paths = self._sibling_tracks(self.cur_path)
-        _master_path, master_anchor = self._clock_standard_for(
-            paths, master_path)
-        all_drift: list[tuple[str, list[dict]]] = []
-        for path in paths:
-            data = self._track_data.setdefault(path, {})
-            anchor = self._anchor_for_path(path)
-            data["drift"] = (anchor.slow_drift_events()
-                             if anchor is not None
-                             and getattr(anchor, "ok", False) else [])
-            all_drift.append((path, data["drift"]))
-        drift_epochs: list[tuple[float, str]] = []
-        for path, events in all_drift:
-            anchor = self._anchor_for_path(path)
-            if anchor is None or not getattr(anchor, "ok", False):
-                continue
-            for ev in events:
-                try:
-                    pts = float(ev.get("pts") or 0.0)
-                except (TypeError, ValueError):
-                    continue
-                drift_epochs.append((anchor.osd_epoch_at(pts), path))
-        if not drift_epochs or master_anchor is None:
-            self._alignment_epoch = None
-            return
-        align_epoch = min(epoch for epoch, _path in drift_epochs)
-        self._alignment_epoch = align_epoch
-        for path, events in all_drift:
-            anchor = self._anchor_for_path(path)
-            if anchor is None or not getattr(anchor, "ok", False):
-                continue
-            align_pts = anchor.pts_of_epoch(align_epoch)
-            same = next((ev for ev in events
-                         if abs(anchor.osd_epoch_at(
-                             float(ev.get("pts") or 0.0)) - align_epoch) < 0.001),
-                        None)
-            if same is not None:
-                same["pts"] = align_pts
-                same["realign"] = True
-            else:
-                events.append({
-                    "pts": align_pts, "delta": 0.0,
-                    "threshold": 0.8, "realign": True,
-                    "before": "", "after": "",
-                })
-
     def _job_geometries_for(self, path: str, auto_master: str
                             ) -> list[tuple[str, int, tuple]]:
         """返回某轨道上由自己主镜头产生的任务段；预览切轨不参与计算。"""
@@ -4200,7 +4239,6 @@ class MainWindow(QMainWindow):
         # 横轴与「主」标记共用当前主镜头，已有任务段按各自保存的主镜头绘制。
         master = self._timeline_master_path(paths)
         auto_master = self._auto_master(paths)
-        self._refresh_drift_marks(master)
         axis_epoch, axis_duration, _standard = self._timeline_metrics(
             paths, master_path=master)
         display_segs = self._display_segments(segs)
@@ -4211,17 +4249,13 @@ class MainWindow(QMainWindow):
             t.jumps = [self._display_event(p, ev)
                        for ev in (data.get("jumps") or [])
                        if isinstance(ev, dict)]
-            t.drift = [self._display_event(p, ev)
-                       for ev in (data.get("drift") or [])
-                       if isinstance(ev, dict)]
             t.defects = [self._display_event(p, ev, "span")
                          for ev in (data.get("defects") or [])
                          if isinstance(ev, dict)]
             if "join_gaps" not in data:
                 data["join_gaps"] = read_join_gaps(p)
             t.clock_errors = []
-            errors = self._clock_errors_by_path.get(p) or []
-            for ev in [*errors, *(data.get("join_gaps") or [])]:
+            for ev in data.get("join_gaps") or []:
                 if not isinstance(ev, dict):
                     continue
                 item = dict(ev)
@@ -4364,8 +4398,16 @@ class MainWindow(QMainWindow):
         self._sync_tracks()
 
     def _on_track_done(self, path: str, payload: object) -> None:
+        if path not in self.rows:
+            return
         data = dict(payload or {})
         stage = str(data.get("stage") or "full")
+        if (path, "defects") in self._forced_scans:
+            for key in ("defects", "integrity", "defect_error"):
+                data.pop(key, None)
+        if (path, "clock") in self._forced_scans:
+            for key in ("anchor", "jumps", "sub", "clock_error"):
+                data.pop(key, None)
         cur = self._track_data.setdefault(path, {})
         if stage == "fast":
             # 第一阶段只有丢帧结果：先让轨道亮出紫色，画面时间还在后台读
@@ -4374,7 +4416,8 @@ class MainWindow(QMainWindow):
                     cur[k] = data[k]
             self._sync_tracks()
             return
-        self._track_pending.discard(path)
+        if path not in self._rescan_inflight:
+            self._track_pending.discard(path)
         merged = {**cur, **data}
         merged["done"] = True
         self._track_data[path] = merged
@@ -4650,8 +4693,6 @@ class MainWindow(QMainWindow):
         tasks: list[tuple[str, str]] = []
         for scan_kind in kinds:
             for path in paths:
-                if scan_kind == "clock" and path in self._clock_single_inflight:
-                    continue
                 if not force:
                     age = self._recently_rescanned(path)
                     if age is not None:
@@ -4681,7 +4722,8 @@ class MainWindow(QMainWindow):
         while self._rescan_queue and len(self._batch_running) < limit:
             chosen = next(
                 (i for i, (path, _kind) in enumerate(self._rescan_queue)
-                 if path not in self._rescan_inflight),
+                 if path not in self._rescan_inflight
+                 and not (_kind == "clock" and path in self._clock_single_inflight)),
                 None)
             if chosen is None:
                 break
@@ -4692,6 +4734,7 @@ class MainWindow(QMainWindow):
     def _launch_scan(self, path: str, kind: str) -> None:
         """起一条扫描任务（走专属线程池：切视频、播放都不等它）。"""
         self._rescan_inflight[path] = kind
+        self._forced_scans.add((path, kind))
         self._batch_running.add(path)
         self._track_pending.add(path)
         self._sync_tracks()
@@ -4813,29 +4856,20 @@ class MainWindow(QMainWindow):
         self._rescan_at[path] = time.monotonic()
         self._rescan_mtime[path] = self._file_mtime(path)
         self._track_pending.discard(path)
-        n = 0
+        self._record_clock_result(path, anchor)
+        n = len(self._track_data[path]["jumps"])
+        self._rescan_stats[0] += n
+        if path == self.cur_path:
+            self._apply_current_clock(path, anchor)
+        self._sync_tracks()
         if anchor.ok:
-            data = self._track_data.setdefault(path, {})
-            data["anchor"] = anchor
-            data["jumps"] = anchor.jump_events()
-            data["sub"] = anchor.osd_text_at(0.0, with_date=False)
-            data["done"] = True
-            n = len(data["jumps"])
             self.log("info", f"{os.path.basename(path)}：{n} 处跳变" if n
-                             else f"{os.path.basename(path)}：画面时钟连续")
+                             else f"{os.path.basename(path)}：未发现画面时钟突变")
         else:
-            data = self._track_data.setdefault(path, {})
-            data["jumps"] = []
-            data["clock_done"] = True
-            data["clock_failed"] = True
-            data["done"] = True
             self.log("warn", f"{os.path.basename(path)}：未读到画面时间"
                              f"（{anchor.message}）")
-        self._rescan_stats[0] += max(0, n)
-        if path == self.cur_path:
-            self._on_clock_done(path, anchor)   # 当前条顺带刷新主界面
-        self._sync_tracks()
         self._rescan_step_done(path, "clock")
+        self._schedule_session_save()
 
     def _on_rescan_defects(self, path: str, report) -> None:
         self._rescan_at[path] = time.monotonic()
@@ -4846,6 +4880,7 @@ class MainWindow(QMainWindow):
         data["defects"] = [d.to_dict() for d in report.defects]
         data["integrity"] = report.message
         data["done"] = True
+        data["defect_done"] = True
         self._rescan_stats[1] += len(report.defects)
         self.log("info", f"{os.path.basename(path)}：{report.message}")
         if path == self.cur_path:
@@ -4862,11 +4897,11 @@ class MainWindow(QMainWindow):
 
     def _on_clock_progress(self, path: str, text: str) -> None:
         """把当前文件的采样进度折算进整个时钟扫描队列。"""
-        if self._rescan_kind_total.get("clock", 0):
+        if self._rescan_inflight.get(path) == "clock":
             m = re.search(r"(\d+)\s*/\s*(\d+)", text or "")
             if m:
                 done, total = int(m.group(1)), max(1, int(m.group(2)))
-                fraction = min(1.0, max(0.0, done / total))
+                fraction = min(0.99, max(0.0, done / total))
             elif re.search(r"(\d+)\s*%", text or ""):
                 fraction = min(
                     0.99, max(0.0, int(re.search(
@@ -4876,7 +4911,7 @@ class MainWindow(QMainWindow):
             elif "识别" in (text or ""):
                 fraction = 0.10
             elif "完成" in (text or ""):
-                fraction = 1.0
+                fraction = 0.99
             else:
                 fraction = 0.0
             key = (path, "clock")
@@ -4890,13 +4925,13 @@ class MainWindow(QMainWindow):
         m = re.search(r"(\d+)\s*/\s*(\d+)", text or "")
         if m:
             done, total = int(m.group(1)), max(1, int(m.group(2)))
-            pct = min(100, max(0, int(done / total * 100)))
+            pct = min(99, max(0, int(done / total * 100)))
         elif "解码" in (text or ""):
             pct = 5
         elif "识别" in (text or ""):
             pct = 15
         elif "完成" in (text or ""):
-            pct = 100
+            pct = 99
         else:
             pct = 0
         self._clock_progress_text = f"时钟 {pct}%"
@@ -4942,43 +4977,44 @@ class MainWindow(QMainWindow):
                          f"{anchor.osd_text_at(pts, with_date=False)}")
 
     def _on_clock_done(self, path: str, anchor) -> None:
-        self._rescan_inflight.pop(path, None)
         self._clock_single_inflight.discard(path)
+        if path in self.rows:
+            self._record_clock_result(path, anchor)
+            if path == self.cur_path and self.clock_mode():
+                self._apply_current_clock(path, anchor)
+            self._sync_tracks()
+        if self._rescan_queue:
+            self._pump_rescan()
         self._refresh_scan_buttons()
-        if path != self.cur_path or not self.clock_mode():
-            return
+
+    def _record_clock_result(self, path: str, anchor) -> None:
+        data = self._track_data.setdefault(path, {})
+        data["clock_done"] = bool(anchor.scanned or not anchor.ok)
+        data["clock_failed"] = not anchor.ok
+        data["done"] = True
+        data["jumps"] = anchor.missing_time_events() if anchor.ok else []
+        if anchor.ok:
+            data["anchor"] = anchor
+            data["sub"] = anchor.osd_text_at(0.0, with_date=False)
+        else:
+            data.pop("anchor", None)
+            data.pop("sub", None)
+
+    def _apply_current_clock(self, path: str, anchor) -> None:
         self.cur_clock = anchor
         self.timeline.set_clock(anchor if anchor.ok else None)
         self.vplayer.set_clock(anchor if anchor.ok else None)
-        if not anchor.ok:
-            data = self._track_data.setdefault(path, {})
-            data["jumps"] = []
-            data.pop("anchor", None)
-            data["clock_done"] = True
-            data["clock_failed"] = True
-            self._clock_progress_text = "时钟 失败"
-            self.lbl_jumps.setText(self._clock_progress_text)
-            self.lbl_jumps.setToolTip(anchor.message)
-        else:
-            self._clock_progress_text = "时钟 100%"
-            data = self._track_data.setdefault(path, {})
-            data["anchor"] = anchor
-            data["clock_done"] = True
-            data.pop("clock_failed", None)
-            data["jumps"] = anchor.jump_events()
-            data["sub"] = anchor.osd_text_at(0.0, with_date=False)
-            data["done"] = True
         self._apply_pending_clock_switch(path, anchor)
         self._apply_jumps(anchor)
-        self._sync_tracks()
+        self._clock_progress_text = self.lbl_jumps.text()
         self._schedule_replan()
 
     def _apply_jumps(self, anchor) -> None:
         """把全片扫描到的画面时钟跳变画到时间轴上，并写一行摘要 + 逐条日志。"""
-        events = anchor.jump_events() if (anchor is not None and anchor.ok) else []
-        self.timeline.set_jumps(events)
+        events = anchor.missing_time_events() if (anchor is not None and anchor.ok) else []
         if anchor is None or not anchor.ok:
             self.lbl_jumps.setText("时钟 失败")
+            self.lbl_jumps.setToolTip(anchor.message if anchor is not None else "")
             return
         if not anchor.scanned:
             self.lbl_jumps.setText("时钟 0%")
@@ -4986,7 +5022,7 @@ class MainWindow(QMainWindow):
             return
         if not events:
             self.lbl_jumps.setText("时钟 100%")
-            self.lbl_jumps.setToolTip(f"画面时钟连续，全片 {len(anchor.samples)} 个采样点")
+            self.lbl_jumps.setToolTip(f"未发现跳过的画面时间，全片 {len(anchor.samples)} 个采样点")
             return
         parts = []
         for ev in events:
@@ -5010,8 +5046,9 @@ class MainWindow(QMainWindow):
                 self.log("warn", "　└ 这段时间的画面在码流里不存在，跨跳变的段会按真实内容收短")
 
     def _on_clock_error(self, path: str, message: str) -> None:
-        self._rescan_inflight.pop(path, None)
         self._clock_single_inflight.discard(path)
+        if self._rescan_queue:
+            self._pump_rescan()
         self._refresh_scan_buttons()
         if path != self.cur_path:
             return
@@ -5564,11 +5601,34 @@ class MainWindow(QMainWindow):
             self.ed_mark_out.setText(self._mark_text(seconds))
         self._sync_marks()
         if which == "out":
-            before = len(self._jobs)
-            self.commit_mark_range(snapshot=False)
-            if len(self._jobs) > before:
-                self.clear_marks()
-                self.lbl_mark.setText(f"已排 {len(self._jobs)} 条｜下一段请先设起点")
+            self._commit_and_clear_marks()
+
+    def _commit_and_clear_marks(self) -> None:
+        before = len(self._jobs)
+        self.commit_mark_range(snapshot=False)
+        if len(self._jobs) > before:
+            self.clear_marks()
+            self.lbl_mark.setText(f"已排 {len(self._jobs)} 条｜下一段请先设起点")
+
+    def add_typed_range(self) -> None:
+        """直接提交两个输入框里的时间，两个值都有效才改变当前标记。"""
+        start_text, end_text = self.ed_mark_in.text().strip(), self.ed_mark_out.text().strip()
+        if not start_text or not end_text:
+            QMessageBox.information(self, "添加任务", "请先填写起点和终点。")
+            return
+        start = self._parse_mark_text(start_text)
+        if start is None:
+            return
+        end = self._parse_mark_text(end_text)
+        if end is None:
+            return
+        if end <= start:
+            QMessageBox.warning(self, "时间段有误", "终点必须大于起点。")
+            return
+        self._snapshot()
+        self.mark_in, self.mark_out = start, end
+        self._sync_marks()
+        self._commit_and_clear_marks()
 
     def on_mark_moved(self, which: str, seconds: float) -> None:
         """在时间轴上拖动「起」/「止」标记。"""
@@ -5904,7 +5964,7 @@ class MainWindow(QMainWindow):
             if len(kept) != len(jobs):
                 saved_context = {key: snapshot[key] for key in (
                     "active_file", "master_file", "active_tab", "selected_job_no",
-                    "selected_segment", "scan_records", "clock_errors") if key in snapshot}
+                    "selected_segment", "timeline_view", "scan_records", "clock_errors") if key in snapshot}
                 marks = snapshot.get("marks") if marks_are_compatible(snapshot) else None
                 ok, message = save_session_snapshot(kept, marks or {}, files, batch_dir=root,
                                                     context=saved_context)
@@ -6179,7 +6239,7 @@ class MainWindow(QMainWindow):
                             item.setToolTip("点击定位到本任务的起点")
                     elif j == 5:
                         attached = self._jobs_running_in_other_set is None
-                        item.setToolTip("点击查看异常" if attached and self._task_issues.get(i)
+                        item.setToolTip("点击查看各镜头的结果" if attached and self._task_issues.get(i)
                                         else "上次输出已完成，点击打开这条任务的成品目录"
                                         if attached and self._task_results.get(i) == "completed"
                                         else "显示任务的处理进度或最终结果")
@@ -6884,9 +6944,9 @@ class MainWindow(QMainWindow):
         if item.icon().cacheKey() != icon.cacheKey():
             item.setIcon(icon)
         if self._task_issues.get(row):
-            tooltip = "点击查看异常"
+            tooltip = "点击查看各镜头的抽帧结果和异常"
         elif not tooltip:
-            tooltip = ("上次输出已完成，点击打开这条任务的成品目录"
+            tooltip = ("点击查看各镜头的抽帧结果"
                        if self._task_results.get(row) == "completed"
                        else "显示任务的处理进度或最终结果")
         if item.toolTip() != tooltip:
@@ -6960,6 +7020,149 @@ class MainWindow(QMainWindow):
         root = self._task_summary_root()
         if root and os.path.isdir(root):
             QDesktopServices.openUrl(QUrl.fromLocalFile(root))
+
+    def _job_result_details(self, row: int) -> list[_TaskResultDetail]:
+        issues = self._task_issues.get(row, {})
+        entries = {}
+        roots = self._task_output_locations.get(row, [])
+        for root, record in roots:
+            payload = load_payload(record) or {}
+            source = str((payload.get("media") or {}).get("path") or "")
+            for entry in rows_from_payload(payload):
+                path = source or next((p for p in self.files
+                                       if os.path.basename(p) == entry.source_file), entry.source_file)
+                key = (path, entry.seg_index)
+                entries[key] = (root, record, entry)
+        sources = sorted(dict.fromkeys([*self.files, *(p for p, _ in entries), *(p for p, _ in issues)]),
+                         key=lambda path: _CAM_ORDER.get(camera_tag(path), 4))
+        count = max(1, int(self._jobs[row].get("count") or 0),
+                    max((i for _, i in [*entries, *issues]), default=0))
+        details = []
+        for segment in range(1, count + 1):
+            for source in sources:
+                issue = issues.get((source, segment)) or issues.get((source, 0))
+                root, record, entry = entries.get((source, segment), ("", "", None))
+                descriptor = read_descriptor(issue.folder) if issue and issue.pending else {}
+                expected = descriptor.get("expected_images", descriptor.get("images_expected"))
+                actual = descriptor.get("actual_images", descriptor.get("images_actual"))
+                reason = "暂无成品记录"
+                if entry:
+                    reason = entry.error or ("已完成" if entry.status in ("done", "skipped") else "待检查")
+                if issue:
+                    reason = issue.reason
+                position = issue.local_start if issue else -1.0
+                folder = pending_output_dir(issue.folder) if descriptor else ""
+                frames_dir = ""
+                if entry:
+                    if entry.frames_expected >= 0:
+                        expected = entry.frames_expected
+                    elif expected is None and entry.status in ("done", "skipped") and entry.frames_extracted > 0:
+                        # 旧清单状态通过时，保存的张数已与当次预期数量核对。
+                        expected = entry.frames_extracted
+                    if actual is None and (expected is not None or entry.frames_extracted):
+                        actual = entry.frames_extracted
+                    if entry.frames_dir:
+                        frames_dir = os.path.join(root, entry.frames_dir)
+                    if position < 0:
+                        position = float(entry.actual_start)
+                    if not folder and entry.rel_path:
+                        folder = os.path.dirname(os.path.join(root, entry.rel_path))
+                if position < 0 and isinstance(descriptor.get("start_pts"), (int, float)):
+                    position = float(descriptor["start_pts"])
+                if descriptor and not frames_dir:
+                    frames_dir = str(descriptor.get("frames_dir") or "")
+                names = frame_index_names(record, frames_dir, segment) if frames_dir else None
+                if names is not None:
+                    actual = sum(os.path.isfile(os.path.join(frames_dir, name))
+                                 for name in set(names) if name == os.path.basename(name))
+                    if expected is not None and actual != expected and not issue:
+                        reason = "当前目录张数与预期不符"
+                details.append(_TaskResultDetail(source, segment, expected, actual,
+                                                 names is not None, reason, folder, position))
+        return details
+
+    def _show_job_result(self, row: int) -> None:
+        if not 0 <= row < len(self._jobs) or self._jobs_running_in_other_set is not None:
+            return
+        job = self._jobs[row]
+        details = self._job_result_details(row)
+        if not details:
+            self._show_task_issues(row)
+            return
+        dialog = QDialog(self)
+        title = f"任务 {self._job_no(job, row + 1):02d} · {job.get('name') or '未命名'}"
+        dialog.setWindowTitle(title)
+        dialog.resize(760, 375)
+        layout = QVBoxLayout(dialog)
+        segments = QComboBox(dialog)
+        parts = list(dict.fromkeys(detail.segment for detail in details))
+        for part in parts:
+            segments.addItem(f"第 {part} 段", part)
+        layout.addWidget(segments)
+        segments.setVisible(len(parts) > 1)
+        table = QTableWidget(0, 4, dialog)
+        table.setHorizontalHeaderLabels(["镜头", "应抽", "实有", "结果"])
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.horizontalHeader().setStretchLastSection(True)
+        table.verticalHeader().hide()
+        layout.addWidget(table)
+        reason = QTextEdit(dialog)
+        reason.setReadOnly(True)
+        reason.setMaximumHeight(90)
+        layout.addWidget(reason)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, dialog)
+        preview = buttons.addButton("定位画面", QDialogButtonBox.ButtonRole.ActionRole)
+        folder = buttons.addButton("打开成品目录", QDialogButtonBox.ButtonRole.ActionRole)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        shown = []
+
+        def selection_changed() -> None:
+            index = table.currentRow()
+            detail = shown[index] if 0 <= index < len(shown) else None
+            reason.setPlainText(detail.reason if detail else "")
+            preview.setEnabled(bool(detail and detail.source in self.rows
+                                    and (detail.position >= 0 or self._job_segment_indices(row))))
+            folder.setEnabled(bool(detail and os.path.isdir(detail.folder)))
+
+        def show_segment() -> None:
+            shown[:] = [detail for detail in details if detail.segment == segments.currentData()]
+            table.setRowCount(len(shown))
+            for index, detail in enumerate(shown):
+                values = (camera_tag(detail.source), str(detail.expected) if detail.expected is not None else "—",
+                          str(detail.actual) if detail.actual is not None else "—", detail.reason)
+                for col, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if col == 2 and detail.actual is not None:
+                        item.setToolTip("按段级索引核对文件" if detail.indexed else "来自已有产物记录")
+                    table.setItem(index, col, item)
+            table.resizeColumnsToContents()
+            selected = next((i for i, detail in enumerate(shown) if detail.reason != "已完成"), 0)
+            table.selectRow(selected)
+            selection_changed()
+
+        def locate() -> None:
+            detail = shown[table.currentRow()]
+            dialog.accept()
+            self._select_job(row)
+            if detail.position >= 0:
+                self._seek_task_issue_source(detail.source, detail.position)
+            else:
+                index = self._job_segment_indices(row)[detail.segment - 1:detail.segment]
+                if index:
+                    start = self._display_from_local(self.cur_path, self.cur_segments[index[0]].start)
+                    self._preview_anomaly(detail.source, start, lead=0)
+
+        table.currentCellChanged.connect(selection_changed)
+        segments.currentIndexChanged.connect(show_segment)
+        preview.clicked.connect(locate)
+        folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(shown[table.currentRow()].folder)))
+        first_issue = next((detail.segment for detail in details if detail.reason not in ("已完成", "暂无成品记录")), 1)
+        segments.setCurrentIndex(segments.findData(first_issue))
+        show_segment()
+        dialog.exec()
+        dialog.deleteLater()
 
     def _show_task_issues(self, row: int | None = None) -> None:
         if self._jobs_running_in_other_set is not None:
@@ -7673,7 +7876,6 @@ class MainWindow(QMainWindow):
             if meta_dir:
                 self._run_meta_by_path[path] = meta_dir
         if self.cur_path and path == self.cur_path:
-            self.timeline.clock_errors = errors
             # 运行计划只代表当前正在处理的镜头，不能覆盖任务列表形成的完整段块。
             if self._jobs:
                 self._sync_tracks()
@@ -7696,13 +7898,15 @@ class MainWindow(QMainWindow):
             return
         path = self._active_paths[row]
         self.lbl_seg_pct.setText("100%" if ok else self.lbl_seg_pct.text())
+        meta = self._run_meta_by_path.get(path, "")
+        root = self._run_folder_by_path.get(path) or (message if ok else "")
+        if self._current_task_index >= 0 and root and meta:
+            ui_row = self._task_ui_row(self._current_task_index)
+            self._task_output_locations.setdefault(ui_row, []).append((root, meta))
         if ok:
             self.last_job_dir = message
             summary_dir = self._run_meta_by_path.get(path, "")
             if summary_dir:
-                if self._current_task_index >= 0:
-                    ui_row = self._task_ui_row(self._current_task_index)
-                    self._task_output_locations.setdefault(ui_row, []).append((message, summary_dir))
                 self._collect_summary(os.path.basename(path), summary_dir)
         else:
             why = str(message or "原因未记录").strip().splitlines()[0]

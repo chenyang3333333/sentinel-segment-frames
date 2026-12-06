@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt                                # noqa: E402
 from PyQt6.QtTest import QTest                             # noqa: E402
-from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton, QTextEdit  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton, QTableWidget, QTextEdit  # noqa: E402
 
 from src.config import Settings, load_settings            # noqa: E402
 from src.planner import Segment                            # noqa: E402
@@ -355,15 +355,42 @@ class JobProgressUiTest(unittest.TestCase):
             f.write(b"fixture")
         meta = os.path.join(self.tmp, "_记录")
         os.mkdir(meta)
+        source = os.path.join(self.tmp, "前_merged.mp4")
+        w.files = [source, os.path.join(self.tmp, "右_merged.mp4")]
+        w.rows[source] = 0
+        with open(os.path.join(lens, "1.jpg"), "wb") as f:
+            f.write(b"fixture")
+        with open(os.path.join(meta, "_index_seg0001.csv"), "w", encoding="utf-8") as f:
+            f.write("文件名\n1.jpg\n2.jpg\n")
         with open(os.path.join(meta, "manifest.json"), "w", encoding="utf-8") as f:
-            json.dump({"segments": [{"rel_path": os.path.relpath(movie, self.tmp)}]}, f)
+            json.dump({"media": {"path": source}, "segments": [{
+                "seg_index": 1, "rel_path": os.path.relpath(movie, self.tmp),
+                "frames_dir": os.path.relpath(lens, self.tmp), "frames_expected": 2,
+                "frames_extracted": 2, "actual_start": 12.0, "status": "done",
+            }]}, f)
         w._task_results[1] = "completed"
         w._task_output_locations[1] = [(self.tmp, meta)]
         w._sync_job_buttons()
         button = w.tbl_jobs.cellWidget(1, 6)
         self.assertEqual(button.text(), "重试")
-        with mock.patch("src.ui.main_window.QDesktopServices.openUrl") as open_url:
+        dialogs = []
+
+        def capture(dialog):
+            dialogs.append(dialog)
+
+        with mock.patch("src.ui.main_window.QDesktopServices.openUrl") as open_url, \
+                mock.patch.object(QDialog, "exec", new=capture), \
+                mock.patch.object(w, "_seek_task_issue_source") as seek:
             w._preview_job_row(1, 5)
+            dialog, = dialogs
+            table = dialog.findChild(QTableWidget)
+            self.assertEqual(table.rowCount(), 2)
+            self.assertEqual([table.item(0, col).text() for col in (0, 1, 2)], ["前", "2", "1"])
+            self.assertEqual(table.item(1, 2).text(), "—")
+            buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
+            buttons["打开成品目录"].click()
+            buttons["定位画面"].click()
+            seek.assert_called_once_with(source, 12.0)
             self.assertEqual(open_url.call_args.args[0].toLocalFile(),
                              lens.replace("\\", "/"))
 

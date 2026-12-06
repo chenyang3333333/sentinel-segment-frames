@@ -56,7 +56,7 @@ class UpdateTest(unittest.TestCase):
         with patch.object(updater, "TOOL_VERSION", "2.0.0"), \
                 patch.object(updater, "_open", side_effect=[self._response(release),
                                                             self._response([])]):
-            self.assertEqual(updater.check_update().notes, "版本 2.1.0\n新版说明")
+            self.assertEqual(updater.check_update().notes, "### 本次更新 · 2.1.0\n\n1. 新版说明")
         asset["digest"] = None
         with patch.object(updater, "_open", return_value=self._response(release)):
             with self.assertRaisesRegex(RuntimeError, "可校验"):
@@ -66,7 +66,7 @@ class UpdateTest(unittest.TestCase):
             self.assertIsNone(updater.check_update())
 
     def test_history_is_sorted_by_version_and_only_lists_formal_updates(self):
-        latest = {"tag_name": "v1.0.11", "body": "最新"}
+        latest = {"tag_name": "v1.0.11", "body": "\ufeff## 本次更新\r\n- 修复跳时\r\n4、切套恢复\r\n\r\nSHA256 校验值"}
         first = [
             {"tag_name": "v1.0.9", "body": "旧更新"},
             {"tag_name": "v1.0.10", "body": ""},
@@ -79,13 +79,15 @@ class UpdateTest(unittest.TestCase):
         with patch.object(updater, "_open", side_effect=[self._response(first), self._response(second)]) as request:
             notes = updater._release_notes(latest, (1, 0, 8))
         self.assertEqual(request.call_count, 2)
-        self.assertEqual(notes, "版本 1.0.11\n最新\n\n版本 1.0.10\n此版本未填写更新说明。\n\n版本 1.0.9\n旧更新")
+        self.assertEqual(notes, "### 本次更新 · 1.0.11\n\n1. 修复跳时\n2. 切套恢复"
+                                "\n\n### 版本 1.0.10\n\n此版本未填写更新说明。"
+                                "\n\n### 版本 1.0.9\n\n1. 旧更新")
 
     def test_history_failure_retains_latest_notes_and_reports_incomplete(self):
         latest = {"tag_name": "v1.0.11", "body": "最新"}
         with patch.object(updater, "_open", side_effect=OSError):
             notes = updater._release_notes(latest, (1, 0, 8))
-        self.assertIn("版本 1.0.11\n最新", notes)
+        self.assertIn("本次更新 · 1.0.11\n\n1. 最新", notes)
         self.assertIn("部分历史更新说明暂未获取", notes)
 
     def test_download_verifies_size_and_sha256_before_staging(self):

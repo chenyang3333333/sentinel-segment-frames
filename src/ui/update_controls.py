@@ -6,6 +6,7 @@ from functools import partial
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtGui import QTextDocument
 from PyQt6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QMenu,
                              QMessageBox, QPushButton, QTextEdit, QVBoxLayout)
 
@@ -109,7 +110,9 @@ class UpdateControls(QObject):
         layout.addWidget(QLabel(f"{TOOL_VERSION} → {update.version}　　{update.size / 1024**2:.1f} MiB"))
         notes = QTextEdit()
         notes.setReadOnly(True)
-        notes.setPlainText(update.notes)
+        notes.document().setMarkdown(
+            update.notes, QTextDocument.MarkdownFeature.MarkdownDialectGitHub
+            | QTextDocument.MarkdownFeature.MarkdownNoHTML)
         layout.addWidget(notes)
         buttons = QDialogButtonBox()
         buttons.addButton("暂不更新", QDialogButtonBox.ButtonRole.RejectRole)

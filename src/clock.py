@@ -32,6 +32,7 @@ from .paths import config_dir, long_path
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _CACHE_NAME = "clock_cache.json"
+_SCAN_VERSION = 2
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _PTS_RE = re.compile(r"pts_time:\s*(-?[\d.]+)")
@@ -60,6 +61,7 @@ class ClockAnchor:
     samples: list = field(default_factory=list)   # [(pts, 预测, 实测, 是否一致)]
     jumps: list = field(default_factory=list)     # [[跳变帧pts, 跳变后offset], ...] 升序
     scanned: bool = False               # jumps 是否来自全片扫描（否则只有首段锚点）
+    scan_version: int = 0
 
     # ---------- 换算 ----------
     def offset_at(self, pts: float) -> float:
@@ -198,7 +200,15 @@ class ClockAnchor:
                 "before": _epoch_text(before_ep),
                 "after": _epoch_text(after_ep),
             })
+            if len(item) > 4:
+                events[-1]["missing"] = item[4]
         return events
+
+    def missing_time_events(self) -> list[dict]:
+        """界面只显示跳过画面时间的前跳，回拨仍参与时间映射。"""
+        return [{**event, "delta": event.get("missing", event["delta"])}
+                for event in self.jump_events()
+                if event.get("missing", event["delta"]) > 0]
 
     def relative_drift_events(self, master: "ClockAnchor",
                               threshold: float = 0.8) -> list[dict]:
@@ -322,6 +332,7 @@ _ocr_lock = threading.Lock()
 _infer_lock = threading.Lock()
 _anchor_memory: dict[str, dict] = {}
 _anchor_memory_lock = threading.Lock()
+_anchor_disk_lock = threading.Lock()
 _ocr_engine = None
 _ocr_failed = False
 
@@ -813,7 +824,8 @@ def _epoch_text(epoch: float) -> str:
 
 
 def _bisect_jump(path: str, reader, lo: float, hi: float, off: float,
-                 delta: float, frame: float) -> "tuple[float, float] | None":
+                 delta: float, frame: float, *, quantized: bool = False
+                 ) -> "tuple[float, float] | None":
     """在 (lo, hi) 内二分定位一次 OSD 跳变，返回 (跳变后第一帧 pts, 跳变后 offset)。
 
     lo 一侧画面时间与 `off` 吻合，hi 一侧偏出 `delta`；用「偏差是否超过一半」
@@ -831,7 +843,8 @@ def _bisect_jump(path: str, reader, lo: float, hi: float, off: float,
             cache[key] = None
             return None
         value = reader.read(png) if png else None
-        val = None if value is None else (p, value.timestamp() - (off + p))
+        predicted = math.floor(off + p + 0.0001) if quantized else off + p
+        val = None if value is None else (p, value.timestamp() - predicted)
         cache[key] = val
         return val
 
@@ -862,6 +875,78 @@ def _bisect_jump(path: str, reader, lo: float, hi: float, off: float,
     return p_new, off + r_new
 
 
+def _confirm_small_step(path, reader, read_at, guess, duration):
+    """在候选跳点前后短窗多次读秒，排除整秒量化和缓慢漂移。"""
+    start, end = max(0.0, guess - 3.0), min(duration, guess + 3.0)
+    points = []
+    pts, images = [], []
+    if path:
+        try:
+            pts, images = grab_frames_window(path, start, end - start)
+        except (OSError, subprocess.SubprocessError, RuntimeError):
+            pts, images = [], []
+        last = -math.inf
+        for stamp, image in zip(pts, images):
+            if stamp - last < 0.19:
+                continue
+            value = reader.read(image)
+            if value is not None:
+                points.append((stamp, value.timestamp()))
+                last = stamp
+    else:
+        for index in range(int((end - start) / 0.21)):
+            value = read_at(start + index * 0.21, precise=True)
+            if value is not None:
+                points.append(value)
+
+    def phase(samples):
+        offsets = [epoch - stamp for stamp, epoch in samples]
+        if len(offsets) < 5 or max(offsets) - min(offsets) > 1.1:
+            return None
+        return (max(offsets) + min(offsets) + 1.0) / 2
+
+    before = phase([(p, e) for p, e in points if p < guess - 0.9])
+    after = phase([(p, e) for p, e in points if p > guess + 0.9])
+    if before is None or after is None:
+        return None
+    step = round(after - before)
+    if not step or abs(after - before - step) > 0.30:
+        return None
+    # 从两端都能稳定解释的读数中定位分界。单帧误读不能单独成为跳点。
+    scores = [(int(math.floor(before + p + 0.0001) != e),
+               int(math.floor(after + p + 0.0001) != e)) for p, e in points]
+    mismatches = sum(right for _, right in scores)
+    best = (mismatches, math.inf, math.inf)
+    for index, (left, right) in enumerate(scores[:-1], 1):
+        mismatches += left - right
+        position = points[index][0]
+        if abs(position - guess) <= 1.3:
+            best = min(best, (mismatches, abs(position - guess), position))
+    if not math.isfinite(best[2]):
+        return None
+    position = guess if abs(step) >= 2 and abs(best[2] - guess) <= 0.25 else best[2]
+    missing = 0
+    if step > 0:
+        gaps = [(abs(p1 - position), p0, p1)
+                for (p0, e0), (p1, e1) in zip(points, points[1:])
+                if abs(p1 - position) <= 0.45 and 0 < p1 - p0 <= 0.48
+                and 1 < e1 - e0 <= step + 1]
+        if gaps:
+            _, lo, hi = min(gaps)
+            if path:
+                fine = [(p, value.timestamp()) for p, image in zip(pts, images)
+                        if lo <= p <= hi and (value := reader.read(image)) is not None]
+            else:
+                fine = [got for index in range(math.ceil((hi - lo) * 30) + 1)
+                        if (got := read_at(min(hi, lo + index / 30), precise=True)) is not None]
+            for (p0, e0), (p1, e1) in zip(fine, fine[1:]):
+                if 0 < p1 - p0 <= 0.07 and 1 < e1 - e0 <= step + 1:
+                    position = p1
+                    missing = int(e1 - e0 - 1)
+                    break
+    return position, before, before + step, missing
+
+
 def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
                      reader=None, steps: int = 0, tol: float = 2.5,
                      jump_min: float = 5.0, on_sample=None, on_decode=None,
@@ -875,16 +960,7 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
       jumps   [[跳变帧 pts, 跳变后 offset], ...] 升序，可直接喂给 ClockAnchor
       samples [[pts, 该点应有画面时间, 实测画面时间, 是否吻合], ...]
 
-    阈值分两档（实测 008右 41 分钟素材得出）：
-      tol=2.5        OSD 只到秒、码流又有 ±1 帧抖动，1~2 秒的差异是噪声不是跳变；
-      jump_min=5.0   只有超过 5 秒的差异才算突变，才去二分定位（二分每次要约 12
-                     次抽帧）。5 秒以内的差异是「录像机时钟比码流走得略快」的累积
-                     漂移（实测 0.7%，约 9 分钟偏 4 秒），记为该采样点的偏移修正，
-                     但不当作跳变，也不修正段长。
-
-    返回 (jumps, samples)：
-      jumps   [[锚点 pts, 该处 offset, 是否突变], ...] 升序，可直接喂给 ClockAnchor
-      samples [[pts, 该点应有画面时间, 实测画面时间, 是否吻合], ...]
+    大幅跳变直接定位，小幅跳变先二分找到候选，再用短窗多点确认。
     """
     if duration <= 4.0 or steps < 0:
         return [], []
@@ -947,7 +1023,6 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
     samples: list = []
     off = anchor.offset
     last_pts = 0.0
-    prev_residual = 0.0                       # 上个采样点处的未解释差异
     for i in range(1, n + 1):
         t = min(max(1.0, duration - 0.3), duration * i / n)
         if t <= last_pts + 0.5:
@@ -962,53 +1037,42 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
             continue
         p, ep = got
         anchor_pts, big = p, 0
+        missing = None
         pre_off = off                           # 跳变前偏移量，界面要显示「跳了多少秒」
         residual = ep - (off + p)
-        # 2.5~5s 的差异：可能是小幅度对时（真跳变），也可能是时钟漂移。
-        # 区间中点补采一点区分：漂移是渐变（中点差异约为端点一半），
-        # 突变则中点差异要么还接近 0、要么已经拉满——都能定位出该二分哪半段。
-        if (tol <= abs(residual) < jump_min and abs(prev_residual) < tol
-                and p - last_pts > 2.0):
-            mid = read_at((last_pts + p) / 2.0, precise=True)
-            if mid is not None:
-                mp, mep = mid
-                mres = mep - (off + mp)
-                if abs(residual) - abs(mres) > tol:
-                    # 中点还没跳 → 突变在中点之后，从中点开始二分
-                    found = _bisect_jump(path, reader, mp, p, off + mres,
-                                         residual - mres, frame)
-                elif abs(mres) >= tol:
-                    # 中点已经跳了 → 突变在中点之前
-                    found = _bisect_jump(path, reader, last_pts, mp, off,
-                                         mres, frame)
-                else:
-                    found = None
-                if found:
-                    anchor_pts, off = found
+        quantized = ep - math.floor(off + p + 0.0001)
+        if quantized and abs(residual) < jump_min and p - last_pts > 2.0:
+            found = _bisect_jump(path, reader, last_pts, p, off, quantized, frame,
+                                 quantized=True)
+            if found:
+                confirmed = _confirm_small_step(path, reader, read_at, found[0], duration)
+                if confirmed and last_pts < confirmed[0] <= p:
+                    anchor_pts, pre_off, off, missing = confirmed
                     big = 1
-                    residual = ep - (off + p)
-        prev_residual = residual
         search_start = anchor_pts if big else last_pts
         for _attempt in range(3):
             residual = ep - (off + p)
             if abs(residual) < jump_min:
                 break
-            steps = locate_steps(search_start, p, off, residual)
-            if not steps:
+            located = locate_steps(search_start, p, off, residual)
+            if not located:
                 break
-            for pos, offset in steps:
+            for pos, offset in located:
                 if big:
-                    jumps.append([round(anchor_pts, 3), round(off, 3), 1, round(pre_off, 3)])
+                    step = [round(anchor_pts, 3), round(off, 3), 1, round(pre_off, 3)]
+                    jumps.append(step if missing is None else [*step, missing])
                 pre_off = off
                 anchor_pts, off = pos, offset
                 big = 1
+                missing = None
             search_start = anchor_pts
             big = 1
         if not big and abs(residual) >= 1.1:
             # OSD 只有整秒精度，采样点落在秒中间时天然有 -1~0 秒残差。
             # 不足 1.1 秒不能拿来改偏移，否则短片片尾会被误判成时钟漂移。
             off = ep - p                      # 缓慢漂移：按采样点跟进偏移
-        jumps.append([round(anchor_pts, 3), round(off, 3), big, round(pre_off, 3)])
+        step = [round(anchor_pts, 3), round(off, 3), big, round(pre_off, 3)]
+        jumps.append(step if missing is None else [*step, missing])
         samples.append([round(p, 3), _epoch_text(off + p), _epoch_text(ep),
                         int(abs(ep - (off + p)) <= tol)])
         last_pts = p
@@ -1033,7 +1097,7 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
         cached = _cached_anchor_data(key)
         if cached:
             anchor = ClockAnchor.from_dict(cached)
-            if anchor.ok and (anchor.scanned or not scan):
+            if anchor.ok and (not scan or (anchor.scanned and anchor.scan_version == _SCAN_VERSION)):
                 return ClockAnchor.from_dict(anchor.to_dict())
 
     def _say(text: str) -> None:
@@ -1096,14 +1160,15 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
                 f"正在顺序扫描全片时钟 {int(value * 100)}%"))
         anchor.jumps = jumps
         anchor.scanned = True
+        anchor.scan_version = _SCAN_VERSION
         if samples:
             anchor.samples = samples
-        if jumps:
-            n_big = sum(1 for x in jumps if len(x) > 2 and x[2])
-            if n_big:
-                anchor.message += f"｜全片扫描发现 {n_big} 处画面时钟跳变"
+        if samples:
+            n_missing = len(anchor.missing_time_events())
+            if n_missing:
+                anchor.message += f"｜全片扫描发现 {n_missing} 处画面时间缺失"
             else:
-                anchor.message += f"｜全片扫描 {len(jumps)} 个采样点，画面时钟连续"
+                anchor.message += f"｜全片扫描 {len(samples)} 个采样点，未发现跳过的画面时间"
     elif duration > 1.0:
         for ratio in (0.45, 0.85):
             t = max(1.0, min(duration - 0.5, duration * ratio))
@@ -1507,14 +1572,18 @@ def _save_cache(key: str, anchor: ClockAnchor) -> None:
     memory_key = os.path.normcase(os.path.abspath(_cache_path())) + "|" + key
     with _anchor_memory_lock:
         _anchor_memory[memory_key] = payload
-    try:
-        data = _load_cache()
-        data[key] = payload
-        os.makedirs(config_dir(), exist_ok=True)
-        with open(_cache_path(), "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    with _anchor_disk_lock:
+        try:
+            data = _load_cache()
+            data[key] = payload
+            os.makedirs(config_dir(), exist_ok=True)
+            path = _cache_path()
+            temp = path + ".tmp"
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(temp, path)
+        except OSError:
+            pass
 
 
 def load_cached_clock(path: str) -> ClockAnchor | None:

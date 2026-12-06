@@ -364,14 +364,13 @@ QLabel#previewIdleGlyph { color: #7590ae; font-size: 28pt; }
 QLabel#previewIdleMessage { color: #b2c1d4; }
 QWidget#previewTransport, QWidget#previewMarkStrip { background: #1e2631; }
 QWidget#previewMarkStrip QPushButton { padding-left: 6px; padding-right: 6px; }
-QPushButton[frameStep="true"] { padding-left: 5px; padding-right: 5px; }
-QWidget#previewMarkStrip QPushButton:enabled, QPushButton[frameStep="true"]:enabled,
+QWidget#previewMarkStrip QPushButton:enabled,
 QGroupBox#workspaceLog QPushButton:enabled {
     background: #27303a; border-color: #34404d;
 }
-QWidget#previewMarkStrip QPushButton:enabled:hover, QPushButton[frameStep="true"]:enabled:hover,
+QWidget#previewMarkStrip QPushButton:enabled:hover,
 QGroupBox#workspaceLog QPushButton:enabled:hover { background: #303c49; border-color: #495b70; }
-QWidget#previewMarkStrip QPushButton:enabled:pressed, QPushButton[frameStep="true"]:enabled:pressed,
+QWidget#previewMarkStrip QPushButton:enabled:pressed,
 QGroupBox#workspaceLog QPushButton:enabled:pressed { background: #222b36; }
 QPushButton#primary[previewPlay="true"] {
     padding: 1px 5px; background: #325782; border-color: #496c94;

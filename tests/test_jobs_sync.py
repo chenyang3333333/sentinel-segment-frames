@@ -180,33 +180,9 @@ class JobsSyncTest(unittest.TestCase):
         self.w.cmb_master.setCurrentIndex(
             self.w.cmb_master.findData(files[2]))
         chosen = self.w.cmb_master.currentData()
-        self.w._refresh_drift_marks()
+        self.w._sync_tracks()
         self.assertEqual(self.w.cmb_master.currentData(), chosen)
-        self.assertTrue(self.w._track_data[files[0]]["drift"]
-                        or self.w._track_data[files[1]].get("drift") is not None)
-
-    def test_drift_marks_all_tracks_from_first_realign_point(self):
-        base = r"E:\哨兵"
-        files = [os.path.join(base, f"008{c}.mp4")
-                 for c in ("前", "左")]
-        self.w.files = files
-        self.w._refresh_master_combo()
-        self.w.cur_path = files[0]
-        self.w.cur_clock = ClockAnchor(
-            ok=True, offset=DAY0, scanned=True,
-            samples=[[100.0, "", "", 1], [200.0, "", "", 1]],
-            jumps=[[100.0, DAY0 + 1.0, 0], [200.0, DAY0 + 2.0, 0]])
-        self.w._track_data[files[1]] = {
-            "anchor": ClockAnchor(
-                ok=True, offset=DAY0 + 5.0, scanned=True,
-                samples=[[100.0, "", "", 1], [200.0, "", "", 1]],
-                jumps=[[100.0, DAY0 + 5.5, 0], [200.0, DAY0 + 6.0, 0]])}
-        self.w._refresh_drift_marks()
-        self.assertIsNotNone(self.w._alignment_epoch)
-        self.assertTrue(any(ev.get("realign")
-                            for ev in self.w._track_data[files[0]]["drift"]))
-        self.assertTrue(any(ev.get("realign")
-                            for ev in self.w._track_data[files[1]]["drift"]))
+        self.assertTrue(all(not track.marks for track in self.w.timeline.tracks))
 
     def test_one_job_with_two_ranges_keeps_clicked_segment(self):
         """一条任务含两段时，点第二段不能被"该任务第一段"顶掉。"""

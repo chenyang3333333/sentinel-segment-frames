@@ -28,7 +28,7 @@ from .landing_cache import LandingCache
 from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_META, DIR_PENDING, DIR_RECORD,
                        DIR_SEGMENTS, DIR_VIDEO, RunState, SegmentRow,
                        build_frame_prefix, build_plan_id, build_seg_name,
-                       camera_short, camera_tag, clean_component,
+                       camera_short, camera_tag, clean_component, frame_index_names,
                        load_payload, rows_from_payload, segments_from_payload,
                        task_identity, task_segment_name, task_storage_name,
                        update_frames, update_row_from_file, write_manifest)
@@ -1967,6 +1967,7 @@ class JobWorker(QThread):
                 want = seg.photo_limit if seg.photo_limit >= 0 else sampling.expected_count(
                     s.sampling_mode, arg, self._sampling_span(seg),
                     r.frames, info.fps_float, s.skip_first_frame)
+                r.frames_expected = want
                 if r.seg_index in osd_failed:
                     file_ok = False
                     self._write_frame_pending(
@@ -3127,22 +3128,7 @@ class JobWorker(QThread):
     @staticmethod
     def _index_names(meta_dir: str, frames_dir: str, seg_idx: int) -> list[str]:
         """从段级清单里拿本段的图片文件名（_记录 里的新版 / 图片目录里的旧版都认）。"""
-        for base in (meta_dir, frames_dir):
-            path = os.path.join(base, f"_index_seg{seg_idx:04d}.csv")
-            if not os.path.isfile(path):
-                continue
-            try:
-                with open(path, "r", encoding="utf-8-sig", newline="") as f:
-                    reader = csv.reader(f)
-                    head = next(reader, [])
-                    col = head.index("文件名") if "文件名" in head else 0
-                    names = [row[col] for row in reader if row and len(row) > col
-                             and row[col]]
-                if names:
-                    return names
-            except (OSError, IndexError):
-                continue
-        return []
+        return frame_index_names(meta_dir, frames_dir, seg_idx) or []
 
     def _extract_one(self, row: int, info, seg, r: SegmentRow,
                      frames_root: str, task_dir: str, meta_dir: str = "",
@@ -3169,6 +3155,7 @@ class JobWorker(QThread):
         want = seg.photo_limit if seg.photo_limit >= 0 else sampling.expected_count(
             s.sampling_mode, arg, self._sampling_span(seg), r.frames,
             info.fps_float, s.skip_first_frame)
+        r.frames_expected = want
         try:
             prev = RunState(meta_dir).data.get("frames", {}).get(str(seg.idx), {})
             if (not force and prev.get("status") == "done"

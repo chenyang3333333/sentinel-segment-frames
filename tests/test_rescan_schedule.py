@@ -11,12 +11,14 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication          # noqa: E402
 
+from src.clock import ClockAnchor
 from src.ui.main_window import MainWindow, RESCAN_LIMIT  # noqa: E402
 
 BASE = os.path.join("E:", "哨兵", "t")
@@ -118,6 +120,23 @@ class RescanScheduleTest(unittest.TestCase):
         self.assertEqual(self.win.lbl_jumps.text(), "时钟 12%")
         self._finish(first)
         self.assertEqual(self.win.lbl_jumps.text(), "时钟 25%")
+
+    def test_末次采样到达后先画跳点再显示完成(self):
+        path, = _paths(1)
+        self._queue_all([path])
+        self.win._on_clock_progress(path, "正在扫描全片时钟 6/6…")
+        self.assertEqual(self.win.lbl_jumps.text(), "时钟 99%")
+        anchor = ClockAnchor(ok=True, offset=100.0, scanned=True,
+                             jumps=[[12.0, 101.0, 1, 100.0, 1], [15.0, 98.0, 1, 101.0]])
+
+        def sync():
+            self.assertEqual(self.win.lbl_jumps.text(), "时钟 99%")
+            self.assertEqual([e["pts"] for e in self.win._track_data[path]["jumps"]], [12.0])
+
+        with mock.patch.object(self.win, "_sync_tracks", side_effect=sync) as painted:
+            self.win._on_rescan_clock(path, anchor)
+        painted.assert_called_once()
+        self.assertEqual(self.win.lbl_jumps.text(), "时钟 100% · 1 处")
 
     def test_输入队列表格逐行显示时钟和码流(self):
         paths = _paths(2)
