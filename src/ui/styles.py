@@ -123,6 +123,7 @@ QGroupBox {
     background: #1e2126;
 }
 QGroupBox[workPanel="true"] { border: 0; background: #1c1f24; }
+QGroupBox[foldPanel="true"] { margin-top: 0; padding-top: 0; }
 QLabel[previewSecondary="true"][previewPlaying="true"],
 QComboBox[previewSecondary="true"][previewPlaying="true"] { color: #a0adbd; }
 QComboBox[previewSecondary="true"][previewPlaying="true"]:hover,
@@ -390,6 +391,9 @@ QTableWidget#workspaceTasks { color: #e0e7f0; }
 QPushButton[rowAction="true"]:enabled {
     background: #242e3b; border-color: #3a4a5d;
     padding: 2px 6px;
+}
+QPushButton[compactAction="true"] {
+    padding: 4px 7px;
 }
 QPushButton[rowAction="true"]:enabled:hover { background: #30445d; border-color: #5b7ead; }
 QPushButton[rowAction="true"]:enabled:pressed { background: #1e3047; }

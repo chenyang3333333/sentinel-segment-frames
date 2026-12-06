@@ -18,8 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QEvent, QPointF, Qt              # noqa: E402
-from PyQt6.QtGui import QMouseEvent                       # noqa: E402
-from PyQt6.QtWidgets import QApplication                  # noqa: E402
+from PyQt6.QtGui import QKeyEvent, QMouseEvent             # noqa: E402
+from PyQt6.QtWidgets import QApplication, QTableWidgetItem  # noqa: E402
 
 from src.paths import config_dir                          # noqa: E402
 from src.clock import ClockAnchor                         # noqa: E402
@@ -136,8 +136,6 @@ class MasterFollowTest(unittest.TestCase):
         self.w.table.setRowCount(2)
         self.w.rows = {self.left: 0, self.right: 1}
         for i, p in enumerate((self.left, self.right)):
-            from PyQt6.QtWidgets import QTableWidgetItem
-
             item = QTableWidgetItem(p)
             item.setData(Qt.ItemDataRole.UserRole, p)
             self.w.table.setItem(i, 0, item)
@@ -161,8 +159,6 @@ class MasterFollowTest(unittest.TestCase):
         self.w.table.setRowCount(2)
         self.w.rows = {self.left: 0, self.right: 1}
         for i, path in enumerate((self.left, self.right)):
-            from PyQt6.QtWidgets import QTableWidgetItem
-
             item = QTableWidgetItem(path)
             item.setData(Qt.ItemDataRole.UserRole, path)
             self.w.table.setItem(i, 0, item)
@@ -182,6 +178,44 @@ class MasterFollowTest(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertEqual(self.w._jobs[-1]["master"], self.right)
+
+    def test_digits_update_master_even_when_preview_starts_a_scan(self):
+        w = self.w
+        front = self.left.replace("左.mp4", "前.mp4")
+        rear = self.left.replace("左.mp4", "后.mp4")
+        paths = [front, self.left, self.right, rear]
+        w.files = paths
+        w.rows = {path: row for row, path in enumerate(paths)}
+        info = SimpleNamespace(duration=DUR, fps_float=30.0, rotation=0, height=1080)
+        w.cache = {path: {"info": info} for path in paths}
+        w.table.blockSignals(True)
+        w.table.setRowCount(len(paths))
+        for row, path in enumerate(paths):
+            item = QTableWidgetItem(path)
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            w.table.setItem(row, 0, item)
+        w.table.selectRow(1)
+        w.table.blockSignals(False)
+        w.cur_path, w.cur_info = self.left, info
+        w._refresh_master_combo()
+        w._jobs = [{"ranges": "00:00:10-00:00:20", "master": self.left, "no": 1}]
+        w._refresh_jobs()
+        w.tbl_jobs.selectRow(0)
+        w.timeline.setFocus()
+        with mock.patch.object(w._scan_pool, "start"), \
+                mock.patch.object(w, "_load_clock"), mock.patch.object(w, "_prefetch_siblings"), \
+                mock.patch.object(w.vplayer, "open"), mock.patch.object(w, "_hint_quality"):
+            for digit, row in ((3, 2), (4, 3), (1, 0), (2, 1)):
+                with self.subTest(digit=digit):
+                    event = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_0 + digit,
+                                      Qt.KeyboardModifier.NoModifier)
+                    self.assertTrue(w.eventFilter(w, event))
+                    path = paths[row]
+                    self.assertIn(path, w._rescan_inflight)
+                    self.assertEqual(w.cur_path, path)
+                    self.assertEqual(w._jobs[0]["master"], path)
+                    self.assertEqual(w.cmb_master.currentData(), path)
+                    self.assertEqual([t.key for t in w.timeline.tracks if t.master], [path])
 
 
 class TrackClockMapTest(unittest.TestCase):

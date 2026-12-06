@@ -1689,7 +1689,7 @@ class VideoPlayer(QWidget):
             self.video = QVideoWidget(self)
             self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
             self.video.setStyleSheet("background:#000000;")
-            self.video.setMinimumSize(480, 270)
+            self.video.setMinimumSize(420, 220)
             self.video.setSizePolicy(QSizePolicy.Policy.Expanding,
                                      QSizePolicy.Policy.Expanding)
             self.stack.addWidget(self.video)
@@ -1741,7 +1741,9 @@ class VideoPlayer(QWidget):
         self.cmb_quality = QComboBox()
         for text, h in QUALITY_CHOICES:
             self.cmb_quality.addItem(text, h)
-        self.cmb_quality.setFixedWidth(124)
+        self.cmb_quality.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.cmb_quality.setMinimumWidth(134)
         self.cmb_quality.setAccessibleName("预览画质")
         self.cmb_quality.setToolTip(
             "预览画质。选低画质时，程序会在后台按目标高度转一份小文件用来播放，"
@@ -1751,7 +1753,7 @@ class VideoPlayer(QWidget):
         self.sld_vol = QSlider(Qt.Orientation.Horizontal)
         self.sld_vol.setRange(0, 100)
         self.sld_vol.setValue(80)
-        self.sld_vol.setFixedWidth(76)
+        self.sld_vol.setFixedWidth(72)
 
         bar.addWidget(self.btn_play)
         self.btn_prev_frame = QPushButton("上一帧")
@@ -1769,6 +1771,7 @@ class VideoPlayer(QWidget):
         grid.addLayout(bar, 1, 0)
         grid.addWidget(self.lbl_time, 1, 1)
         settings = QHBoxLayout()
+        settings.setContentsMargins(0, 0, 4, 0)
         settings.setSpacing(6)
         settings.addStretch(1)
         speed_label = QLabel("倍速")

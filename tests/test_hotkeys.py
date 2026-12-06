@@ -202,7 +202,7 @@ class TrackAndJumpTest(HotkeyBase):
         self.w.tbl_jobs.setCurrentCell(0, 0)
         self.w.tbl_jobs.selectRow(0)
         self.w.tbl_jobs.blockSignals(False)
-        with mock.patch.object(self.w, "_task_is_running", return_value=False), \
+        with mock.patch.object(self.w, "_background_job_running", return_value=False), \
                 mock.patch.object(self.w, "_apply_master_to_current_job") as apply:
             self.press(Qt.Key.Key_3)
         apply.assert_called_once_with("cam2")

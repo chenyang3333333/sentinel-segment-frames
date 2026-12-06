@@ -11,7 +11,7 @@ import time
 from collections import Counter, deque
 from dataclasses import dataclass, replace
 
-from PyQt6.QtCore import (QEvent, QEventLoop, QFile, QObject, QRunnable, Qt,
+from PyQt6.QtCore import (QEvent, QEventLoop, QFile, QObject, QRunnable, QSignalBlocker, Qt,
                           QThreadPool, QTimer, pyqtSignal)
 from PyQt6.QtGui import (QAction, QBrush, QColor, QCursor, QDesktopServices,
                          QIcon, QKeySequence, QPainter, QPixmap, QShortcut)
@@ -989,9 +989,10 @@ class MainWindow(QMainWindow):
             return False
         if index != self.timeline.active:
             self._on_track_clicked(key)
-        if (set_master and key in self.rows and not self._task_is_running()
-                and any(index.row() == self.tbl_jobs.currentRow()
-                        for index in self.tbl_jobs.selectedIndexes())):
+        # 切预览会触发素材扫描，扫描可以与修改任务主镜头并行。
+        if (set_master and key in self.rows and not self._background_job_running()
+                and any(cell.row() == self.tbl_jobs.currentRow()
+                        for cell in self.tbl_jobs.selectedIndexes())):
             self._apply_master_to_current_job(key)
         return True
 
@@ -1020,7 +1021,7 @@ class MainWindow(QMainWindow):
             "Esc         清掉起止标记（任务不动）\n"
             "← →         短按逐帧，长按快速浏览（Shift 1 秒，Ctrl 5 秒）\n"
             "Home / End  跳到片头 / 片尾\n"
-            "1 2 3 4     直接切到第几路轨道（只切预览）\n"
+            "1 2 3 4     切换预览，联动选中任务的主镜头\n"
             "Ctrl+Tab    切到下一路轨道\n"
             "Tab         跳到下一个段块开头（Shift+Tab 跳上一个）\n"
             "Ctrl+Z      撤销一步（标记与任务列表一起回退）\n"
@@ -1568,8 +1569,8 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget()
         root = QVBoxLayout(central)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(8)
+        root.setContentsMargins(8, 6, 8, 6)
+        root.setSpacing(5)
 
         # 顶部工具栏
         bar = QHBoxLayout()
@@ -1648,21 +1649,24 @@ class MainWindow(QMainWindow):
         # -------------------------------------------------- 左栏：队列 + 参数
         left = QSplitter(Qt.Orientation.Vertical)
         left.setChildrenCollapsible(False)
-        left.setMinimumWidth(520)
+        left.setMinimumWidth(540)
         left.setMaximumWidth(820)
         self.split_left = left
 
-        box_queue = QGroupBox("输入队列")
+        box_queue = QGroupBox()
         box_queue.setProperty("workPanel", True)
         self.box_queue = box_queue
-        box_queue.setMinimumHeight(240)
-        box_queue.setMaximumHeight(300)
         box_queue.setToolTip("可把视频或文件夹直接拖进来；只读文件名与秒数，不改源文件")
-        lq = QVBoxLayout(box_queue)
-        lq.setContentsMargins(8, 6, 8, 8)
+        queue_body = QWidget()
+        queue_body.setMinimumHeight(96)
+        lq = QVBoxLayout(queue_body)
+        lq.setContentsMargins(2, 2, 2, 2)
+        lq.setSpacing(4)
         queue_actions = QHBoxLayout()
+        queue_actions.setSpacing(4)
         for button in (self.btn_add, self.btn_add_dir,
                        self.btn_remove, self.btn_clear):
+            button.setProperty("compactAction", True)
             queue_actions.addWidget(button)
         queue_actions.addStretch(1)
         lq.addLayout(queue_actions)
@@ -1671,15 +1675,17 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(DropTable.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(DropTable.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(26)
         self.table.setAlternatingRowColors(True)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for i, w in ((1, 96), (2, 112), (3, 158)):
+        for i, w in ((1, 86), (2, 102), (3, 146)):
             hh.setSectionResizeMode(i, QHeaderView.ResizeMode.Fixed)
             self.table.setColumnWidth(i, w)
         self.table.itemSelectionChanged.connect(self.on_select)
         self.table.filesDropped.connect(self.add_paths)
         lq.addWidget(self.table)
+        self._queue_fold = self._fold_panel(box_queue, queue_body, "输入队列", 190)
 
         # 左栏下部：参数
         self.tabs = QTabWidget()
@@ -1741,14 +1747,14 @@ class MainWindow(QMainWindow):
 
         self.ed_mark_in = QLineEdit()
         self.ed_mark_in.setPlaceholderText("起点")
-        self.ed_mark_in.setFixedWidth(96)
+        self.ed_mark_in.setFixedWidth(88)
         self.ed_mark_in.setToolTip(
             "当前起点。可直接输入后回车，写法都认：\n"
             "18:03:30 / 18：03：30 / 18.03.30 / 18-03-30 / 18 03 30\n"
             "180330（时分秒连写）/ 18时03分30秒 / 18点03分 / 18:03（按时:分）\n"
             "2026-11-08 18:03:30 / 20261108180330（带日期也认）")
         self.btn_set_in = QPushButton("设为起点")
-        self.btn_set_in.setFixedSize(74, 28)
+        self.btn_set_in.setFixedSize(70, 28)
         self.btn_set_in.setToolTip("把播放器当前画面设为这一段起点；时间轴上的「起」标记也能拖")
         mark.addWidget(self.ed_mark_in)
         mark.addWidget(self.btn_set_in)
@@ -1759,14 +1765,14 @@ class MainWindow(QMainWindow):
 
         self.ed_mark_out = QLineEdit()
         self.ed_mark_out.setPlaceholderText("终点")
-        self.ed_mark_out.setFixedWidth(96)
+        self.ed_mark_out.setFixedWidth(88)
         self.ed_mark_out.setToolTip(
             "当前终点。可直接输入后回车，写法都认：\n"
             "18:04:00 / 18：04：00 / 18.04.00 / 18-04-00 / 18 04 00\n"
             "180400（时分秒连写）/ 18时04分 / 18点04分 / 18:04（按时:分）\n"
             "2026-11-08 18:04:00 / 20261108180400（带日期也认）")
         self.btn_set_out = QPushButton("设为终点")
-        self.btn_set_out.setFixedSize(74, 28)
+        self.btn_set_out.setFixedSize(70, 28)
         self.btn_set_out.setToolTip("设为终点，这一段直接排进任务列表")
         mark.addWidget(self.ed_mark_out)
         mark.addWidget(self.btn_set_out)
@@ -1919,8 +1925,8 @@ class MainWindow(QMainWindow):
         """本次任务列表：预览区标记好起止点，点「设为终点」就直接排进来。"""
         w = QWidget()
         g = QVBoxLayout(w)
-        g.setContentsMargins(8, 8, 8, 8)
-        g.setSpacing(6)
+        g.setContentsMargins(6, 6, 6, 6)
+        g.setSpacing(5)
 
         suite_header = QFrame()
         suite_header.setObjectName("suiteHeader")
@@ -1998,7 +2004,7 @@ class MainWindow(QMainWindow):
         bv.addWidget(self.lbl_plan)
 
         bar = QHBoxLayout()
-        bar.setSpacing(6)
+        bar.setSpacing(4)
         self.btn_del_job = QPushButton("删除所选")
         self.btn_del_job.setToolTip("删掉选中的任务行（可按住 Ctrl 多选）")
         self.btn_del_job.clicked.connect(self.del_job)
@@ -2022,12 +2028,11 @@ class MainWindow(QMainWindow):
         self.btn_restore_set_tasks = QPushButton("恢复任务")
         self.btn_restore_set_tasks.setToolTip("从当前素材套的快照恢复任务，不会开始导出。")
         self.btn_restore_set_tasks.clicked.connect(self.restore_set_tasks)
-        bar.addWidget(self.btn_del_job)
-        bar.addWidget(self.btn_clear_jobs)
-        bar.addSpacing(6)
-        bar.addWidget(self.btn_pick_names)
-        bar.addWidget(self.btn_export_tasks)
-        bar.addWidget(self.btn_restore_set_tasks)
+        for button in (self.btn_del_job, self.btn_clear_jobs,
+                       self.btn_pick_names, self.btn_export_tasks,
+                       self.btn_restore_set_tasks):
+            button.setProperty("compactAction", True)
+            bar.addWidget(button)
         bar.addStretch(1)
         bv.addLayout(bar)
 
@@ -2051,37 +2056,39 @@ class MainWindow(QMainWindow):
             | QAbstractItemView.EditTrigger.EditKeyPressed)
         self.tbl_jobs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tbl_jobs.itemChanged.connect(self._on_job_item_changed)
-        self.tbl_jobs.setMinimumHeight(108)
+        self.tbl_jobs.setMinimumHeight(72)
         jh = self.tbl_jobs.horizontalHeader()
+        jh.setMinimumSectionSize(32)
         jh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.tbl_jobs.setColumnWidth(0, 44)
+        self.tbl_jobs.setColumnWidth(0, 36)
         jh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.tbl_jobs.setColumnWidth(1, 136)
+        self.tbl_jobs.setColumnWidth(1, 106)
         jh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         jh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self.tbl_jobs.setColumnWidth(3, 80)
+        self.tbl_jobs.setColumnWidth(3, 50)
         jh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.tbl_jobs.setColumnWidth(4, 52)
+        self.tbl_jobs.setColumnWidth(4, 40)
         jh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.tbl_jobs.setColumnWidth(5, 78)
+        self.tbl_jobs.setColumnWidth(5, 64)
         jh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self.tbl_jobs.setColumnWidth(6, 72)
-        self.tbl_jobs.setMinimumHeight(240)
+        self.tbl_jobs.setColumnWidth(6, 64)
         bv.addWidget(self.tbl_jobs, 1)
 
         self.task_summary = QFrame()
         self.task_summary.setObjectName("taskSummary")
         summary = QHBoxLayout(self.task_summary)
-        summary.setContentsMargins(10, 6, 6, 6)
+        summary.setContentsMargins(8, 5, 6, 5)
         summary.setSpacing(6)
         self.lbl_task_summary = QLabel()
         self.lbl_task_summary.setWordWrap(True)
         self.lbl_task_summary.setObjectName("taskSummaryText")
         summary.addWidget(self.lbl_task_summary, 1)
         self.btn_summary_output = QPushButton("打开本套输出")
+        self.btn_summary_output.setProperty("compactAction", True)
         self.btn_summary_output.clicked.connect(self._open_task_summary_output)
         summary.addWidget(self.btn_summary_output)
         self.btn_summary_issues = QPushButton("查看异常")
+        self.btn_summary_issues.setProperty("compactAction", True)
         self.btn_summary_issues.setProperty("resultAction", True)
         self.btn_summary_issues.clicked.connect(lambda: self._show_task_issues())
         summary.addWidget(self.btn_summary_issues)
@@ -2099,7 +2106,7 @@ class MainWindow(QMainWindow):
         section.setChildrenCollapsible(False)
         section.addWidget(box)
         section.addWidget(outbox)
-        section.setSizes([430, 280])
+        section.setSizes([460, 220])
         section.setStretchFactor(0, 3)
         section.setStretchFactor(1, 2)
         g.addWidget(section, 1)
@@ -2108,6 +2115,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _fold_panel(box, body, title, expanded_height=16777215):
+        box.setProperty("foldPanel", True)
         layout = QVBoxLayout(box)
         layout.setContentsMargins(6, 4, 6, 6)
         layout.setSpacing(3)
@@ -2119,7 +2127,7 @@ class MainWindow(QMainWindow):
         def show_content(expanded):
             body.setVisible(expanded)
             toggle.setText(title + (" ▾" if expanded else " ▸"))
-            box.setMaximumHeight(expanded_height if expanded else toggle.sizeHint().height() + 14)
+            box.setMaximumHeight(expanded_height if expanded else toggle.sizeHint().height() + 12)
 
         toggle.toggled.connect(show_content)
         toggle.setChecked(True)
@@ -2278,8 +2286,8 @@ class MainWindow(QMainWindow):
             self.tbl_frame_results.setColumnWidth(i, width)
         rv.addWidget(self.tbl_frame_results, 1)
 
-        existing.setMinimumHeight(210)
-        existing.setMaximumHeight(270)
+        existing.setMinimumHeight(140)
+        existing.setMaximumHeight(250)
         outer.addWidget(existing)
         outrow = QHBoxLayout()
         outrow.addWidget(self._field("抽帧输出根"))
@@ -2394,8 +2402,8 @@ class MainWindow(QMainWindow):
         self.btn_merge_stop.clicked.connect(self.stop_merge_job)
 
         task_box = QGroupBox("输入队列")
-        task_box.setMinimumHeight(210)
-        task_box.setMaximumHeight(270)
+        task_box.setMinimumHeight(140)
+        task_box.setMaximumHeight(250)
         tv = QVBoxLayout(task_box)
         tv.setContentsMargins(6, 4, 6, 6)
         tv.addLayout(actions)
@@ -4168,6 +4176,10 @@ class MainWindow(QMainWindow):
         self._snapshot()
         self._remember_job_output(row)
         job["master"] = master
+        index = self.cmb_master.findData(master)
+        if index >= 0:
+            with QSignalBlocker(self.cmb_master):
+                self.cmb_master.setCurrentIndex(index)
         self._sync_jobs(preserve_progress=True)
         self.tbl_jobs.selectRow(row)
         return True
@@ -5724,7 +5736,7 @@ class MainWindow(QMainWindow):
         if not rows:
             QMessageBox.information(self, "提示", "先在任务列表里选一行（可按住 Ctrl 多选）。")
             return
-        if not self._confirm_remove_jobs(rows, "删除所选任务"):
+        if not self._confirm_remove_jobs(rows, "删除所选任务", keep_outputs_on_no=True):
             return
         self._remove_saved_job_rows(rows)
         self._snapshot()
@@ -5739,7 +5751,8 @@ class MainWindow(QMainWindow):
         if not self._jobs:
             self._clear_track_selection()
             return
-        if not self._confirm_remove_jobs(list(range(len(self._jobs))), "清空任务列表"):
+        if not self._confirm_remove_jobs(
+                list(range(len(self._jobs))), "清空任务列表", keep_outputs_on_no=True):
             return
         self._remove_saved_job_rows(list(range(len(self._jobs))))
         self._snapshot()
@@ -5777,20 +5790,28 @@ class MainWindow(QMainWindow):
                 if not ok:
                     self.log("warn", f"未能更新删除后的任务快照：{root}（{message}）")
 
-    def _confirm_remove_jobs(self, rows: list[int], title: str) -> bool:
+    def _confirm_remove_jobs(
+            self, rows: list[int], title: str, *, keep_outputs_on_no: bool = False) -> bool:
         if self._background_job_running() or self._pending_job_rows:
             QMessageBox.information(self, title, "请等正在处理或排队的任务结束后再删除。")
             return False
         buttons = QMessageBox.StandardButton
+        question = f"如何处理这 {len(rows)} 条任务及其输出？"
+        no_action = "否：保留任务，只将对应输出移入回收站。"
+        if keep_outputs_on_no:
+            question = f"删除这 {len(rows)} 条任务时，是否同步删除对应的输出结果？"
+            no_action = "否：只删除任务，保留对应输出。"
         answer = QMessageBox.question(
             self, title,
-            f"如何处理这 {len(rows)} 条任务及其输出？\n\n"
+            f"{question}\n\n"
             "是：删除任务，将对应输出移入回收站。\n"
-            "否：保留任务，只将对应输出移入回收站。\n"
+            f"{no_action}\n"
             "取消：保留任务和输出。",
             buttons.Yes | buttons.No | buttons.Cancel, buttons.Cancel)
         if answer not in (buttons.Yes, buttons.No):
             return False
+        if answer == buttons.No and keep_outputs_on_no:
+            return True
 
         refs = []
         current_root = self._current_segment_output()

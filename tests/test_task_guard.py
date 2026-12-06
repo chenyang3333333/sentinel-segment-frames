@@ -68,6 +68,41 @@ class TaskGuardTest(unittest.TestCase):
         trash.assert_called_once_with(str(output))
         self.assertEqual(len(w._jobs), 1)
 
+    def test_delete_selected_and_clear_confirm_output_removal(self):
+        from pathlib import Path
+
+        w = self.w
+        output = Path(self.tmp, "clip.mp4")
+        output.touch()
+        buttons = QMessageBox.StandardButton
+        for action, remaining in ((w.del_job, [2]), (w.clear_jobs, [])):
+            for answer in (buttons.Yes, buttons.No, buttons.Cancel):
+                with self.subTest(action=action.__name__, answer=answer):
+                    w._jobs = [{"no": 1}, {"no": 2}]
+                    with mock.patch.object(w.tbl_jobs, "selectedIndexes",
+                                           return_value=[mock.Mock(row=mock.Mock(return_value=0))]), \
+                            mock.patch.object(QMessageBox, "question", return_value=answer), \
+                            mock.patch("src.ui.main_window.collect_task_outputs",
+                                       return_value=([output], [])) as collect, \
+                            mock.patch("src.ui.main_window.QFile.moveToTrash",
+                                       return_value=(True, "")) as trash, \
+                            mock.patch.object(w, "_remove_saved_job_rows") as remove_saved, \
+                            mock.patch.object(w, "_snapshot"), mock.patch.object(w, "_sync_jobs"), \
+                            mock.patch.object(w, "_select_job"), mock.patch.object(w, "_clear_track_selection"):
+                        action()
+                    if answer == buttons.Yes:
+                        collect.assert_called_once()
+                        trash.assert_called_once_with(str(output))
+                    else:
+                        collect.assert_not_called()
+                        trash.assert_not_called()
+                    if answer == buttons.Cancel:
+                        remove_saved.assert_not_called()
+                        self.assertEqual([job["no"] for job in w._jobs], [1, 2])
+                    else:
+                        remove_saved.assert_called_once_with([0] if remaining else [0, 1])
+                        self.assertEqual([job["no"] for job in w._jobs], remaining)
+
     def test_frames_do_not_start_while_segment_is_running(self):
         current = object()
         self.w.worker = current
@@ -75,11 +110,14 @@ class TaskGuardTest(unittest.TestCase):
         self.assertIs(self.w.worker, current)
 
     def test_save_and_restore_tasks_for_separate_source_sets(self):
-        first, second = [os.path.join(self.tmp, name) for name in ("前.mp4", "后.mp4")]
-        for path in first, second:
+        first = os.path.join(self.tmp, "素材甲", "前.mp4")
+        second = os.path.join(self.tmp, "素材乙", "后.mp4")
+        for path in (first, second):
+            os.makedirs(os.path.dirname(path))
             with open(path, "wb") as f:
                 f.write(b"fixture")
-        self.w.ed_out.setText(self.tmp)
+        output = os.path.join(self.tmp, "输出")
+        self.w.ed_out.setText(output)
         for no, path, name in ((3, first, "靠近"), (7, second, "离开")):
             self.w.files = [path]
             self.w._jobs = [{"no": no, "name": name, "master": path,
@@ -99,9 +137,9 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual((job["no"], job["name"], job["master"], job["ranges"]),
                          (3, "靠近", first, "00:00:01-00:00:02"))
         self.assertIsNone(self.w.mark_in)
-        for label in ("第一套", "第二套"):
+        for label in ("素材甲", "素材乙"):
             self.assertTrue(os.path.isfile(
-                os.path.join(self.tmp, label, "_记录", "任务快照.json")))
+                os.path.join(output, label, "_记录", "任务快照.json")))
 
     def test_merge_does_not_start_while_repair_is_running(self):
         self.w.cmb_merge_mode.setCurrentIndex(0)

@@ -1,6 +1,8 @@
 """同名任务的输出身份：不同任务不得复用旧视频或旧图片。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import sys
@@ -37,14 +39,26 @@ class OutputIdentityTest(unittest.TestCase):
         return worker
 
     def test_source_sets_get_separate_output_directories(self) -> None:
-        first = source_set_dir(self.tmp, [self.front, self.back], create=True)
-        self.assertEqual(os.path.basename(first), "第一套")
-        self.assertEqual(source_set_dir(self.tmp, [self.back, self.front]), first)
+        output = os.path.join(self.tmp, "输出")
+        label = os.path.basename(self.tmp)
+        first = source_set_dir(output, [self.front, self.back], create=True)
+        self.assertEqual(os.path.basename(first), label)
+        self.assertEqual(source_set_dir(output, [self.back, self.front]), first)
         other = os.path.join(self.tmp, "第二组_前.mp4")
         shutil.copyfile(self.front, other)
-        second = source_set_dir(self.tmp, [other, self.back], create=True)
-        self.assertEqual(os.path.basename(second), "第二套")
-        self.assertEqual(source_set_dir(self.tmp, [self.front, self.back], create=True), first)
+        second = source_set_dir(output, [other, self.back], create=True)
+        self.assertEqual(os.path.basename(second), f"{label}_2")
+        self.assertEqual(source_set_dir(output, [self.front, self.back], create=True), first)
+
+    def test_legacy_numbered_directory_is_reused(self) -> None:
+        old = os.path.join(self.tmp, "第一套")
+        os.mkdir(old)
+        info = os.stat(self.front)
+        signature = [(os.path.normcase(os.path.realpath(self.front)),
+                      info.st_size, info.st_mtime_ns)]
+        with open(os.path.join(old, ".source-set"), "w", encoding="ascii") as marker:
+            marker.write(hashlib.sha256(json.dumps(signature).encode("ascii")).hexdigest())
+        self.assertEqual(source_set_dir(self.tmp, [self.front], create=True), old)
 
     def test_same_task_reuses_storage_name_after_restart(self) -> None:
         worker = self._worker()

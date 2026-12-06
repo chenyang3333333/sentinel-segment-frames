@@ -1,5 +1,17 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-06 主镜头联动、输出目录和任务快照
+
+- 选中分段任务后按 1–4，可在素材扫描期间同步切换预览和任务主镜头。快捷键表已更新。
+- 新输出目录沿用输入文件夹名。多个输入文件夹有共同父目录时取它的文件夹名，重名自动加后缀。已有编号目录继续可用。
+- 新快照内同卷路径相对于快照文件所在目录。备份迁移时，在同卷内保持素材、快照及输出的相对位置。跨卷引用需要保留原卷及卷内目录。旧快照的路径仍按原格式读取。
+- 使用下方 Windows x64 锁定环境和 `sentinel.spec` 构建。依赖已补齐 `truststore==0.10.5`。软件内更新支持 Windows 单文件版。1.6.1 对应 GitHub 标签 `v1.6.1`，更新器识别的附件名为 `SentinelSegmentFrames-1.6.1.exe`。
+- 本地使用固定的 `dist/哨兵分段抽帧_单文件.exe` 和 `dist/哨兵分段抽帧/`。已有配置和任务数据仍在原位置。单文件 SHA256 为 `cd39fdbc4fd4fd7b5caa4549183a606410cb02bacccee1e2f016760fef7529a1`，目录版和单文件版均通过 `--selftest`。
+
+## 2026-12-06 删除任务时选择是否保留输出
+
+分段页「删除所选」和「清空列表」选「是」会将对应输出移入回收站并删除任务，选「否」只删除任务，选「取消」保留两者。已随 1.6.1 打包。用下方锁定环境运行 `python -B -m unittest tests.test_task_guard tests.test_output_identity tests.test_pending` 可复核。
+
 ## 2026-12-06 原目录标记待调整 1.6.1
 
 待调整输出沿用正常文件名和原目录，原记录目录内以 `段NNNN_待调整.json` 保存分段原因。重跑通过会解除状态。旧隔离目录仍可读取，现有输出不会自动搬迁。用下方锁定环境运行 `python -B -m unittest tests.test_pending tests.test_output_verification tests.test_clock` 可复核。
@@ -254,7 +266,7 @@
    & 'D:\开发环境\Python311\python.exe' -B main.py
    ```
 
-4. 需要接续旧任务时，另行迁移素材，并把原程序的 `config\settings.json`、`config\tasks_snapshot.json` 复制到新程序的 `config` 目录。任务快照记录素材的绝对路径，盘符或目录改变时，在新电脑重新选取素材并核对主轨和已标区间。
+4. 需要接续旧任务时，迁移素材，并把原程序的 `config\settings.json`、`config\tasks_snapshot.json` 复制到新程序的 `config` 目录。新快照按相对位置定位同卷素材，跨卷引用依赖原卷及卷内目录。使用旧绝对路径快照且原路径失效时，在新电脑重新选取素材并核对主轨和已标区间。
 5. 跑逐帧回归时额外安装 `Pillow`。需要重新打包时安装 `PyInstaller`，使用项目的 `sentinel.spec`，并保留 `dist\哨兵分段抽帧` 整个程序目录。新包先运行 `哨兵分段抽帧.exe --selftest` 再替换旧包。
 
    按锁定清单安装时已经包含上述工具。在项目根目录运行以下命令验证和打包。

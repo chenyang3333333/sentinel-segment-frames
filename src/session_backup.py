@@ -23,7 +23,7 @@ from .paths import config_dir
 
 _NAME = "tasks_snapshot.json"
 _BAK = "tasks_snapshot.bak"
-_VERSION = 1
+_VERSION = 2
 TIMELINE_AXIS = "master_pts_v1"
 
 
@@ -31,6 +31,82 @@ def _path(bak: bool = False, *, batch_dir: str = "") -> str:
     if batch_dir:
         return os.path.join(batch_dir, "_记录", "任务快照.bak" if bak else "任务快照.json")
     return os.path.join(config_dir(), _BAK if bak else _NAME)
+
+
+def _snapshot_paths(data: dict, convert) -> dict:
+    """转换快照里供恢复、定位和输出核对使用的路径字段。"""
+    result = dict(data)
+    if isinstance(data.get("files"), list):
+        result["files"] = [convert(path) for path in data["files"]]
+    if "active_file" in data:
+        result["active_file"] = convert(data["active_file"])
+    if isinstance(data.get("jobs"), list):
+        jobs = []
+        for job in data["jobs"]:
+            if isinstance(job, dict):
+                job = dict(job)
+                if "master" in job:
+                    job["master"] = convert(job["master"])
+                selection = job.get("master_selection")
+                if isinstance(selection, dict) and "source" in selection:
+                    job["master_selection"] = {**selection, "source": convert(selection["source"])}
+                refs = job.get("output_refs")
+                if isinstance(refs, list):
+                    job["output_refs"] = [[convert(ref[0]), *ref[1:]]
+                                          for ref in refs if isinstance(ref, (list, tuple)) and len(ref) == 3]
+            jobs.append(job)
+        result["jobs"] = jobs
+    return result
+
+
+def _encode_snapshot_paths(data: dict, snapshot: str) -> dict:
+    base = os.path.dirname(os.path.abspath(snapshot))
+
+    def relative(path):
+        if not isinstance(path, str) or not path:
+            return path
+        try:
+            return os.path.relpath(path, base)
+        except ValueError:
+            # Windows 不同卷之间没有相对路径，单独记录卷和卷内相对位置。
+            volume, tail = os.path.splitdrive(os.path.abspath(path))
+            return {"volume": volume, "path": tail.lstrip("\\/")}
+
+    result = _snapshot_paths(data, relative)
+    for key in ("scan_records", "clock_errors"):
+        if isinstance(data.get(key), dict):
+            result[key] = [[relative(path), record] for path, record in data[key].items()]
+    return result
+
+
+def resolve_snapshot_paths(data: dict, snapshot: str | os.PathLike) -> dict:
+    """按快照所在目录还原素材路径；旧快照的绝对路径直接沿用。"""
+    if data.get("version") != _VERSION:
+        return data
+    base = os.path.dirname(os.path.abspath(snapshot))
+
+    def absolute(path):
+        if isinstance(path, dict):
+            volume, relative = path.get("volume"), path.get("path")
+            if (isinstance(volume, str) and volume
+                    and os.path.splitdrive(volume) == (volume, "")
+                    and isinstance(relative, str) and not os.path.splitdrive(relative)[0]
+                    and not os.path.isabs(relative) and not relative.startswith(("\\", "/"))):
+                return os.path.normpath(volume + os.sep + relative)
+            return ""
+        return os.path.abspath(os.path.join(base, path)) if isinstance(path, str) and path else path
+
+    result = _snapshot_paths(data, absolute)
+    for key in ("scan_records", "clock_errors"):
+        if isinstance(data.get(key), list):
+            records = {}
+            for entry in data[key]:
+                if isinstance(entry, list) and len(entry) == 2:
+                    path = absolute(entry[0])
+                    if isinstance(path, str) and path:
+                        records[path] = entry[1]
+            result[key] = records
+    return result
 
 
 def save_session_snapshot(jobs: list[dict], marks: dict,
@@ -61,7 +137,7 @@ def save_session_snapshot(jobs: list[dict], marks: dict,
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
+            json.dump(_encode_snapshot_paths(data, path), f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
         # 新快照落定后同步一份到 .bak：主文件下次写坏时兜底
         # （尽力而为，失败不影响主流程；坏在这一步时 .bak 还是上一版，也安全）
@@ -89,8 +165,8 @@ def load_session_snapshot(*, batch_dir: str = "") -> dict | None:
             continue
         except (OSError, ValueError):
             continue                     # 半个文件/坏 JSON → 试下一份
-        if isinstance(data, dict) and data.get("version") == _VERSION:
-            return data
+        if isinstance(data, dict) and data.get("version") in (1, _VERSION):
+            return resolve_snapshot_paths(data, path)
     return None
 
 

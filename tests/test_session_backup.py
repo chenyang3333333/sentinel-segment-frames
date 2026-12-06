@@ -5,15 +5,16 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from src import session_backup as sb
 
 
+FILES = [os.path.abspath(os.path.join("x", "左_merged.mp4"))]
 JOBS = [{"no": 1, "name": "靠近", "ranges": "18:03:18-18:03:28",
-         "master": "E:/x/左_merged.mp4", "label": "18:03:18 → 18:03:28", "count": 1}]
+         "master": FILES[0], "label": "18:03:18 → 18:03:28", "count": 1}]
 MARKS = {"in": 66.2, "out": None}
-FILES = ["E:/x/左_merged.mp4"]
 
 
 class SessionBackupTest(unittest.TestCase):
@@ -38,6 +39,43 @@ class SessionBackupTest(unittest.TestCase):
     def test_legacy_snapshot_marks_are_not_mixed_with_new_axis(self):
         self.assertFalse(sb.marks_are_compatible(
             {"version": 1, "jobs": JOBS, "marks": MARKS}))
+
+    def test_snapshot_paths_follow_moved_directory_layout(self):
+        from src.verify import expected_batch_outputs
+
+        root = Path(self._tmp.name)
+        old, new = root / "原项目", root / "复制项目"
+        media = old / "素材" / "左_merged.mp4"
+        output = old / "输出" / "素材"
+        job = {**JOBS[0], "master": str(media),
+               "master_selection": {"source": str(media)},
+               "output_refs": [[str(output), "靠近", "a" * 16]]}
+        context = {"active_file": str(media), "clock_errors": {str(media): []}}
+        ok, msg = sb.save_session_snapshot([job], MARKS, [str(media)],
+                                           context=context, batch_dir=str(output))
+        self.assertTrue(ok, msg)
+        path = Path(sb._path(batch_dir=str(output)))
+        raw = path.read_text(encoding="utf-8")
+        self.assertNotIn("原项目", raw)
+        self.assertFalse(os.path.isabs(json.loads(raw)["files"][0]))
+        copied = new / path.relative_to(old)
+        copied.parent.mkdir(parents=True)
+        copied.write_text(raw, encoding="utf-8")
+        moved_output = str(copied.parent.parent)
+        moved_source = str(new / media.relative_to(old))
+        data = sb.load_session_snapshot(batch_dir=moved_output)
+        self.assertEqual(data["files"], [moved_source])
+        self.assertEqual(data["active_file"], moved_source)
+        self.assertEqual(data["clock_errors"], {moved_source: []})
+        self.assertEqual(data["jobs"][0]["master"], moved_source)
+        self.assertEqual(data["jobs"][0]["master_selection"]["source"], moved_source)
+        self.assertEqual(data["jobs"][0]["output_refs"][0][0], moved_output)
+        self.assertEqual(expected_batch_outputs(moved_output, copied)[0]["master"], moved_source)
+
+    def test_legacy_snapshot_keeps_absolute_paths(self):
+        with open(sb._path(), "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "jobs": JOBS, "files": FILES}, f)
+        self.assertEqual(sb.load_session_snapshot()["files"], FILES)
 
     def test_clean_flag_round_trip(self):
         """clean 标记要落盘：编辑中=False，正常退出=True；恢复方据此决定是否还原。"""

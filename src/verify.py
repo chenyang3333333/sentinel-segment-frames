@@ -19,6 +19,7 @@ from pathlib import Path
 from .manifest import DIR_META, DIR_PENDING, DIR_RECORD, camera_short, task_segment_name
 from .paths import long_path
 from .probe import count_packets, first_last_pts, probe_media
+from .session_backup import resolve_snapshot_paths
 
 
 def _fps_of(text: str, default: float = 25.0) -> float:
@@ -36,7 +37,7 @@ def _batch_snapshot(snapshot: str | os.PathLike | dict) -> dict:
         data = json.load(f)
     if not isinstance(data, dict):
         raise ValueError("任务快照格式无效")
-    return data
+    return resolve_snapshot_paths(data, snapshot)
 
 
 def _job_ranges(text: str) -> list[tuple[str, str]]:

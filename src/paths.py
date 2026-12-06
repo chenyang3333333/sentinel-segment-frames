@@ -8,7 +8,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -53,36 +52,55 @@ def output_root() -> str:
 
 
 def source_set_dir(root: str, files: list[str], *, create: bool = False) -> str:
-    """按素材组合找到对应的「第几套」目录，必要时分配新目录。"""
+    """按素材组合复用已有目录，新目录以素材文件夹命名。"""
     if not files:
         return root
+    parent = Path(root)
+    output_base = os.path.realpath(parent)
     signatures = []
+    portable = []
     for path in files:
         info = os.stat(path)
-        signatures.append((os.path.normcase(os.path.realpath(path)),
-                           info.st_size, info.st_mtime_ns))
-    payload = json.dumps(sorted(set(signatures)), ensure_ascii=True)
-    identity = hashlib.sha256(payload.encode("ascii")).hexdigest()
-    parent = Path(root)
+        actual = os.path.normcase(os.path.realpath(path))
+        signature = (info.st_size, info.st_mtime_ns)
+        signatures.append((actual, *signature))
+        try:
+            relative = os.path.relpath(actual, output_base)
+        except ValueError:
+            relative = actual
+        portable.append((relative, *signature))
+
+    def digest(items):
+        payload = json.dumps(sorted(set(items)), ensure_ascii=True)
+        return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+    identity = digest(portable)
+    identities = {identity, digest(signatures)}
     if create:
         parent.mkdir(parents=True, exist_ok=True)
     if not parent.is_dir():
         return root
     marker = ".source-set"
     for folder in parent.iterdir():
-        if not re.fullmatch(r"第[一二三四五六七八九十0-9]+套", folder.name):
+        if not folder.is_dir() or folder.is_symlink():
             continue
         try:
-            if (folder / marker).read_text(encoding="ascii").strip() == identity:
+            if (folder / marker).read_text(encoding="ascii").strip() in identities:
                 return str(folder)
         except (OSError, UnicodeError):
             continue
     if not create:
         return root
+    folders = sorted({os.path.dirname(os.path.abspath(path)) for path in files},
+                     key=os.path.normcase)
+    try:
+        common = os.path.commonpath(folders)
+    except ValueError:
+        common = ""
+    label = Path(common).name or Path(folders[0]).name or Path(files[0]).stem
     number = 1
     while True:
-        label = "一二三四五六七八九十"[number - 1] if number <= 10 else str(number)
-        folder = parent / f"第{label}套"
+        folder = parent / (label if number == 1 else f"{label}_{number}")
         try:
             folder.mkdir()
         except FileExistsError:
