@@ -1,5 +1,46 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-06 1.6.4
+
+- 分段任务栏末尾提供「开始任务／暂停任务」。批量暂停和单条暂停分别控制队列和当前任务。主镜头或 1–4 快捷键只更新当前预览、时间轴及新建任务。修改已有任务的主镜头用任务表右键菜单。
+- 点「切换套」先保存本套，再恢复选中套的任务、主镜头及扫描状态。原套任务在后台按原素材和输出目录继续，新套可先准备，等原套结束再手动开始。运行中的队列保留在当前进程，重启后可从各套任务快照恢复列表，再手动开始。
+- 各套的快照位于输出根下的 `<素材套>/_记录/任务快照.json`。备份时复制各套的 `_记录` 和程序的 `config`。恢复时将快照、素材和输出放回可解析的路径。同卷路径基于快照位置，跨卷需保留卷和卷内路径。批量取名历史与最近素材套保存在 `config/settings.json`。
+- 构建使用下方 Windows x64 环境及锁定清单。在仓库根目录运行 `python -B -m PyInstaller --clean --distpath build/github-release-v1.6.4/dist --workpath build/github-release-v1.6.4/work sentinel.spec`。从各自产物目录运行 EXE 的 `--selftest`，在 `logs/selftest.txt` 检查版本和结果。GitHub 更新器识别 `v1.6.4` 下的 `SentinelSegmentFrames-1.6.4.exe`。
+- 两种产物自检通过，单文件独立开窗通过。单文件为 214409458 字节，SHA256 为 `bd4ab3031897fc0cf45933bbe0253dd40bf36759ea1f712c7fc69e1ae3919b21`。本机 1.6.4 产物放在独立构建目录，正在使用的 1.6.3 仍位于固定 `dist` 路径。
+- 复核任务交互可运行 `python -B -m unittest tests.test_task_guard tests.test_job_progress_ui tests.test_track_switch`。复核合并和网络更新可运行 `python -B -m unittest tests.test_join tests.test_updater`。
+
+## 2026-12-06 后台运行时可编辑其他任务
+
+- 单条任务处理时，其他尚未交给后台的任务仍可删除、改名、改时间段和主镜头。可删除尚未开始的队列项，清空列表会保留已交给后台处理的任务。
+- 整批交给后台的任务保留到本批结束。若要编辑待处理任务，可在单条处理过程中通过任务行分别加入队列。可用 `python -B -m unittest tests.test_job_progress_ui.JobProgressUiTest.test_delete_other_rows_keeps_running_progress_and_retry_queue` 复核。
+- 本次只修改源码。当前本地 EXE 仍为上次构建的 1.6.3，尚未包含本节改动。GitHub 同步暂停。
+
+## 2026-12-06 本地打包 1.6.3
+
+- 本地使用固定路径 `dist/哨兵分段抽帧_单文件.exe` 或 `dist/哨兵分段抽帧/哨兵分段抽帧.exe`。新版随包包含下方主镜头隔离、移除统计栏和重试清理旧输出三项变更。
+- 使用下方锁定的 Windows x64 环境和 `sentinel.spec` 构建。两个 EXE 均通过 `--selftest`，单文件可从只含自身的目录独立启动。单文件 SHA256 为 `f5103d729c7fd87432f6fe8b0f32b922a2da2efd2a6dac87a4313c7f252dfe55`。
+- 用户配置、任务快照及处理结果仍在原位置。上一版 EXE 和目录版运行依赖保存在 `build/local-release-v1.6.3/previous-dist`。1.6.3 为本地构建。
+
+## 2026-12-06 单条任务重试前清理旧输出
+
+- 点任务表的「重试」，待该任务开始前把其旧输出和记录移入回收站，再开始新输出。无法移入回收站时会提示并保留任务供重试。本次只修改源码。
+- 用 `python -B -m unittest tests.test_task_guard.TaskGuardTest.test_retry_cleans_only_its_outputs_before_starting tests.test_task_guard.TaskGuardTest.test_retry_waits_until_background_job_finishes` 可复核。
+
+## 2026-12-06 移除主镜头下方的统计栏
+
+- 主镜头与任务操作按钮之间已经移除整块分段统计和提示文字。时间轴继续显示任务段，分段计算与输出不变。只改源码，尚未替换本地 EXE。
+
+## 2026-12-06 分离当前主镜头与已有任务
+
+- 下拉框用于时间轴和新建任务。选中「自动」时以当前预览进行标段。1–4 同时切换预览和当前主镜头，双击轨道和 Ctrl+Tab 只切预览。
+- 选中已建任务只高亮对应段。需要修改已有任务时，使用任务表右键菜单的「主镜头设为」。已跑任务按自身保存的设置重试。
+- 本次只改源码，正在使用的程序和发行文件保持原样。用 `python -B -m unittest tests.test_track_switch.MasterFollowTest tests.test_jobs_sync.JobsSyncTest.test_task_badges_and_selected_row_are_independent_of_master_combo` 可复核。
+
+## 2026-12-06 后台处理时联动主镜头显示
+
+- 后台运行分段、合并等任务时，数字键 1–4 同步更新预览、主镜头下拉框和轨道标记，运行中的任务仍按启动参数执行。
+- 当前改动只在源码，正在使用的程序和 `dist` 发行文件保持原样。用 `python -B -m unittest tests.test_track_switch.MasterFollowTest.test_digits_update_master_even_when_preview_starts_a_scan` 可复核。
+
 ## 2026-12-06 无选中任务时跟随主镜头 1.6.2
 
 - 按 1–4 同时切换预览和主镜头。未选任务时更新下拉框及轨道标记，选中任务时还会保存该行主镜头。用 `python -B -m unittest tests.test_track_switch.MasterFollowTest.test_digits_update_master_even_when_preview_starts_a_scan` 可复核。

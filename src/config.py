@@ -70,6 +70,8 @@ class Settings:
     last_output_dir: str = ""
     task_sheet_path: str = ""             # 已记住的拍摄表文件；文件失效时重新选择
     task_sheet_pinned: bool = False       # 固定拍摄表路径后不能取消
+    batch_name_history: dict[str, list[str]] = field(default_factory=dict)
+    source_set_history: list[str] = field(default_factory=list)
     ui_split: str = ""                   # 四处分栏的尺寸 JSON：下次启动照原样恢复
 
 

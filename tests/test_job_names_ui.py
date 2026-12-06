@@ -22,8 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QPoint, Qt                    # noqa: E402
-from PyQt6.QtWidgets import (QApplication, QDialog, QDialogButtonBox,  # noqa: E402
-                             QHeaderView, QMenu)
+from PyQt6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox,  # noqa: E402
+                             QHeaderView, QLabel, QMenu, QMessageBox)
 
 from src.clock import ClockAnchor                      # noqa: E402
 from src.config import load_settings                   # noqa: E402
@@ -89,13 +89,51 @@ class JobNamesTest(unittest.TestCase):
     def test_delete_keeps_other_numbers(self):
         """删中间一条：剩下的号不动，新增拿 max+1，免得名称对错任务。"""
         self.w.tbl_jobs.selectRow(1)
-        self.w.del_job()
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            self.w.del_job()
         self.assertEqual([j["no"] for j in self.w._jobs], [1, 3])
         self.w._push_job("00:00:50-00:00:58", master="")
         self.assertEqual([j["no"] for j in self.w._jobs], [1, 3, 4])
         self.assertEqual(self.w.tbl_jobs.item(2, 0).text(), "04")
 
     # ---------------------------------------------------------------- 命名入口
+    def test_batch_name_order_presets_and_manual_history(self):
+        w = self.w
+        w._jobs[0]["name"] = "徘徊_阴天_地上停车场"
+        w._refresh_jobs()
+        w.tbl_jobs.selectRow(0)
+
+        def fill(dialog):
+            site, weather, action = dialog.findChildren(QComboBox)[:3]
+            self.assertEqual((site.currentText(), weather.currentText()),
+                             ("地上停车场", "阴天"))
+            self.assertGreaterEqual(action.findText("扎轮胎放气"), 0)
+            action.setEditText("自定义动作")
+            site.setEditText("厂区")
+            weather.setEditText("薄雾")
+            self.assertIn("自定义动作_厂区_薄雾",
+                          [label.text() for label in dialog.findChildren(QLabel)])
+            return QDialog.DialogCode.Accepted
+
+        with mock.patch.object(QDialog, "exec", new=fill):
+            w.pick_structured_task_names()
+        self.assertEqual(w._jobs[0]["name"], "自定义动作_厂区_薄雾")
+        self.assertEqual(load_settings().batch_name_history,
+                         {"action": ["自定义动作"], "site": ["厂区"], "weather": ["薄雾"]})
+        w._jobs[1]["name"] = ""
+        w._refresh_jobs()
+        w.tbl_jobs.selectRow(1)
+
+        def reopen(dialog):
+            site, weather, action = dialog.findChildren(QComboBox)[:3]
+            self.assertEqual((site.currentText(), weather.currentText()), ("厂区", "薄雾"))
+            self.assertGreaterEqual(action.findText("自定义动作"), 0)
+            return QDialog.DialogCode.Rejected
+
+        with mock.patch.object(QDialog, "exec", new=reopen):
+            w.pick_structured_task_names()
+        self.assertEqual(w._jobs[1]["name"], "")
+
     def test_name_and_time_columns_are_inline_editable(self):
         """名称、时间段双击后直接在单元格编辑，其余列只读。"""
         w = self.w

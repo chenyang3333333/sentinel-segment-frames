@@ -169,15 +169,16 @@ class MasterFollowTest(unittest.TestCase):
         self.assertEqual(self.w.tbl_jobs.item(0, 3).text(), "左")
         self.assertEqual(self.w.cmb_master.currentData(), self.left)
 
-    def test_new_job_uses_current_preview_track(self):
-        """已有任务横轴不动；随后新建的任务使用当前预览轨道。"""
+    def test_new_job_uses_master_combo_or_preview_when_automatic(self):
         self.w.cur_path = self.right
         self.w.cmb_master.setCurrentIndex(self.w.cmb_master.findData(self.left))
 
-        ok = self.w._push_job("18:03:30-18:03:40")
-
-        self.assertTrue(ok)
+        self.assertTrue(self.w._push_job("18:03:30-18:03:40"))
+        self.assertEqual(self.w._jobs[-1]["master"], self.left)
+        self.w.cmb_master.setCurrentIndex(0)
+        self.assertTrue(self.w._push_job("18:03:40-18:03:50"))
         self.assertEqual(self.w._jobs[-1]["master"], self.right)
+        self.assertEqual(self.w.cmb_master.currentData(), "")
 
     def test_digits_update_master_even_when_preview_starts_a_scan(self):
         w = self.w
@@ -203,25 +204,29 @@ class MasterFollowTest(unittest.TestCase):
         with mock.patch.object(w._scan_pool, "start"), \
                 mock.patch.object(w, "_load_clock"), mock.patch.object(w, "_prefetch_siblings"), \
                 mock.patch.object(w.vplayer, "open"), mock.patch.object(w, "_hint_quality"):
-            for has_task in (False, True):
+            for has_task, processing in ((False, False), (True, False), (True, True)):
                 if has_task:
                     w._jobs = [{"ranges": "00:00:10-00:00:20", "master": self.left, "no": 1}]
+                    w._task_results[0] = "completed"
                     w._refresh_jobs()
                     w.tbl_jobs.selectRow(0)
                 w._rescan_inflight.clear()
-                for digit, path in ((3, self.right), (4, rear), (1, front), (2, self.left)):
-                    with self.subTest(has_task=has_task, digit=digit):
-                        event = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_0 + digit,
-                                          Qt.KeyboardModifier.NoModifier)
-                        self.assertTrue(w.eventFilter(w, event))
-                        self.assertIn(path, w._rescan_inflight)
-                        self.assertEqual(w.cur_path, path)
-                        self.assertEqual(w.cmb_master.currentData(), path)
-                        self.assertEqual([t.key for t in w.timeline.tracks if t.master], [path])
-                        if has_task:
-                            self.assertEqual(w._jobs[0]["master"], path)
-                        else:
-                            self.assertEqual(w._jobs, [])
+                with mock.patch.object(w, "worker", object() if processing else None):
+                    for digit, path in ((3, self.right), (4, rear), (1, front), (2, self.left)):
+                        with self.subTest(has_task=has_task, processing=processing, digit=digit):
+                            event = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_0 + digit,
+                                              Qt.KeyboardModifier.NoModifier)
+                            self.assertTrue(w.eventFilter(w, event))
+                            self.assertIn(path, w._rescan_inflight)
+                            self.assertEqual(w.cur_path, path)
+                            self.assertEqual(w.cmb_master.currentData(), path)
+                            self.assertEqual([t.key for t in w.timeline.tracks if t.master], [path])
+                            if has_task:
+                                self.assertEqual(w._jobs[0]["master"], self.left)
+                                self.assertEqual(w.tbl_jobs.item(0, 5).text(), "100%")
+                                self.assertEqual(w.tbl_jobs.cellWidget(0, 6).text(), "重试")
+                            else:
+                                self.assertEqual(w._jobs, [])
 
 
 class TrackClockMapTest(unittest.TestCase):

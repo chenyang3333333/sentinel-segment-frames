@@ -38,8 +38,9 @@ def _snapshot_paths(data: dict, convert) -> dict:
     result = dict(data)
     if isinstance(data.get("files"), list):
         result["files"] = [convert(path) for path in data["files"]]
-    if "active_file" in data:
-        result["active_file"] = convert(data["active_file"])
+    for key in ("active_file", "master_file"):
+        if key in data:
+            result[key] = convert(data[key])
     if isinstance(data.get("jobs"), list):
         jobs = []
         for job in data["jobs"]:

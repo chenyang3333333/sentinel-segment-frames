@@ -1,11 +1,13 @@
 """分段、抽帧、合并和待调整复验同一时间只允许运行一个。"""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -14,7 +16,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication, QMessageBox        # noqa: E402
 
 from src.config import Settings                            # noqa: E402
+from src.paths import source_set_dir                        # noqa: E402
+from src.task_outputs import task_output_ref                # noqa: E402
 from src.ui.main_window import MainWindow                   # noqa: E402
+from src.clock import ClockAnchor                          # noqa: E402
+from src.session_backup import load_session_snapshot, save_session_snapshot  # noqa: E402
+from src.worker import JobWorker                            # noqa: E402
 
 
 class TaskGuardTest(unittest.TestCase):
@@ -67,6 +74,75 @@ class TaskGuardTest(unittest.TestCase):
             self.assertFalse(w._confirm_remove_jobs([0], "测试删除"))
         trash.assert_called_once_with(str(output))
         self.assertEqual(len(w._jobs), 1)
+
+    def test_retry_cleans_only_its_outputs_before_starting(self):
+        w = self.w
+        base = Path(self.tmp)
+        source = base / "素材" / "前.mp4"
+        source.parent.mkdir()
+        source.touch()
+        w.files = [str(source)]
+        output = base / "输出"
+        w.ed_out.setText(str(output))
+        root = Path(source_set_dir(str(output), w.files, create=True))
+        jobs = [{"no": i, "name": name, "ranges": "00:00:01-00:00:02", "master": str(source)}
+                for i, name in enumerate(("旧任务名", "其他任务"), 1)]
+        outputs = []
+        for job in jobs:
+            _, name, identity = task_output_ref(str(root), w.files, job, job["no"])
+            video = root / "前" / "前置主镜头" / f"{name}.mp4"
+            video.parent.mkdir(parents=True, exist_ok=True)
+            video.touch()
+            record = root / "_记录" / "前置主镜头" / name
+            record.mkdir(parents=True)
+            (record / "manifest.json").write_text(json.dumps({
+                "params": {"task_identity": identity},
+                "segments": [{"rel_path": str(video.relative_to(root))}],
+            }), encoding="utf-8")
+            outputs.append((video, record))
+        jobs[0]["output_refs"] = [task_output_ref(str(root), w.files, jobs[0], 1)]
+        jobs[0]["name"] = "新任务名"
+        w._jobs = jobs
+        w._task_results[0] = "completed"
+        w._refresh_jobs()
+        moved = []
+        fail = True
+
+        def trash(path):
+            moved.append(Path(path))
+            return not fail, path
+
+        def build_worker(*args, **kwargs):
+            self.assertEqual(moved, list(outputs[0]))
+            self.assertEqual([job["name"] for job in kwargs["jobs"]], ["新任务名"])
+            return mock.Mock()
+
+        with mock.patch("src.ui.main_window.QFile.moveToTrash", side_effect=trash), \
+                mock.patch("src.ui.main_window.JobWorker", side_effect=build_worker) as worker, \
+                mock.patch.object(QMessageBox, "warning") as warning:
+            w.tbl_jobs.cellWidget(0, 6).click()
+            warning.assert_called_once()
+            worker.assert_not_called()
+            self.assertEqual(moved, [outputs[0][0]])
+
+            fail = False
+            moved.clear()
+            w.tbl_jobs.cellWidget(0, 6).click()
+            worker.assert_called_once()
+        self.assertEqual(len(w._jobs), 2)
+        self.assertTrue(all(path.exists() for path in outputs[1]))
+
+    def test_retry_waits_until_background_job_finishes(self):
+        w = self.w
+        w._jobs = [{"no": 1}, {"no": 2}]
+        w._task_results[1] = "failed"
+        w._join_task = object()
+        with mock.patch.object(w, "_start_task") as start:
+            w.start_job_one(1)
+            start.assert_not_called()
+            w._join_task = None
+            self.w._continue_work_queue()
+            start.assert_called_once_with("both", only_row=1, replace_previous=True)
 
     def test_delete_selected_and_clear_confirm_output_removal(self):
         from pathlib import Path
@@ -152,14 +228,14 @@ class TaskGuardTest(unittest.TestCase):
         w = self.w
         w._merge_tasks = [{"folder": self.tmp}]
         w.ed_merge_root.setText(self.tmp)
-        self.assertEqual(w.cmb_merge_mode.count(), 2)
+        self.assertEqual(w.cmb_merge_mode.count(), 3)
         self.assertEqual(w.cmb_merge_mode.currentIndex(), -1)
         self.assertFalse(w.btn_join.isEnabled())
         with mock.patch.object(w, "_run_next_merge") as run:
             w.start_merge_all()
             w.start_merge_one(self.tmp)
             run.assert_not_called()
-        for index in range(2):
+        for index in range(3):
             w.cmb_merge_mode.setCurrentIndex(index)
             self.assertTrue(w.btn_join.isEnabled())
         w.cmb_merge_mode.setCurrentIndex(-1)
@@ -176,8 +252,8 @@ class TaskGuardTest(unittest.TestCase):
         self.assertTrue(self.w.save_current_tasks())
         self.w.clear_queue()
         self.w._jobs = []
-        with mock.patch("src.ui.main_window.QFileDialog.getExistingDirectory",
-                        return_value=os.path.join(self.tmp, "第一套")), \
+        batch = source_set_dir(self.tmp, [source])
+        with mock.patch.object(self.w, "_pick_source_set_folder", return_value=batch), \
                 mock.patch.object(self.w, "_start_probe"), \
                 mock.patch.object(self.w, "_prefetch_siblings"), \
                 mock.patch.object(self.w, "_start_task") as start:
@@ -185,7 +261,122 @@ class TaskGuardTest(unittest.TestCase):
         start.assert_not_called()
         self.assertEqual(self.w.files, [source])
         self.assertEqual(self.w._jobs[0]["name"], "靠近")
-        self.assertIn("第一套", self.w.lbl_source_set.text())
+        self.assertIn(os.path.basename(batch), self.w.lbl_source_set.text())
+
+    def test_switch_during_processing_keeps_run_and_new_set_separate(self):
+        w = self.w
+        base = Path(self.tmp)
+        out = base / "输出"
+        left, right = [base / name / "前_merged.mp4" for name in ("041", "042")]
+        for source in (left, right):
+            source.parent.mkdir()
+            source.touch()
+        roots = [source_set_dir(str(out), [str(path)], create=True) for path in (left, right)]
+        w.files = [str(left)]
+        w.ed_out.setText(str(out))
+        w._last_batch = roots[0]
+        w._active_paths = [str(left)]
+        w._jobs = [{"no": 1, "name": "旧套正在处理", "master": str(left),
+                    "ranges": "00:00:01-00:00:02"},
+                   {"no": 2, "name": "旧套排队", "master": str(left),
+                    "ranges": "00:00:03-00:00:04"}]
+        active_jobs = w._jobs
+        w.worker = mock.Mock(cancelled=False)
+        w._task_progress_active = True
+        w._task_run_rows = [0]
+        w._queue_rows = [0, 1]
+        w._pending_job_rows.append(1)
+        w._batch_run_active = True
+        w._current_task_index = 0
+        queued = {"no": 1, "name": "新套准备", "master": str(right), "ranges": "00:00:04-00:00:06"}
+        anchor = ClockAnchor(ok=True, offset=100.0, scanned=True)
+        self.assertTrue(save_session_snapshot([queued], {}, [str(right)], batch_dir=roots[1],
+                                             context={"scan_records": {str(right): {
+                                                 "anchor": anchor.to_dict(), "clock_done": True}}})[0])
+        with mock.patch.object(w, "_start_probe"), mock.patch.object(w, "_prefetch_siblings"), \
+                mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                mock.patch.object(QMessageBox, "warning") as warn:
+            w._switch_source_set(roots[1], str(out))
+            warn.assert_not_called()
+        self.assertEqual(w.files, [str(right)])
+        self.assertEqual(w._jobs[0]["name"], "新套准备")
+        self.assertIs(w._processing_jobs(), active_jobs)
+        self.assertEqual(w._last_batch, roots[0])
+        self.assertIn("后台处理中：041", w.lbl_source_set.text())
+        self.assertTrue(w._track_data[str(right)]["clock_done"])
+        self.assertEqual(load_session_snapshot(batch_dir=roots[0])["jobs"][0]["name"], "旧套正在处理")
+        w._set_task_progress(0, 60)
+        self.assertEqual(w.tbl_jobs.item(0, 5).text(), "待核对")
+        self.assertIn("旧套正在处理", w.progress.toolTip())
+        w.start_job_one(0)
+        self.assertEqual(list(w._pending_job_rows), [1])
+        w._on_task_finished(0, "completed")
+        with mock.patch.object(w, "refresh_frame_jobs"):
+            w._on_finished(True, "测试完成")
+        self.assertIs(w._processing_jobs(), active_jobs)
+        with mock.patch("src.ui.main_window.JobWorker") as next_worker:
+            w._continue_work_queue()
+        args, options = next_worker.call_args
+        self.assertEqual((args[0], args[2]), ([str(left)], roots[0]))
+        self.assertEqual(options["jobs"][0]["name"], "旧套排队")
+        self.assertEqual(w._jobs[0]["name"], "新套准备")
+        self.assertFalse(w._pending_job_rows)
+        w._on_task_finished(0, "completed")
+        with mock.patch.object(w, "refresh_frame_jobs"):
+            w._on_finished(True, "测试完成")
+        self.assertEqual(w._jobs[0]["name"], "新套准备")
+        self.assertIsNone(w._jobs_running_in_other_set)
+        self.assertEqual(w.tbl_jobs.item(0, 5).text(), "未开始")
+
+    def test_batch_button_resumes_same_worker_without_starting_again(self):
+        w = self.w
+        worker = JobWorker([], Settings(), self.tmp)
+        w._jobs = [{"no": 1}, {"no": 2}]
+        w.worker = worker
+        w._task_progress_active = True
+        w._task_run_rows = [0]
+        w._current_task_index = 0
+        w._batch_run_active = True
+        w._pending_job_rows.append(1)
+        w._refresh_jobs()
+        button = w.btn_start_unstarted
+        self.assertEqual(button.text(), "暂停任务")
+        row = w.tbl_jobs.cellWidget(0, 6)
+        with mock.patch.object(w, "start_unstarted_jobs") as start:
+            row.click()
+            self.assertEqual(row.text(), "开始")
+            self.assertEqual(button.text(), "暂停任务")
+            button.click()
+            self.assertEqual(button.text(), "开始任务")
+            self.assertFalse(worker._pause.is_set())
+            row.click()
+            self.assertEqual(button.text(), "开始任务")
+            self.assertTrue(worker._pause.is_set())
+            self.assertTrue(w._batch_run_paused)
+            start.assert_not_called()
+        self.assertIs(w.worker, worker)
+        self.assertEqual(list(w._pending_job_rows), [1])
+        w.worker = None
+        w._task_progress_active = False
+        with mock.patch.object(w, "_start_task") as launch:
+            w._continue_work_queue()
+            launch.assert_not_called()
+            button.click()
+            launch.assert_called_once_with("both", only_row=1)
+
+    def test_paused_batch_can_manually_start_a_queued_row(self):
+        w = self.w
+        w._jobs = [{"no": 1}, {"no": 2}]
+        w._batch_run_active = w._batch_run_paused = True
+        w._pending_job_rows.extend([0, 1])
+        w._refresh_jobs()
+        self.assertEqual(w.tbl_jobs.item(1, 5).text(), "排队")
+        self.assertEqual(w.tbl_jobs.cellWidget(1, 6).text(), "开始")
+        with mock.patch.object(w, "_start_task") as start:
+            w.tbl_jobs.cellWidget(1, 6).click()
+            start.assert_called_once_with("both", only_row=1)
+        self.assertEqual(list(w._pending_job_rows), [0])
+        self.assertTrue(w._batch_run_paused)
 
     def test_merge_pause_requires_current_task_then_resumes_queue(self):
         self.w._merge_queue = ["a", "b"]

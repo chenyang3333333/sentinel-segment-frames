@@ -12,11 +12,12 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication              # noqa: E402
+from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from src.clock import ClockAnchor                      # noqa: E402
 from src.paths import config_dir                       # noqa: E402
@@ -95,7 +96,8 @@ class JobsSyncTest(unittest.TestCase):
     def test_delete_from_table_updates_track_at_once(self):
         """从任务栏删一行：不调 replan，轨道段块也得立刻跟着少一段。"""
         self.w.tbl_jobs.selectRow(1)
-        self.w.del_job()
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            self.w.del_job()
         self.assertEqual(len(self.w._jobs), 2)
         self.assertEqual(len(self.w.cur_segments), 2)
         self.assertEqual(self.w._seg_owner, [0, 1])
@@ -103,16 +105,19 @@ class JobsSyncTest(unittest.TestCase):
         self.assertEqual(starts, [0.0, 40.0])
 
     def test_delete_all_leaves_empty_track(self):
-        for _ in range(3):
-            self.w.tbl_jobs.selectRow(0)
-            self.w.del_job()
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            for _ in range(3):
+                self.w.tbl_jobs.selectRow(0)
+                self.w.del_job()
         self.assertEqual(self.w._jobs, [])
         self.assertEqual(self.w.cur_segments, [])
         self.assertEqual(self.w.timeline.segments, [])
         self.assertIsNone(self.w.timeline.sel_segment)
 
     def test_delete_from_track_updates_table_and_selection(self):
-        self.w.timeline.segmentDeleteRequested.emit(1)
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                mock.patch.object(self.w, "_trash_job_outputs", return_value=True):
+            self.w.timeline.segmentDeleteRequested.emit(1)
         self.assertEqual(len(self.w._jobs), 2)
         self.assertEqual(self.w.tbl_jobs.rowCount(), 2)
         self.assertEqual(len(self.w.cur_segments), 2)
@@ -130,7 +135,7 @@ class JobsSyncTest(unittest.TestCase):
         self.w.timeline.segmentClicked.emit(1)
         self.assertEqual(self.w.tbl_jobs.currentRow(), 1)
 
-    def test_task_badges_follow_each_task_master_and_row_selects_it(self):
+    def test_task_badges_and_selected_row_are_independent_of_master_combo(self):
         base = r"E:\哨兵"
         files = [os.path.join(base, f"008{c}.mp4") for c in ("前", "左", "右", "后")]
         self.w.files = files
@@ -145,9 +150,16 @@ class JobsSyncTest(unittest.TestCase):
         self.assertEqual(
             self.w._task_badges_for(files[0], 2, files[0]), ["", "02"])
         self.w._refresh_jobs()
+        self.w.cmb_master.setCurrentIndex(self.w.cmb_master.findData(files[1]))
         self.w.tbl_jobs.selectRow(0)
-        self.w._on_job_selected()
-        self.assertEqual(self.w.cmb_master.currentData(), files[3])
+        self.assertEqual(self.w.cmb_master.currentData(), files[1])
+        self.w.cmb_master.setCurrentIndex(self.w.cmb_master.findData(files[2]))
+        self.assertEqual([job["master"] for job in self.w._jobs], [files[3], files[0]])
+        self.w.tbl_jobs.selectRow(1)
+        self.assertEqual(self.w.cmb_master.currentData(), files[2])
+        self.w.cmb_master.setCurrentIndex(0)
+        self.w.cur_path = files[1]
+        self.assertEqual(self.w._timeline_master_path(files), files[1])
 
     def test_drift_standard_does_not_override_task_master_choice(self):
         base = r"E:\哨兵"

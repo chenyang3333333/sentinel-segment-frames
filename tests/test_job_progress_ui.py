@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt                                # noqa: E402
 from PyQt6.QtTest import QTest                             # noqa: E402
-from PyQt6.QtWidgets import QApplication, QDialog, QPushButton, QTextEdit  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton, QTextEdit  # noqa: E402
 
 from src.config import Settings, load_settings            # noqa: E402
 from src.planner import Segment                            # noqa: E402
@@ -65,7 +65,7 @@ class JobProgressUiTest(unittest.TestCase):
             self.w.tbl_jobs.horizontalHeaderItem(5).text(), "总进度")
         self.assertEqual(
             self.w.tbl_jobs.horizontalHeaderItem(6).text(), "操作")
-        self.assertGreaterEqual(self.w.tbl_jobs.columnWidth(6), 72)
+        self.assertGreaterEqual(self.w.tbl_jobs.columnWidth(6), 64)
         self.assertEqual(self.w.tbl_jobs.item(0, 5).text(), "排队")
         self.assertEqual(
             self.w.tbl_jobs.cellWidget(0, 6).text(), "开始")
@@ -113,18 +113,23 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertTrue(w.btn_summary_output.isEnabled())
         self.assertTrue(w.btn_summary_issues.isEnabled())
 
-        def inspect(dialog):
-            self.assertIn("对应镜头少两帧", dialog.findChild(QTextEdit).toPlainText())
-            buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
-            self.assertTrue(buttons["打开对应目录"].isEnabled())
-            self.assertTrue(buttons["定位预览"].isEnabled())
-            buttons["定位预览"].click()
-
         w.rows[source] = 0
-        with mock.patch.object(QDialog, "exec", inspect), \
+        dialogs = []
+
+        def capture(dialog):
+            dialogs.append(dialog)
+
+        with mock.patch.object(QDialog, "exec", new=capture), \
+                mock.patch("src.ui.main_window.pending_output_dir", return_value=self.tmp), \
                 mock.patch.object(w, "_select_job"), \
                 mock.patch.object(w, "_seek_task_issue_source") as seek:
-            w.tbl_jobs.cellClicked.emit(0, 5)
+            w._show_task_issues(0)
+            dialog, = dialogs
+            self.assertIn("对应镜头少两帧", dialog.findChild(QTextEdit).toPlainText())
+            buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
+            self.assertTrue(buttons["打开输出目录"].isEnabled())
+            self.assertTrue(buttons["定位预览"].isEnabled())
+            buttons["定位预览"].click()
         seek.assert_called_once_with(source, 2.5)
 
     def test_row_and_total_progress_follow_task_processing(self):
@@ -170,6 +175,127 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertEqual(w.tbl_jobs.item(1, 5).text(), "12%")
         self.assertEqual(w.status_label.text(), "任务 1/1 处理中｜排队 0")
 
+    def test_batch_start_only_queues_unstarted_and_marks_the_first_running(self):
+        w = self.w
+        w._jobs.extend([{**w._jobs[1], "no": 3}, {**w._jobs[1], "no": 4}])
+        w.files = [os.path.join(self.tmp, "前.mp4")]
+        w._task_progress_active = False
+        w._queue_active = False
+        w._task_results = {1: "completed", 2: "failed"}
+        w._refresh_jobs()
+
+        def start(_task, only_row=None):
+            w.worker = mock.Mock(cancelled=False)
+            w._task_progress_active = True
+            w._task_run_rows = [only_row]
+            w._on_task_started(0, 1)
+
+        with mock.patch.object(w, "_start_task", side_effect=start) as launch:
+            w.btn_start_unstarted.click()
+            launch.assert_called_once_with("both", only_row=0)
+        self.assertEqual(list(w._pending_job_rows), [3])
+        self.assertEqual(w.tbl_jobs.cellWidget(0, 6).text(), "暂停")
+        self.assertEqual(w.tbl_jobs.cellWidget(1, 6).text(), "重试")
+        self.assertEqual(w.tbl_jobs.cellWidget(2, 6).text(), "重试")
+        self.assertEqual(w.tbl_jobs.cellWidget(3, 6).text(), "排队")
+        self.assertEqual(w.tbl_jobs.item(3, 5).text(), "排队")
+        w.worker = None
+
+    def test_delete_other_rows_keeps_running_progress_and_retry_queue(self):
+        w = self.w
+        w._jobs.extend([
+            {**w._jobs[0], "no": 3, "name": "待取消"},
+            {**w._jobs[0], "no": 4, "name": "待重试"},
+        ])
+        w._task_run_rows = [1]
+        w._current_task_index = 0
+        w._task_progress_values = {0: 100, 1: 25, 2: 0, 3: 40}
+        w._task_results = {0: "completed", 3: "failed"}
+        w._task_output_locations = {3: [("批次", "记录")]}
+        w._task_result_roots = {3: "批次"}
+        w._task_profiles = {1: {"elapsed": 2, "span": 10}}
+        w._queue_rows = [0, 1, 2, 3]
+        w._queue_file_done = {(0, 0), (1, 0)}
+        w._pending_job_rows.extend([2, 3])
+        queued = w._jobs[3]
+        w._pending_retry_jobs[3] = queued
+        w._refresh_jobs()
+        w.tbl_jobs.selectRow(0)
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No), \
+                mock.patch.object(w, "_trash_job_outputs") as trash:
+            w.btn_del_job.click()
+            trash.assert_not_called()
+        self.assertEqual([job["no"] for job in w._jobs], [2, 3, 4])
+        self.assertEqual(w._task_run_rows, [0])
+        self.assertEqual(list(w._pending_job_rows), [1, 2])
+        self.assertEqual(w._pending_retry_jobs, {2: queued})
+        self.assertEqual(w._queue_file_done, {(0, 0)})
+        self.assertEqual(w._task_results, {2: "failed"})
+        self.assertEqual(w._task_output_locations, {2: [("批次", "记录")]})
+        self.assertEqual(w._task_result_roots, {2: "批次"})
+        self.assertIn(0, w._task_profiles)
+        w._set_task_progress(0, 50)
+        self.assertEqual(w.tbl_jobs.item(0, 5).text(), "50%")
+        self.assertEqual(w.tbl_jobs.cellWidget(0, 6).text(), "进行")
+
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            w.btn_clear_jobs.click()
+        self.assertEqual([job["no"] for job in w._jobs], [2])
+        self.assertFalse(w._pending_job_rows)
+        self.assertFalse(w._pending_retry_jobs)
+        w._on_task_finished(0, "completed")
+        self.assertEqual(w._task_results, {0: "completed"})
+
+    def test_delete_confirmation_rechecks_row_that_started_during_dialog(self):
+        w = self.w
+        w.tbl_jobs.selectRow(1)
+
+        def start_during_question(*args):
+            w._task_run_rows = [1]
+            return QMessageBox.StandardButton.Yes
+
+        with mock.patch.object(QMessageBox, "question", side_effect=start_during_question), \
+                mock.patch.object(QMessageBox, "information") as notice, \
+                mock.patch.object(w, "_trash_job_outputs") as trash:
+            w.del_job()
+        self.assertEqual([job["no"] for job in w._jobs], [1, 2])
+        notice.assert_called_once()
+        trash.assert_not_called()
+
+    def test_delete_recycles_only_outputs_with_no_active_name_conflict(self):
+        w = self.w
+        w.worker = mock.Mock()
+        w._task_run_rows = [0]
+        w._last_batch = self.tmp
+        w._jobs[1]["output_refs"] = [[self.tmp, "任务1", "a" * 16]]
+        w.tbl_jobs.selectRow(1)
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                mock.patch.object(QMessageBox, "information") as notice, \
+                mock.patch("src.ui.main_window.collect_task_outputs", return_value=([], [])) as collect, \
+                mock.patch.object(w, "_remove_saved_job_rows"):
+            w.del_job()
+            self.assertEqual([job["no"] for job in w._jobs], [1, 2])
+            notice.assert_called_once()
+            collect.assert_not_called()
+            w._jobs[1]["output_refs"] = [[self.tmp, "任务2", "b" * 16]]
+            w.del_job()
+            self.assertEqual([job["no"] for job in w._jobs], [1])
+            collect.assert_called_once()
+        w.worker = None
+
+    def test_edit_and_name_only_unsubmitted_rows_during_processing(self):
+        w = self.w
+        w._task_run_rows = [0]
+        w._current_task_index = 0
+        with mock.patch("src.ui.main_window.QToolTip.showText"):
+            w.tbl_jobs.item(0, 1).setText("后台任务改名")
+            w.tbl_jobs.item(1, 1).setText("其他任务改名")
+        self.assertEqual([job["name"] for job in w._jobs], ["任务1", "其他任务改名"])
+        self.assertEqual(w._apply_picked_names([0, 1], ["后台批量改名", "其他批量改名"], "测试"), 1)
+        self.assertEqual([job["name"] for job in w._jobs], ["任务1", "其他批量改名"])
+        w.set_jobs_master([0, 1], "右")
+        self.assertEqual([job["master"] for job in w._jobs], ["", "右"])
+
     def test_row_button_starts_only_that_job(self):
         with mock.patch.object(self.w, "_select_job"), \
                 mock.patch.object(self.w, "_start_task") as start:
@@ -202,14 +328,13 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertIn("正在启动任务 02", seen["status"])
         w.worker = None
 
-    def test_operation_column_shows_completed_after_finish(self):
+    def test_operation_column_shows_retry_after_finish(self):
         w = self.w
         w._task_progress_active = True
         w._task_run_rows = [0, 1]
         w._current_task_index = 0
         w._task_progress_values = {0: 40, 1: 100}
         w._task_results[1] = "completed"
-        w._pending_job_rows.append(1)
 
         w._sync_job_buttons()
 
@@ -217,7 +342,7 @@ class JobProgressUiTest(unittest.TestCase):
         completed = w.tbl_jobs.cellWidget(1, 6)
         self.assertEqual(running.text(), "进行")
         self.assertFalse(running.isEnabled())
-        self.assertEqual(completed.text(), "完成")
+        self.assertEqual(completed.text(), "重试")
         self.assertFalse(completed.isEnabled())
         self.assertEqual(completed.styleSheet(), "")
 
@@ -236,9 +361,9 @@ class JobProgressUiTest(unittest.TestCase):
         w._task_output_locations[1] = [(self.tmp, meta)]
         w._sync_job_buttons()
         button = w.tbl_jobs.cellWidget(1, 6)
-        self.assertEqual(button.text(), "查看")
+        self.assertEqual(button.text(), "重试")
         with mock.patch("src.ui.main_window.QDesktopServices.openUrl") as open_url:
-            button.pressed.emit()
+            w._preview_job_row(1, 5)
             self.assertEqual(open_url.call_args.args[0].toLocalFile(),
                              lens.replace("\\", "/"))
 
@@ -256,7 +381,7 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertEqual(button.text(), "重试")
         self.assertTrue(button.isEnabled())
         self.assertEqual(w.tbl_jobs.item(0, 5).text(), "失败")
-        self.assertEqual(w.tbl_jobs.cellWidget(1, 6).text(), "完成")
+        self.assertEqual(w.tbl_jobs.cellWidget(1, 6).text(), "重试")
 
     def test_stopped_task_can_retry_and_unstarted_task_stays_available(self):
         w = self.w

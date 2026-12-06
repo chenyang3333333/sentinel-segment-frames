@@ -1,6 +1,7 @@
 """按内置时间拼接：排序、重叠裁头、音频策略和命令构造。"""
 from __future__ import annotations
 
+import csv
 import os
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from src.probe import probe_media                               # noqa: E402
 from src.joiner import (JoinClip, JoinPlan, build_join_cmd,            # noqa: E402
                         _write_concat_cut_list, _write_concat_list,
                         build_concat_reencode_cmd, build_streamcopy_join_cmd,
-                        plan_join, read_join_gaps, run_join)
+                        plan_join, read_join_gaps, run_join, write_join_report)
 from unittest import mock                                    # noqa: E402
 
 
@@ -36,6 +37,27 @@ class _Anchor:
 
 
 class JoinPlanTest(unittest.TestCase):
+    def test_file_time_order_skips_osd_and_reports_no_clock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            names = ("镜头10.mp4", "镜头2.mp4", "镜头1.mp4")
+            files = [os.path.join(folder, name) for name in names]
+            for path, modified in zip(files, (100, 100, 200)):
+                with open(path, "wb"):
+                    pass
+                os.utime(path, (modified, modified))
+            read = mock.Mock(side_effect=AssertionError("文件时间方式不读画面时码"))
+            result = plan_join(files, probe=lambda path: _info(path, 3), clock=read,
+                               boundaries=read, file_order=True)
+            read.assert_not_called()
+            self.assertEqual([os.path.basename(clip.path) for clip in result.clips],
+                             [names[1], names[0], names[2]])
+            self.assertEqual(result.duration, 9)
+            self.assertEqual(result.gaps, [])
+            report = write_join_report(result, os.path.join(folder, "合并.mp4"))
+            with open(report, newline="", encoding="utf-8-sig") as stream:
+                self.assertTrue(all(not row["画面起点"] and not row["画面终点"]
+                                    for row in csv.DictReader(stream)))
+
     def _plan(self, specs, audio=True, *, direct=False):
         infos = {name: _info(name, dur, audio=audio) for name, dur, _start in specs}
         anchors = {name: _Anchor(start) for name, _dur, start in specs}

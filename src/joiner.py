@@ -1,10 +1,11 @@
-"""按画面内置时间排序并拼接多个视频片段。"""
+"""按画面内置时间或文件时间拼接多个视频片段。"""
 from __future__ import annotations
 
 import csv
 import hashlib
 import math
 import os
+import re
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -43,18 +44,31 @@ class JoinPlan:
     height: int
     fps: float
     with_audio: bool
+    has_osd: bool = True
 
     @property
     def duration(self) -> float:
         return sum(c.usable + c.fill_before for c in self.clips)
 
 
+def _file_order_key(path: str) -> tuple:
+    name = os.path.basename(path).casefold()
+    parts = tuple(int(part) if i % 2 else part
+                  for i, part in enumerate(re.split(r"(\d+)", name)))
+    return os.stat(path).st_mtime_ns, parts, os.path.normcase(path)
+
+
 def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None,
               probe: Callable[[str], MediaInfo] = probe_media,
               clock: Callable | None = None,
               boundaries: Callable | None = None,
-              max_workers: int = 4, *, direct: bool = False) -> JoinPlan:
-    """按画面时间排序，按所选模式紧接或处理接缝。"""
+              max_workers: int = 4, *, direct: bool = False,
+              file_order: bool = False) -> JoinPlan:
+    """按来源排序，按所选方式拼接或处理接缝。"""
+    if not paths:
+        raise RuntimeError("没有可拼接的视频")
+    if file_order:
+        paths = sorted(paths, key=_file_order_key)
     clips: list[JoinClip] = []
     total = max(1, len(paths))
     infos: list[MediaInfo] = []
@@ -66,6 +80,11 @@ def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None
         except Exception as exc:
             raise RuntimeError(f"{_clip_label(path, i, total)} 探测失败：{exc}") from exc
         infos.append(info)
+    if file_order:
+        clips = [JoinClip(info.path, info, 0.0, 0.0, duration=info.duration) for info in infos]
+        base = infos[0]
+        return JoinPlan(clips, [], base.width, base.height, base.fps_float or 25.0,
+                        all(info.has_audio for info in infos), has_osd=False)
     indices = {info.path: i for i, info in enumerate(infos, 1)}
 
     if clock is not None:
@@ -356,7 +375,8 @@ def write_join_report(plan: JoinPlan, out_path: str, *, auto_fill_gaps: bool = F
         for i, c in enumerate(plan.clips, 1):
             w.writerow([
                 i, os.path.basename(c.path),
-                _clock_text(c.start), _clock_text(c.end),
+                _clock_text(c.start) if plan.has_osd else "",
+                _clock_text(c.end) if plan.has_osd else "",
                 f"{c.duration:.3f}", f"{c.gap_before:.3f}",
                 f"{c.trim:.3f}", f"{c.usable:.3f}",
                 f"{offset:.6f}", f"{c.fill_before:.6f}",
@@ -432,14 +452,14 @@ def run_join(paths: list[str], out_path: str,
              settings: Settings | None = None,
              cancel: threading.Event | None = None,
              confirm_gap: Callable[[JoinClip], bool] | None = None,
-             direct: bool = False, auto_fill_gaps: bool = False,
+             direct: bool = False, auto_fill_gaps: bool = False, file_order: bool = False,
              encoder: str | None = None, private_report: bool = False) -> dict:
     output_key = os.path.normcase(os.path.abspath(out_path))
     if any(os.path.normcase(os.path.abspath(p)) == output_key for p in paths):
         raise RuntimeError("输出文件不能覆盖任何一个输入视频，请换一个文件名")
     if os.path.lexists(out_path) or os.path.lexists(join_report_path(out_path)):
         raise RuntimeError(f"已有同名合并结果或记录，请更换输出目录：{out_path}")
-    plan = plan_join(paths, on_progress=on_progress, direct=direct)
+    plan = plan_join(paths, on_progress=on_progress, direct=direct, file_order=file_order)
     for clip in plan.clips:
         if clip.gap_before <= 0:
             continue
