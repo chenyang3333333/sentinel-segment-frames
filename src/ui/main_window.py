@@ -2199,16 +2199,13 @@ class MainWindow(QMainWindow):
         self.btn_join.setObjectName("primary")
         self.btn_perf = QPushButton("性能：自动")
         self.btn_perf.setToolTip(
-            "扫描、代理、合并、分段、抽帧及复验共用后台并发。"
-            "后台 CPU 上限平时 80%，预览、定位或切套时 70%。\n"
-            "自动：CPU≤4 核、内存≤8GB，或素材/输出位于机械盘、移动盘、网络盘时启用低配加速；\n"
-            "强制低配加速：所有机器使用 540p 预览、veryfast 和精简验收；\n"
-            "标准：保持完整预览与输出验收。")
+            "自动：检测 CPU、GPU、素材盘和输出盘，自动选择编码路径、并发和画质参数；\n"
+            "自定义：手动调整编码器、并发、质量、GPU 解码和预览。\n"
+            "自动模式下性能详情只读；点“自定义”后才能修改。")
         self.perf_menu = QMenu(self)
         for mode, title, tip in (
-                ("auto", "自动", "按 CPU、内存和素材/输出磁盘类型自动选择"),
-                ("low", "强制低配加速", "所有机器启用 540p、veryfast、精简验收"),
-                ("standard", "标准", "保持完整预览和输出 OSD 验收")):
+                ("auto", "自动", "检测本机后自动选择，详情只读"),
+                ("standard", "自定义…", "手动调整性能详情")):
             action = QAction(title, self)
             action.setCheckable(True)
             action.setData(mode)
@@ -3798,8 +3795,9 @@ class MainWindow(QMainWindow):
         g.addWidget(self._field("重编码质量"), 3, 0)
         row4 = QHBoxLayout()
         self.sp_crf = QSpinBox()
-        self.sp_crf.setRange(16, 32)
-        self.sp_crf.setValue(20)
+        self.sp_crf.setRange(14, 18)
+        self.sp_crf.setValue(18)
+        self.sp_crf.setToolTip("画质底线内调整：14 更高画质、18 更省空间；不允许再降画质")
         row4.addWidget(self.sp_crf)
         self.cmb_preset = QComboBox()
         for p in ("veryfast", "fast", "medium", "slow"):
@@ -3867,6 +3865,11 @@ class MainWindow(QMainWindow):
 
     def _apply_settings_controls(self) -> None:
         s = self.settings
+        if s.performance_mode == "auto":
+            # 自动档的详情由检测决定；启动时也把保存的旧手动值归到自动基线。
+            s.hardware_encoder = "auto"
+            s.gpu_sessions = 0
+            s.crf = 18
         self.ed_mark_in.setPlaceholderText("起点")
         self.ed_mark_out.setPlaceholderText("终点")
         self.ck_extract.setChecked(s.extract_frames)
@@ -3904,6 +3907,7 @@ class MainWindow(QMainWindow):
         preview_quality = 540 if self._low_spec else s.preview_quality
         self.vplayer.set_quality(preview_quality)
         self._sync_performance_button()
+        self._sync_performance_lock()
         self._restore_splitters(s.ui_split)
         self._schedule_replan()
 
@@ -3923,12 +3927,27 @@ class MainWindow(QMainWindow):
 
     def _sync_performance_button(self) -> None:
         mode = self.settings.performance_mode
-        title = {"low": "强制低配加速", "standard": "标准"}.get(mode)
-        if title is None:
+        if mode == "standard":
+            title = "自定义"
+        else:
             title = f"自动·{'低配' if self._low_spec else '标准'}"
         self.btn_perf.setText(f"性能：{title}")
         for action in self.perf_menu.actions():
-            action.setChecked(action.data() == mode)
+            target = "standard" if mode == "standard" else "auto"
+            action.setChecked(action.data() == target)
+
+    def _sync_performance_lock(self) -> None:
+        """自动档性能详情只读；自定义才允许改编码器/并发/质量。"""
+        auto = self.settings.performance_mode != "standard"
+        widgets = [getattr(self, name, None) for name in
+                   ("sp_conc", "sp_gpu", "cmb_encoder", "cmb_preset", "sp_crf")]
+        for widget in widgets:
+            if widget is None:
+                continue
+            widget.setEnabled(not auto)
+            widget.setToolTip(
+                "自动档由本机检测决定；点右上角“性能 → 自定义”后可修改"
+                if auto else "")
 
     def _set_performance_mode(self, mode: str) -> None:
         if mode not in ("auto", "low", "standard"):
@@ -3937,6 +3956,8 @@ class MainWindow(QMainWindow):
             self.log("warn", "任务运行中不能切换性能模式，请在任务结束后再改。")
             self._sync_performance_button()
             return
+        if mode == "low":
+            mode = "auto"
         old_low = self._low_spec
         low = resolve_low_spec(
             mode, disk_paths=self._performance_disk_paths())
@@ -3944,9 +3965,20 @@ class MainWindow(QMainWindow):
             self._standard_preview_quality = self.vplayer.quality_height()
         self.settings.performance_mode = mode
         self._low_spec = low
+        if mode == "auto":
+            # 自动档让编码器也走本机测速；结果会缓存在 auto_encoder_choice。
+            self.settings.hardware_encoder = "auto"
+            self.settings.gpu_sessions = 0
+            self.settings.crf = 18
+            index = self.cmb_encoder.findData("auto")
+            if index >= 0:
+                self.cmb_encoder.setCurrentIndex(index)
+            self.sp_gpu.setValue(0)
+            self.sp_crf.setValue(18)
         desired = 540 if low else self._standard_preview_quality
         self.vplayer.set_quality(desired)
         self._sync_performance_button()
+        self._sync_performance_lock()
         save_settings(self.settings)
         self.log("info", f"性能模式：{self.btn_perf.text().split('：', 1)[-1]}")
 

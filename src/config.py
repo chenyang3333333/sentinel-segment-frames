@@ -49,7 +49,7 @@ class Settings:
     container_mode: str = "mp4"           # 导出视频统一为 MP4
     concurrency: int = 2                  # 无损模式并发段数
     gpu_sessions: int = 0                 # 硬件编码并发；0=按设备自动（核显1/独显2）
-    crf: int = 20
+    crf: int = 18
     preset: str = "medium"
     hardware_encoder: str = "cpu"         # cpu | auto | h264_nvenc | h264_qsv | h264_amf | h264_mf
     merge_encoder: str = ""               # 老配置没有独立选项时沿用原编码器
@@ -111,10 +111,14 @@ def load_settings() -> Settings:
         s.keep_pts = False
     if previous_rev < 4 and int(s.preview_quality or 0) == 0:
         s.preview_quality = 540
+    if previous_rev < 6:
+        # 1.6.11 起默认使用自动档；旧的 low/standard 统一迁到自动，
+        # 用户仍可在右上角切到自定义。
+        s.performance_mode = "auto"
     if "task_sheet_pinned" not in data and s.task_sheet_path:
         # 旧版“保存本次路径”没有单独锁定字段；迁移时按已固定处理。
         s.task_sheet_pinned = True
-    s.settings_rev = 5
+    s.settings_rev = 6
     if s.sampling_mode not in ("time", "fps", "frame", "count"):
         s.sampling_mode = "time"
     if s.image_format not in ("jpg", "png"):

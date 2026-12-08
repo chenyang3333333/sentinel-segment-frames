@@ -85,6 +85,26 @@ class SegmentCommandTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(calls, ["h264_mf", "libx264"])
 
+    def test_hardware_quality_failure_falls_back_to_cpu(self):
+        settings = replace(
+            Settings(), hardware_encoder="h264_mf", precision_mode="encode")
+        calls = []
+
+        def fake_ffmpeg(args, **_kwargs):
+            codec = args[args.index("-c:v") + 1]
+            calls.append(codec)
+            with open(args[-1], "wb") as f:
+                f.write(b"ok")
+            return 0, ""
+
+        out = os.path.join(tempfile.gettempdir(), "sentinel_seg_quality.mp4")
+        with mock.patch("src.segmenter.run_ffmpeg", side_effect=fake_ffmpeg), \
+                mock.patch("src.segmenter._segment_ssim", return_value=0.5):
+            rc, _err = run_segment(
+                self.info, self.seg, out, "mp4", settings)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["h264_mf", "libx264"])
+
     def test_hard_timeout_scales_and_hardware_uses_gpu_lane(self):
         """超时重试放宽看门狗上限；硬件编码走 GPU 会话池。"""
         settings = replace(

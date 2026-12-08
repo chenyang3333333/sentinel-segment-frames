@@ -541,7 +541,7 @@ class JobProgressUiTest(unittest.TestCase):
 
     def test_preview_proxy_transcodes_are_serialized(self):
         self.assertEqual(self.w._proxy_pool.maxThreadCount(), 1)
-        self.assertEqual(self.w.cmb_encoder.currentData(), "cpu")
+        self.assertEqual(self.w.cmb_encoder.currentData(), "auto")
 
     def test_low_spec_pauses_sibling_prefetch_during_background_join(self):
         w = self.w
@@ -565,19 +565,20 @@ class JobProgressUiTest(unittest.TestCase):
             w._pause_preview_for_low_spec()
         toggle.assert_called_once_with()
 
-    def test_performance_mode_button_persists_manual_low_and_standard(self):
+    def test_performance_mode_button_toggles_auto_and_custom(self):
         w = self.w
         w.vplayer.set_quality(720)
-        w._set_performance_mode("low")
-        self.assertTrue(w._low_spec)
-        self.assertEqual(w.settings.performance_mode, "low")
-        self.assertEqual(w.btn_perf.text(), "性能：强制低配加速")
-        self.assertEqual(w.vplayer.quality_height(), 540)
+        w._standard_preview_quality = 720
+        w._set_performance_mode("auto")
+        self.assertEqual(w.settings.performance_mode, "auto")
+        self.assertIn("性能：自动", w.btn_perf.text())
+        self.assertFalse(w.sp_conc.isEnabled())
         w._set_performance_mode("standard")
         self.assertFalse(w._low_spec)
         self.assertEqual(w.settings.performance_mode, "standard")
-        self.assertEqual(w.btn_perf.text(), "性能：标准")
+        self.assertEqual(w.btn_perf.text(), "性能：自定义")
         self.assertEqual(w.vplayer.quality_height(), 720)
+        self.assertTrue(w.sp_conc.isEnabled())
 
     def test_marks_starts_background_endpoint_warmup(self):
         w = self.w
@@ -611,7 +612,7 @@ class JobProgressUiTest(unittest.TestCase):
         with mock.patch("src.config.config_path", return_value=path):
             loaded = load_settings()
         self.assertFalse(loaded.keep_pts)
-        self.assertEqual(loaded.settings_rev, 5)
+        self.assertEqual(loaded.settings_rev, 6)
         self.assertEqual(loaded.preview_quality, 540)
 
     def test_invalid_performance_mode_falls_back_to_auto(self):

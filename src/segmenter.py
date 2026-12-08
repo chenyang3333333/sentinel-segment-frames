@@ -93,6 +93,27 @@ def _encoder_signature() -> str:
     return f"{platform.platform()}|{os.cpu_count()}|{gpu}"
 
 
+_QUALITY_SSIM_MIN = 0.99
+
+
+def _segment_ssim(info: MediaInfo, seg: Segment, out_path: str) -> float | None:
+    """抽 1～3 秒比较源段和输出段；只做抽检，不改变输出帧数。"""
+    if not os.path.isfile(out_path):
+        return None
+    duration = max(0.5, min(3.0, float(seg.dur or 0.0)))
+    args = [
+        "-ss", _fmt_seconds(max(0.0, seg.start)), "-t", _fmt_seconds(duration),
+        "-i", info.path, "-ss", "0", "-t", _fmt_seconds(duration),
+        "-i", out_path, "-an",
+        "-lavfi", "[0:v][1:v]ssim", "-f", "null", "-",
+    ]
+    rc, err = run_ffmpeg(args, hard_timeout=45.0, tag="segment-quality")
+    if rc != 0:
+        return None
+    match = re.search(r"All:([0-9.]+)", err or "")
+    return float(match.group(1)) if match else None
+
+
 def _quality_ssim(reference: str, candidate: str) -> float:
     rc, err = run_ffmpeg([
         "-i", candidate, "-i", reference,
@@ -296,6 +317,27 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
             io_paths=(info.path, out_path),
             tag=tag or os.path.basename(out_path))
         if rc == 0 and os.path.exists(part) and os.path.getsize(part) > 0:
+            score = None
+            if candidate != "cpu" and mode == "encode":
+                try:
+                    score = _segment_ssim(info, seg, part)
+                except Exception:  # noqa: BLE001
+                    score = None
+            if score is not None and score < _QUALITY_SSIM_MIN:
+                note = (f"硬件编码 {candidate} 画质抽检 SSIM={score:.4f}，"
+                        f"低于底线 {_QUALITY_SSIM_MIN:.3f}，本段回退 CPU")
+                err += "\n" + note
+                if log_path:
+                    try:
+                        with open(log_path, "a", encoding="utf-8") as f:
+                            f.write("\n[质量抽检] " + note + "\n")
+                    except OSError:
+                        pass
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                continue
             break
         if candidate != "cpu" and mode == "encode":
             err += f"\n硬件编码 {candidate} 失败，自动回退 CPU"

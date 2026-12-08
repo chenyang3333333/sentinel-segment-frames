@@ -222,10 +222,15 @@ class PipelineTest(unittest.TestCase):
         self.w._low_spec = False
         self.w._cpu_count = 8
         self.w._base_limit = 4
+        GATE.set_job_limit(None)
+        self.addCleanup(GATE.set_job_limit, None)
+        self.addCleanup(GATE.set_policy_limit, None)
         self.addCleanup(set_limit, limit())
         for slow_disk, expected_workers in (
                 (self.source, 1), (self.tmp, 1), ("", 2)):
             with self.subTest(slow_disk=slow_disk):
+                GATE.set_job_limit(None)
+                GATE.set_policy_limit(None)
                 set_limit(4)
                 segs = [_seg(i) for i in range(1, 9)]
                 rows = [_row(s.idx, self.tmp) for s in segs]
