@@ -8,7 +8,8 @@
 - 合并/分段输出按套名分子目录，不混套。
 - 78 项相关回归通过；两个 EXE `--selftest` 为 1.7.8、`selftest=OK`；已启动新版。记录见 `build/local-release-1.7.8/verified.txt`。
 - 1.7.7 最终产物备份在 `build/local-release-1.7.8\previous-dist-1.7.7`。
-- 1.7.8 源码与发行包同步状态待本次 GitHub 推送后补记。
+- 1.7.8 源码已提交并推送到 GitHub `main`（`7dcbdbd`）；Release `v1.7.8` 已发布，附件 `SentinelSegmentFrames-1.7.8.exe`（213393700 字节，SHA256 `811f2b38fa9c1f723d418bb806d9fff3338d9df455b468812c28f1dc72194762`）。
+- 更新按钮实测：1.7.7 启动后检测到“1.7.7 → 1.7.8”，弹窗显示 203.5 MiB 和“下载更新”；1.7.8 启动后无新版本提示。
 
 ## 2026-12-08 1.7.7 编码器缓存修复与合并页切换套
 
