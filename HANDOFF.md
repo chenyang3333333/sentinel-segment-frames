@@ -6,7 +6,8 @@
 - 增量扫描增加首尾 64KB 指纹；扫描标签增加粗略 ETA。
 - 相关回归通过；两个 EXE `--selftest` 为 1.8.3、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.3/verified.txt`。
 - 1.8.2 最终产物备份在 `build/local-release-1.8.3\previous-dist-1.8.2`。
-- 1.8.3 源码与发行包同步状态待本次 GitHub 推送后补记。
+- 1.8.3 源码已提交并推送 GitHub `main`（`df8a7f5`）；Release `v1.8.3` 已发布，附件 `SentinelSegmentFrames-1.8.3.exe`（213398468 字节，SHA256 `ade52a7a54a4f2602c274b736748b1e5706e522173027bdce5a058124db6d5bf`）。
+- 本版未单独跑更新按钮流程。
 
 ## 2026-12-08 1.8.2 双 OCR 引擎
 
