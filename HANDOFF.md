@@ -8,7 +8,7 @@
 - 输出根或输出根下已有同编号目录（如 062）时自动并入，不再生成后缀目录或嵌套同名目录。
 - 相关回归 147 项通过；两个 EXE `--selftest` 为 1.6.10、`selftest=OK`；构建版关闭验证 left=0；已启动新版，窗口 1.6.10、当前套 062、8 条任务 100%、性能“自动·低配”。记录见 `build/local-release-v1.6.10/verified.txt`。
 - 1.6.9 最终产物备份在 `build/local-release-v1.6.10/previous-dist-1.6.9`。
-- 1.6.10 源码仍未提交、未推送 GitHub。仓库 `main` 为 1.6.6（`a60f391`），最新正式 Release 为 1.6.4，1.6.5 仍为草稿。
+- 1.6.10 源码已提交并推送到 GitHub `main`（`09ed0b8`）；正式 Release `v1.6.10` 已发布，附件 `SentinelSegmentFrames-1.6.10.exe`（213378865 字节，SHA256 `9888f753ed25fd54250201fe93dc82c4bd0d606b90a341ea2ac513921900e2eb`）。
 
 ## 2026-12-07 1.6.9 批量取名与退出修复
 
