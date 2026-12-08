@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from fractions import Fraction
@@ -98,12 +99,19 @@ class SegmentCommandTest(unittest.TestCase):
             return 0, ""
 
         out = os.path.join(tempfile.gettempdir(), "sentinel_seg_quality.mp4")
+        block = threading.Event()
         with mock.patch("src.segmenter.run_ffmpeg", side_effect=fake_ffmpeg), \
                 mock.patch("src.segmenter._segment_ssim", return_value=0.5):
             rc, _err = run_segment(
-                self.info, self.seg, out, "mp4", settings)
-        self.assertEqual(rc, 0)
-        self.assertEqual(calls, ["h264_mf", "libx264"])
+                self.info, self.seg, out, "mp4", settings, quality_block=block)
+            self.assertEqual(rc, 0)
+            self.assertTrue(block.is_set())
+            self.assertEqual(calls, ["h264_mf", "libx264"])
+            calls.clear()
+            rc, _err = run_segment(
+                self.info, self.seg, out, "mp4", settings, quality_block=block)
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, ["libx264"])
 
     def test_hard_timeout_scales_and_hardware_uses_gpu_lane(self):
         """超时重试放宽看门狗上限；硬件编码走 GPU 会话池。"""

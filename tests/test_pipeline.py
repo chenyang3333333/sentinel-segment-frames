@@ -266,6 +266,25 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(consumed, list(range(1, 9)))
                 self.assertEqual(set(budgets), {(1, 4)} if slow_disk else {(3, 3)})
 
+    def test_task_consistency_rejects_cross_camera_mismatch(self):
+        rows = [
+            SegmentRow(seg_index=1, frames=30, duration=1.0,
+                       clock_start="08:00:00", frames_extracted=10, status="done"),
+            SegmentRow(seg_index=1, frames=30, duration=1.0,
+                       clock_start="08:00:00", frames_extracted=10, status="done"),
+        ]
+        self.assertEqual(
+            self.w._task_consistency_issues(rows, 2, True), [])
+        rows[1].frames = 31
+        rows[1].duration = 1.12
+        rows[1].clock_start = "08:00:01"
+        rows[1].frames_extracted = 9
+        issues = "；".join(self.w._task_consistency_issues(rows, 2, True))
+        self.assertIn("帧数不一致", issues)
+        self.assertIn("时长不一致", issues)
+        self.assertIn("首帧 OSD 不一致", issues)
+        self.assertIn("抽帧张数不一致", issues)
+
     def test_duplicate_segment_target_is_rejected_before_overwriting(self):
         self.settings.segment_mode = "ranges"
         self.settings.time_base = "pts"

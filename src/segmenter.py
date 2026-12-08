@@ -278,7 +278,8 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
                 on_progress=None, log_path: str | None = None,
                 precision: str | None = None,
                 tag: str = "",
-                hard_scale: float = 1.0) -> tuple[int, str]:
+                hard_scale: float = 1.0,
+                quality_block: threading.Event | None = None) -> tuple[int, str]:
     """切一段。返回码 0 成功 / -2 取消 / -3 卡死 / -4 超时（后两个由看门狗判）。
 
     hard_scale 用于超时重试：第一次被看门狗判超时后，调用方可以放宽上限再跑。
@@ -295,6 +296,9 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
         candidates = encoder_candidates(settings)
     else:
         candidates = ["cpu"]
+    if quality_block is not None and quality_block.is_set():
+        # 本批已有硬件编码画质不达标：后续段直接 CPU，不再反复试硬件。
+        candidates = [candidate for candidate in candidates if candidate == "cpu"]
     rc, err = -1, ""
     for candidate in candidates:
         if cancel is not None and cancel.is_set():
@@ -324,8 +328,10 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
                 except Exception:  # noqa: BLE001
                     score = None
             if score is not None and score < _QUALITY_SSIM_MIN:
+                if quality_block is not None:
+                    quality_block.set()
                 note = (f"硬件编码 {candidate} 画质抽检 SSIM={score:.4f}，"
-                        f"低于底线 {_QUALITY_SSIM_MIN:.3f}，本段回退 CPU")
+                        f"低于底线 {_QUALITY_SSIM_MIN:.3f}，本段及本批后续回退 CPU")
                 err += "\n" + note
                 if log_path:
                     try:
