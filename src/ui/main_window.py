@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
                              QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
                              QLabel, QLineEdit, QListWidget, QListWidgetItem,
-                             QMainWindow, QMenu, QMessageBox,
+                             QMainWindow, QMenu, QMessageBox, QProgressDialog,
                              QPushButton, QScrollArea, QScrollBar, QSpinBox, QSplitter,
                              QStyle, QStyledItemDelegate, QTabWidget, QTableWidget,
                              QTableWidgetItem, QTextEdit, QToolTip,
@@ -57,7 +57,7 @@ from ..proc_guard import (GATE, available_memory_gb, compute_slots, disk_kind, e
                           kill_all, resolve_low_spec, set_resource_policy, total_memory_gb)
 from ..quality import pct_to_qv
 from ..report import from_segments, write_report
-from ..segmenter import benchmark_auto_encoder
+from ..segmenter import benchmark_auto_encoder, encoder_available
 from ..session_backup import (delete_session_snapshot, discard_session_snapshot,
                               has_batch_snapshot, load_session_snapshot,
                               marks_are_compatible, save_session_snapshot)
@@ -864,6 +864,7 @@ class MainWindow(QMainWindow):
         self._merge_run_encoder = ""
         self._merge_run_settings: Settings | None = None
         self._merge_results: list[dict] = []
+        self._auto_detect_done = False
         self._merge_paused = False
         self._merge_stopped = False
         self.worker: JobWorker | None = None
@@ -3789,6 +3790,9 @@ class MainWindow(QMainWindow):
         merge_mode = self._merge_run_mode or self.cmb_merge_mode.currentData()
         encoder = self._merge_run_encoder or self.cmb_merge_encoder.currentData()
         merge_root = self._merge_run_root or self._selected_merge_root()
+        if encoder not in ("", "auto", "cpu") and not encoder_available(encoder):
+            self.log("warn", f"合并编码器 {encoder} 本机不可用，改用 CPU")
+            encoder = "cpu"
         source_root = os.path.abspath(task.get("source_root") or folder)
         set_name = os.path.basename(os.path.normpath(source_root))
         direction = self._merge_direction(folder, videos)
@@ -4113,6 +4117,8 @@ class MainWindow(QMainWindow):
             s.performance_mode, disk_paths=self._performance_disk_paths())
         if s.performance_mode == "auto":
             self._apply_auto_profile(self._detect_profile(run_benchmark=False))
+            if not self._auto_detect_done:
+                QTimer.singleShot(700, self._startup_auto_detect)
         else:
             self._set_detail_readonly(False)
             self.vplayer.set_quality(s.preview_quality or 540)
@@ -4156,7 +4162,8 @@ class MainWindow(QMainWindow):
         if quality is not None:
             quality.setEnabled(not readonly)
 
-    def _detect_profile(self, *, run_benchmark: bool = False) -> dict:
+    def _detect_profile(self, *, run_benchmark: bool = False, progress=None,
+                        cancel: threading.Event | None = None) -> dict:
         """读取本机配置并给出建议：编码器、并发、GPU 会话、磁盘类型。"""
         cores = os.cpu_count() or 4
         memory = total_memory_gb()
@@ -4165,7 +4172,8 @@ class MainWindow(QMainWindow):
         if run_benchmark:
             try:
                 choice = benchmark_auto_encoder(
-                    self.settings, self.files[0] if self.files else "", force=True)
+                    self.settings, self.files[0] if self.files else "", force=True,
+                    on_progress=progress, cancel=cancel)
             except Exception:  # noqa: BLE001
                 choice = ""
         choice = choice or self.settings.auto_encoder_choice or "auto"
@@ -4176,6 +4184,66 @@ class MainWindow(QMainWindow):
         return {"cores": cores, "memory": memory, "disks": disks,
                 "encoder": choice, "slots": slots,
                 "gpu": gpu_sessions, "io_bound": io_bound}
+
+    def _run_auto_detection(self, *, startup: bool = False) -> None:
+        """20 秒级编码器检测；用进度条代替等待光标，避免误认为卡死。"""
+        if self._background_job_running():
+            return
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            self._apply_auto_profile(self._detect_profile(run_benchmark=False))
+            return
+        source = self.files[0] if self.files else ""
+        dialog = QProgressDialog("正在检测编码器，约 40～60 秒…", "取消", 0, 4, self)
+        dialog.setWindowTitle("性能检测")
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        cancel = threading.Event()
+        dialog.canceled.connect(cancel.set)
+        last = {"text": ""}
+
+        def progress(current, total, name, state, elapsed):
+            dialog.setMaximum(max(1, int(total)))
+            dialog.setValue(max(0, int(current) - 1))
+            status = {"start": "检测中", "done": "完成",
+                      "cached": "使用缓存", "finished": "完成"}.get(state, state)
+            text = f"{status}：{name}｜{int(elapsed)}s"
+            if text != last["text"]:
+                last["text"] = text
+                dialog.setLabelText(text)
+            QApplication.processEvents()
+
+        dialog.show()
+        QApplication.processEvents()
+        try:
+            profile = self._detect_profile(run_benchmark=True,
+                                           progress=progress, cancel=cancel)
+        finally:
+            dialog.close()
+        self._apply_auto_profile(profile)
+        if cancel.is_set():
+            self.log("warn", "编码器检测已取消，本批按 CPU 安全配置")
+        elif startup:
+            self.log("ok", f"启动检测完成：{profile['encoder']}，"
+                            f"并发 {profile['slots']}")
+
+    def _startup_auto_detect(self) -> None:
+        if getattr(self, "_auto_detect_done", False):
+            return
+        self._auto_detect_done = True
+        if self.settings.performance_mode != "auto":
+            return
+        signature = ""
+        try:
+            from ..segmenter import _encoder_signature
+            signature = _encoder_signature()
+        except Exception:  # noqa: BLE001
+            pass
+        if (self.settings.auto_encoder_choice
+                and self.settings.auto_encoder_signature == signature):
+            return
+        self._run_auto_detection(startup=True)
 
     def _apply_auto_profile(self, profile: dict, *, log: bool = True) -> None:
         """把检测结果写进详情并锁定；自动档每次启动/切换都重新检测。"""
@@ -4257,14 +4325,7 @@ class MainWindow(QMainWindow):
         if mode == "auto":
             if self.settings.performance_mode != "auto":
                 self._capture_custom_settings()
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            self.statusBar().showMessage("正在检测本机配置…", 0)
-            try:
-                profile = self._detect_profile(run_benchmark=True)
-            finally:
-                QApplication.restoreOverrideCursor()
-                self.statusBar().clearMessage()
-            self._apply_auto_profile(profile)
+            self._run_auto_detection()
         else:
             self.settings.performance_mode = "custom"
             if self._custom_snapshot:

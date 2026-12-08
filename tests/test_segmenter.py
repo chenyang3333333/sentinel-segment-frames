@@ -113,8 +113,7 @@ class SegmentCommandTest(unittest.TestCase):
     def test_auto_encoder_benchmarks_once_and_persists_fastest(self):
         settings = replace(
             Settings(), hardware_encoder="auto", auto_encoder_choice="")
-        clocks = iter([0.0, 3.0, 3.0, 3.5, 3.5, 4.2,
-                       4.2, 4.8, 4.8, 5.0])
+        clocks = iter([0, 1, 11, 12, 14, 15, 20, 21, 26, 27, 29])
 
         def fake_ffmpeg(args, **_kwargs):
             with open(args[-1], "wb") as f:
@@ -131,7 +130,7 @@ class SegmentCommandTest(unittest.TestCase):
                 mock.patch("src.segmenter._quality_ssim",
                            return_value=0.99), \
                 mock.patch("src.segmenter.save_settings"):
-            choice = benchmark_auto_encoder(settings)
+            choice = benchmark_auto_encoder(settings, sample_seconds=2.0)
         self.assertEqual(choice, "h264_mf")
         self.assertEqual(settings.auto_encoder_choice, "h264_mf")
 

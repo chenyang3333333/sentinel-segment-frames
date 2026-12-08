@@ -29,6 +29,27 @@ _COPY_CONTAINERS = {
 }
 _FORMAT_MAP = {"mp4": "mp4", "ts": "mpegts", "mkv": "matroska"}
 _HARDWARE_ENCODERS = ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf")
+_ENCODER_AVAILABLE: dict[str, bool] = {}
+
+
+def encoder_available(encoder: str) -> bool:
+    """轻量探测编码器是否能真正初始化；合并前用它跳过不可用硬件。"""
+    if encoder in ("", "auto", "cpu"):
+        return True
+    if encoder in _ENCODER_AVAILABLE:
+        return _ENCODER_AVAILABLE[encoder]
+    args = [
+        "-f", "lavfi", "-i", "color=c=black:s=64x64:r=1",
+        "-frames:v", "1", *_encoder_codec_args(encoder, Settings()),
+        "-f", "null", "-",
+    ]
+    try:
+        rc, _err = run_ffmpeg(args, hard_timeout=15.0, tag=f"encoder-available-{encoder}")
+        ok = rc == 0
+    except Exception:  # noqa: BLE001
+        ok = False
+    _ENCODER_AVAILABLE[encoder] = ok
+    return ok
 
 
 def encoder_codec_args(encoder: str, settings: Settings) -> list[str]:
@@ -141,49 +162,85 @@ def _quality_ssim(reference: str, candidate: str) -> float:
 
 
 def benchmark_auto_encoder(settings: Settings, source: str = "", *,
-                           force: bool = False) -> str:
+                           force: bool = False, sample_seconds: float = 18.0,
+                           on_progress=None,
+                           cancel: threading.Event | None = None) -> str:
     """首次自动模式测速；结果持久化，后续启动直接复用。
 
     force=True 用于用户主动「重新检测」：忽略缓存，但本会话已失败的编码器
     不再重测，避免在同一个不可用的硬件上反复循环。
+    on_progress(当前序号, 总数, 编码器, 状态, 已用秒数) 用于界面提示。
+    cancel 置位时尽快退出并回退 CPU。
     """
     signature = _encoder_signature()
     if settings.auto_encoder_signature != signature:
         _FAILED_ENCODERS.clear()
+        _ENCODER_AVAILABLE.clear()
     if (not force and settings.auto_encoder_choice
             and settings.auto_encoder_signature == signature):
+        if on_progress:
+            on_progress(1, 1, settings.auto_encoder_choice, "cached", 0.0)
         return settings.auto_encoder_choice
+    candidates = ["cpu", *[item for item in _HARDWARE_ENCODERS
+                           if item not in _FAILED_ENCODERS]]
+    total = max(1, len(candidates))
+    seconds = max(2.0, float(sample_seconds))
+    source_ok = bool(source and os.path.isfile(source))
+    seek = 0.0
+    if source_ok:
+        try:
+            media = probe_media(source)
+            duration = max(0.0, float(media.duration))
+            seconds = min(seconds, max(2.0, duration))
+            seek = max(0.0, (duration - seconds) / 2.0)
+        except Exception:  # noqa: BLE001
+            pass
     timings: dict[str, float] = {}
     qualities: dict[str, float] = {}
+    canceled = False
+    started_all = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="sentinel_encoder_probe_") as folder:
-        for encoder in ("cpu", *[item for item in _HARDWARE_ENCODERS
-                                 if item not in _FAILED_ENCODERS]):
+        for index, encoder in enumerate(candidates, 1):
+            if cancel is not None and cancel.is_set():
+                canceled = True
+                break
+            if on_progress:
+                on_progress(index, total, encoder, "start",
+                            time.monotonic() - started_all)
             out = os.path.join(folder, f"{encoder}.mp4")
-            if source and os.path.isfile(source):
+            if source_ok:
                 args = [
-                    "-ss", "0", "-i", source, "-t", "2",
+                    "-ss", _fmt_seconds(seek), "-i", source,
+                    "-t", _fmt_seconds(seconds),
                     *_encoder_codec_args(encoder, settings),
                     "-pix_fmt", "yuv420p", "-an", out,
                 ]
             else:
                 args = [
                     "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
-                    "-frames:v", "60", *_encoder_codec_args(encoder, settings),
+                    "-t", _fmt_seconds(seconds),
+                    *_encoder_codec_args(encoder, settings),
                     "-pix_fmt", "yuv420p", "-an", out,
                 ]
             started = time.monotonic()
             rc, _err = run_ffmpeg(
-                args, hard_timeout=90.0, tag=f"encoder-probe-{encoder}")
+                args, hard_timeout=max(90.0, seconds * 15.0),
+                tag=f"encoder-probe-{encoder}")
             if rc != 0 or not os.path.isfile(out) or os.path.getsize(out) <= 0:
+                if encoder != "cpu":
+                    mark_encoder_failed(settings, encoder)
                 continue
             try:
                 info = probe_media(out)
-                if info.duration <= 0 or abs(info.duration - 2.0) > 0.35:
+                if info.duration <= 0 or abs(info.duration - seconds) > 1.0:
                     continue
             except Exception:  # noqa: BLE001
                 continue
             timings[encoder] = time.monotonic() - started
             qualities[encoder] = 1.0
+            if on_progress:
+                on_progress(index, total, encoder, "done",
+                            time.monotonic() - started_all)
         cpu_out = os.path.join(folder, "cpu.mp4")
         if os.path.isfile(cpu_out):
             for encoder, out in (
@@ -197,9 +254,13 @@ def benchmark_auto_encoder(settings: Settings, source: str = "", *,
     best = min(hardware)[1] if hardware else "cpu"
     if cpu_time and timings.get(best, cpu_time) >= cpu_time * 0.9:
         best = "cpu"
+    if canceled:
+        best = "cpu"
     settings.auto_encoder_choice = best
     settings.auto_encoder_signature = signature
     save_settings(settings)
+    if on_progress:
+        on_progress(total, total, best, "finished", time.monotonic() - started_all)
     return best
 
 
