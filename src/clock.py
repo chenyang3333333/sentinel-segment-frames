@@ -1284,7 +1284,7 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
         anchor.scan_version = _SCAN_VERSION
         anchor.samples = samples
         if not anchor.scanned:
-            anchor.message += "｜全片扫描未完成，部分区间没有可校验的画面时间"
+            anchor.message += "｜全片扫描未完成，部分区间没有可校验的画面时间，盲区按前后锚点估算"
         else:
             n_missing = len(anchor.missing_time_events())
             n_rollback = sum(

@@ -23,7 +23,7 @@ from PyQt6.QtCore import QUrl
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
                              QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
                              QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
-                             QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                             QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                              QMainWindow, QMenu, QMessageBox, QProgressDialog,
                              QPushButton, QScrollArea, QScrollBar, QSpinBox, QSplitter,
                              QStyle, QStyledItemDelegate, QTabWidget, QTableWidget,
@@ -2319,6 +2319,10 @@ class MainWindow(QMainWindow):
             "扫描输入队列中的原视频：默认跳过已扫且文件未变化的视频；\n"
             "按住 Shift 点击可强制全部重扫。\n"
             "先检查码流完整性，再检查画面时钟跳变。")
+        self.btn_manual_clock = QPushButton("补时间点")
+        self.btn_manual_clock.setToolTip(
+            "当前画面时码被太阳/反光完全遮住时，在播放头位置手动补一个画面时间锚点。")
+        self.btn_manual_clock.clicked.connect(self._manual_clock_point)
         self.btn_open = QPushButton("打开输出")
         self.btn_join = QPushButton("开始处理")
         self.btn_join.setObjectName("primary")
@@ -2693,6 +2697,7 @@ class MainWindow(QMainWindow):
         run = QHBoxLayout()
         run.setSpacing(6)
         run.addWidget(self.btn_scan)
+        run.addWidget(self.btn_manual_clock)
         self.ck_extract = QCheckBox("同时抽帧")
         self.ck_extract.setChecked(True)
         self.ck_extract.setToolTip(
@@ -6127,6 +6132,58 @@ class MainWindow(QMainWindow):
         else:
             data.pop("anchor", None)
             data.pop("sub", None)
+
+    def _manual_clock_point(self) -> None:
+        """太阳/反光把时码整段遮住时，允许在播放头补一个手动锚点。"""
+        path = self.cur_path
+        if not path:
+            QMessageBox.information(self, "补时间点", "请先选择一路视频。")
+            return
+        pts = max(0.0, float(self.timeline.playhead))
+        current = ""
+        try:
+            if self.cur_clock is not None and self.cur_clock.ok:
+                current = self.cur_clock.osd_text_at(pts)
+        except Exception:  # noqa: BLE001
+            current = ""
+        text, ok = QInputDialog.getText(
+            self, "补时间点",
+            f"播放头 {pts:.1f}s 处的画面时间（YYYY-MM-DD HH:MM:SS）：",
+            text=current)
+        if not ok or not str(text).strip():
+            return
+        try:
+            seconds, date = parse_clock_value(str(text).strip())
+        except ValueError as exc:
+            QMessageBox.warning(self, "补时间点", str(exc))
+            return
+        if date is None:
+            date = _dt.date.today()
+            if self.cur_clock is not None and self.cur_clock.first_osd:
+                try:
+                    date = _dt.datetime.strptime(
+                        self.cur_clock.first_osd[:10], "%Y-%m-%d").date()
+                except ValueError:
+                    pass
+        epoch = _dt.datetime.combine(
+            date, _dt.time()).timestamp() + float(seconds)
+        anchor = ClockAnchor(
+            ok=True, offset=epoch - pts,
+            first_osd=(_dt.datetime.combine(date, _dt.time())
+                       + _dt.timedelta(seconds=float(seconds))).strftime(
+                           "%Y-%m-%d %H:%M:%S"),
+            first_pts=pts, jump_error=1.0,
+            message="手动补充时间点（盲区估算）", scanned=False, scan_version=0)
+        data = self._track_data.setdefault(path, {})
+        data.update(clock_done=True, clock_failed=False, done=True,
+                    anchor=anchor, sub=anchor.osd_text_at(0.0, with_date=False))
+        self._record_clock_result(path, anchor, record=data)
+        data["clock_done"] = True
+        if path == self.cur_path:
+            self._apply_current_clock(path, anchor)
+        self._refresh_scan_cells()
+        self._schedule_session_save()
+        self.log("warn", f"已手动补时间点：{anchor.first_osd} @ {pts:.1f}s")
 
     def _apply_current_clock(self, path: str, anchor) -> None:
         self.cur_clock = anchor

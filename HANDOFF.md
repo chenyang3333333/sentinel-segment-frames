@@ -1,5 +1,13 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-08 1.8.4 手动补时间点
+
+- `dist` 已替换为 1.8.4：单文件 213400703 字节，SHA256 `887d1552649996acbc6ff8c476189e682ca9af0c8c9de9551b77cfb039f4dc0b`；目录版 EXE 7025654 字节，SHA256 `bb7e4b8f074c1dd70b3bf62357ded05bcaf8045db6ee335ebc180179f084011f`。
+- 新增“补时间点”按钮，播放头手动补锚点，标记“手动补充/盲区估算”。
+- 100 项相关回归通过；两个 EXE `--selftest` 为 1.8.4、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.4/verified.txt`。
+- 1.8.3 最终产物备份在 `build/local-release-1.8.4\previous-dist-1.8.3`。
+- 1.8.4 源码与发行包同步状态待本次 GitHub 推送后补记。
+
 ## 2026-12-08 1.8.3 扫描指纹与 ETA
 
 - `dist` 已替换为 1.8.3：单文件 213398468 字节，SHA256 `ade52a7a54a4f2602c274b736748b1e5706e522173027bdce5a058124db6d5bf`；目录版 EXE 7023977 字节，SHA256 `b8a7c66adc56822d47a44d225a4ec00854c4012aa9a75f848acbde31f669fc52`。
