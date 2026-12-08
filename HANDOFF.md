@@ -1,5 +1,13 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-08 1.8.2 双 OCR 引擎
+
+- `dist` 已替换为 1.8.2：单文件 213398730 字节，SHA256 `0cfe17a011c17a0b7da4e7f145958f9f1e0ac516d03654fdb64a12ee769d7c39`；目录版 EXE 7023156 字节，SHA256 `b3f8f75d99129bf9461f69b7e9196cabdaaf242ab5b7b9f8766fc9e5314cf22ac`。
+- 时钟扫描两线程各用独立 OCR 引擎和推理锁，保持完整采样与原分辨率。
+- 相关回归通过；两个 EXE `--selftest` 为 1.8.2、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.2/verified.txt`。
+- 1.8.1 最终产物备份在 `build/local-release-1.8.2\previous-dist-1.8.1`。
+- 1.8.2 源码与发行包同步状态待本次 GitHub 推送后补记。
+
 ## 2026-12-08 1.8.1 扫描增量与逆光识别
 
 - `dist` 已替换为 1.8.1：单文件 213399079 字节，SHA256 `b6f4c8ba3e67709d61650e5956d34e0405ac1c0de7a4ac853a18b16e1f23cab8`；目录版 EXE 7022790 字节，SHA256 `63aad7074b7952f1107604974d4c8f33ceb4f5f8eaf1e8ac2a0f9f1700cdf61e`。

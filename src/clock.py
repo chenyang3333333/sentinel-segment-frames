@@ -328,14 +328,15 @@ class ClockAnchor:
 
 # ---------------------------------------------------------------- OCR 引擎
 _ocr_lock = threading.Lock()
-# 推理锁：四条轨道并发扫描时共用同一个 RapidOCR 实例，
-# 识别这一步串起来做（每次十几毫秒），抽帧/解码仍然并行，互不打架
+# 每个扫描线程一个引擎实例；时钟扫描最多 2 路，避免四条轨道抢同一把推理锁。
 _infer_lock = threading.Lock()
 _anchor_memory: dict[str, dict] = {}
 _anchor_memory_lock = threading.Lock()
 _anchor_disk_lock = threading.Lock()
 _ocr_engine = None
 _ocr_failed = False
+_engine_local = threading.local()
+_engine_generation = 0
 
 
 def ocr_available() -> bool:
@@ -351,31 +352,42 @@ def ocr_available() -> bool:
         return False
 
 
-def _engine():
-    """懒加载 RapidOCR（首次约 1.5s），失败只记一次。"""
+def _engine_bundle():
+    """当前线程的 (引擎, 推理锁)；不同时钟扫描线程各自一个引擎。"""
     global _ocr_engine, _ocr_failed
-    if _ocr_engine is not None:
-        return _ocr_engine
+    bundle = getattr(_engine_local, "bundle", None)
+    if (bundle is not None
+            and getattr(_engine_local, "generation", -1) == _engine_generation):
+        return bundle
     slot = nullcontext() if threading.current_thread() is threading.main_thread() else GATE.slot()
     with slot, _ocr_lock:
-        if _ocr_engine is not None:
-            return _ocr_engine
         try:
             from rapidocr_onnxruntime import RapidOCR
-            _ocr_engine = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+            engine = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
         except Exception as exc:  # noqa: BLE001
             _ocr_failed = True
             raise RuntimeError(f"OCR 引擎不可用：{exc}") from exc
-    return _ocr_engine
+        _ocr_engine = engine
+    bundle = (engine, threading.Lock())
+    _engine_local.bundle = bundle
+    _engine_local.generation = _engine_generation
+    return bundle
+
+
+def _engine():
+    """懒加载 RapidOCR（首次约 1.5s），失败只记一次。"""
+    return _engine_bundle()[0]
 
 
 def release_ocr() -> bool:
     """空闲时卸载 OCR 模型；下次扫描会按需重新加载。"""
-    global _ocr_engine
-    with _infer_lock:
-        with _ocr_lock:
-            released = _ocr_engine is not None
-            _ocr_engine = None
+    global _ocr_engine, _engine_generation
+    with _ocr_lock:
+        released = _ocr_engine is not None
+        _engine_generation += 1
+        _ocr_engine = None
+        _engine_local.bundle = None
+        _engine_local.generation = _engine_generation
     gc.collect()
     return released
 
@@ -433,7 +445,7 @@ class _Ocr:
     """
 
     def __init__(self) -> None:
-        self.engine = _engine()
+        self.engine, self._infer_lock = _engine_bundle()
         self.roi: tuple[int, int, int, int] | None = None   # x0, y0, x1, y1（原图坐标）
         self.size: tuple[int, int] | None = None
         self._roi_cache: OrderedDict[bytes, tuple[str, float | None]] = OrderedDict()
@@ -476,7 +488,7 @@ class _Ocr:
             probe = (cv2.resize(top, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
                      if scale < 1.0 else top)
             try:
-                with _infer_lock:
+                with getattr(self, "_infer_lock", _infer_lock):
                     result, _ = self.engine(probe)
             except Exception:  # noqa: BLE001
                 continue
@@ -521,7 +533,7 @@ class _Ocr:
         best_text, best_score = "", None
         for image in candidates:
             try:
-                with _infer_lock:
+                with getattr(self, "_infer_lock", _infer_lock):
                     result, _ = self.engine(image, use_det=False, use_cls=False,
                                             use_rec=True)
             except Exception:  # noqa: BLE001
@@ -569,7 +581,7 @@ class _Ocr:
         value = parse_osd_text(text)
         if value is None:                          # 识别失败时用检测结果兜底
             try:
-                with _infer_lock:
+                with getattr(self, "_infer_lock", _infer_lock):
                     result, _ = self.engine(
                         img[: max(80, int(shape[0] * 0.22)), :])
             except Exception:  # noqa: BLE001
