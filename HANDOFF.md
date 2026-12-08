@@ -10,7 +10,6 @@
 - `src/segmenter.py` / `src/joiner.py`：硬件编码失败改为记住失败编码器、自动档落到 CPU 并保存，不再每条任务清缓存重测；签名变化或手动重新检测才重试。
 - `src/manifest.py` / `src/ui/main_window.py`：`062右_merged` 这类合并成品能识别机位并归为同一组；切轨按画面时间换算到目标轨道，播放头停在当前位置而不是回到片头。
 - 已打包 1.7.6：单文件 `dist/哨兵分段抽帧_单文件.exe` 232143564 字节，SHA256 `6b862007bee9d6d0d6e674e1ecc2468a4dafafa6b8c411bc73db7dbc7186a7d8`；目录版 EXE SHA256 `72a940a577fa977cfff2dad39c798c172ea93deb485be71c179bc2bc62d7a04f`。两个产物 `--selftest` 均为 1.7.6、`selftest=OK`，已替换 `dist` 并启动，窗口标题为「哨兵分段抽帧 1.7.6」。旧 1.6.10 单文件备份在 `build/backup-dist-1.6.10-official/`。
-- 本次只改源码，未重新打包，`dist` 中运行中的 1.6.10 未替换。
 
 ## 2026-12-08 1.6.10 界面细节、切轨位置、GPU/磁盘判定
 
