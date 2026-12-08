@@ -6,7 +6,8 @@
 - 自动检测成功后关闭进度框不再误触发 canceled；只有用户真正点取消才回退 CPU。
 - 相关回归通过；两个 EXE `--selftest` 为 1.8.5、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.5/verified.txt`。
 - 1.8.4 最终产物备份在 `build/local-release-1.8.5\previous-dist-1.8.4`。
-- 1.8.5 源码与发行包同步状态待本次 GitHub 推送后补记。
+- 1.8.5 源码已提交并推送 GitHub `main`（`111349e`）；Release `v1.8.5` 已发布，附件 `SentinelSegmentFrames-1.8.5.exe`（213399338 字节，SHA256 `c0b5ef21dbd2f75393acd102cfc48958a04a377a0e9703addf1d1891ec6ee416`）。
+- 更新按钮未单独复测。
 
 ## 2026-12-08 1.8.4 手动补时间点
 
