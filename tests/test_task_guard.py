@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox        # noqa: E402
 from src.config import Settings                            # noqa: E402
 from src.paths import source_set_dir                        # noqa: E402
 from src.task_outputs import task_output_ref                # noqa: E402
-from src.ui.main_window import MainWindow                   # noqa: E402
+from src.ui.main_window import MainWindow, _SetMerge                  # noqa: E402
 from src.clock import ClockAnchor                          # noqa: E402
 from src.session_backup import load_session_snapshot, save_session_snapshot  # noqa: E402
 from src.set_queue import load_queue as load_set_queue              # noqa: E402
@@ -221,12 +221,14 @@ class TaskGuardTest(unittest.TestCase):
             self.assertTrue(os.path.isfile(
                 os.path.join(output, label, "_记录", "任务快照.json")))
 
-    def test_merge_does_not_start_while_repair_is_running(self):
+    def test_merge_queues_while_repair_is_running(self):
         self.w.cmb_merge_mode.setCurrentIndex(0)
+        self.w.ed_merge_root.setText(self.tmp)
         self.w._repair_task = object()
         self.w._merge_tasks = [{"folder": self.tmp}]
         self.w.start_merge_all()
         self.assertEqual(self.w._merge_queue, [])
+        self.assertTrue(any(isinstance(work, _SetMerge) for work in self.w._set_work))
 
     def test_merge_requires_explicit_mode_selection(self):
         w = self.w

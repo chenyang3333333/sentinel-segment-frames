@@ -137,6 +137,18 @@ class _SetOutput:
 
 
 @dataclass
+class _SetMerge:
+    files: tuple[str, ...]
+    folder: str
+    tasks: list[dict]
+    results: list[dict]
+    settings: Settings
+    merge_root: str
+    merge_mode: str
+    merge_encoder: str
+
+
+@dataclass
 class SourceSetSession:
     """一个素材套的完整会话状态；后台运行时不再散落成多个字段。"""
     files: list[str] = field(default_factory=list)
@@ -847,6 +859,10 @@ class MainWindow(QMainWindow):
         self._frame_task_manifests: list[str] = []
         self._merge_queue: list[str] = []
         self._merge_current_folder = ""
+        self._merge_run_root = ""
+        self._merge_run_mode = ""
+        self._merge_run_encoder = ""
+        self._merge_run_settings: Settings | None = None
         self._merge_results: list[dict] = []
         self._merge_paused = False
         self._merge_stopped = False
@@ -1492,6 +1508,8 @@ class MainWindow(QMainWindow):
             label += " · 扫描已排队"
         if self._waiting_set_output():
             label += " · 任务已排队"
+        if self._current_set_work(_SetMerge):
+            label += " · 合并已排队"
         self.lbl_source_set.setText(label)
         self.lbl_source_set.setToolTip(batch)
         self.btn_open_source_set.setEnabled(batch != output)
@@ -1514,6 +1532,8 @@ class MainWindow(QMainWindow):
                 os.path.basename(os.path.dirname(work.files[0])) if work.files else "未命名")
             if isinstance(work, _SetScan):
                 text = f"扫描 · {name} · {len(work.files)} 路"
+            elif isinstance(work, _SetMerge):
+                text = f"合并 · {name} · {len(work.tasks)} 个镜头"
             else:
                 text = f"输出 · {name} · {len(work.requested)} 条任务"
             listing.addItem(text)
@@ -1756,6 +1776,11 @@ class MainWindow(QMainWindow):
             return {"type": "scan", "files": list(work.files), "folder": work.folder}
         settings = {field.name: getattr(work.settings, field.name)
                     for field in fields(Settings)}
+        if isinstance(work, _SetMerge):
+            return {"type": "merge", "files": list(work.files), "folder": work.folder,
+                    "tasks": work.tasks, "results": work.results,
+                    "merge_root": work.merge_root, "merge_mode": work.merge_mode,
+                    "merge_encoder": work.merge_encoder, "settings": settings}
         requested = [{"key": self._set_job_key(job, work.files), "retry": bool(retry)}
                      for job, retry in work.requested]
         return {"type": "output", "files": list(work.files), "folder": work.folder,
@@ -1777,7 +1802,7 @@ class MainWindow(QMainWindow):
         items = load_set_queue()
         if not items:
             return
-        restored: list[_SetScan | _SetOutput] = []
+        restored: list[_SetScan | _SetOutput | _SetMerge] = []
         for item in items:
             files = [path for path in (item.get("files") or [])
                      if isinstance(path, str) and os.path.isfile(path)]
@@ -1786,6 +1811,20 @@ class MainWindow(QMainWindow):
             folder = str(item.get("folder") or "")
             if item.get("type") == "scan":
                 restored.append(_SetScan(tuple(files), folder, {}))
+                continue
+            if item.get("type") == "merge":
+                tasks = [task for task in (item.get("tasks") or [])
+                         if isinstance(task, dict) and task.get("folder")]
+                if not tasks:
+                    continue
+                restored.append(_SetMerge(
+                    tuple(files), folder, tasks,
+                    [result for result in (item.get("results") or [])
+                     if isinstance(result, dict)],
+                    self._settings_from_queue(item.get("settings")),
+                    str(item.get("merge_root") or ""),
+                    str(item.get("merge_mode") or ""),
+                    str(item.get("merge_encoder") or "")))
                 continue
             snapshot = load_session_snapshot(batch_dir=folder) if folder else None
             jobs = (snapshot or {}).get("jobs")
@@ -1813,7 +1852,7 @@ class MainWindow(QMainWindow):
             return
         answer = QMessageBox.question(
             self, "恢复排队任务",
-            f"上次退出时有 {len(restored)} 个跨套扫描/输出没跑完，现在继续排队？",
+            f"上次退出时有 {len(restored)} 个跨套扫描/输出/合并没跑完，现在继续排队？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes)
         if answer != QMessageBox.StandardButton.Yes:
@@ -2630,7 +2669,7 @@ class MainWindow(QMainWindow):
         suite.addWidget(btn_choose_set)
         self.btn_set_queue = QPushButton("排队 0")
         self.btn_set_queue.setEnabled(False)
-        self.btn_set_queue.setToolTip("查看或取消跨套排队的扫描/输出")
+        self.btn_set_queue.setToolTip("查看或取消跨套排队的扫描/输出/合并")
         self.btn_set_queue.clicked.connect(self.show_set_queue)
         suite.addWidget(self.btn_set_queue)
         self.btn_open_source_set = QPushButton("打开本套输出")
@@ -3618,9 +3657,6 @@ class MainWindow(QMainWindow):
     def start_merge_all(self) -> None:
         if self.cmb_merge_mode.currentData() is None:
             return
-        if self._task_is_running():
-            self.log("warn", "已有任务正在处理，请等待结束后再启动合并。")
-            return
         self._refresh_performance_mode()
         folders = [t["folder"] for t in self._merge_tasks]
         if not folders:
@@ -3632,13 +3668,20 @@ class MainWindow(QMainWindow):
             if not folder:
                 return
             self.ed_merge_root.setText(folder)
+        if self._merge_work_busy():
+            self._enqueue_merge_work(folders)
+            return
         self._merge_paused = False
         self._merge_stopped = False
+        self._merge_run_root = self._selected_merge_root()
+        self._merge_run_mode = self.cmb_merge_mode.currentData() or ""
+        self._merge_run_encoder = self.cmb_merge_encoder.currentData() or ""
+        self._merge_run_settings = None
         self._merge_queue = folders
         self._run_next_merge()
 
     def start_merge_one(self, folder: str) -> None:
-        if self._task_is_running() or self.cmb_merge_mode.currentData() is None:
+        if self.cmb_merge_mode.currentData() is None:
             return
         self._refresh_performance_mode()
         if not self.ed_merge_root.text().strip():
@@ -3647,10 +3690,42 @@ class MainWindow(QMainWindow):
             if not root:
                 return
             self.ed_merge_root.setText(root)
+        if self._merge_work_busy():
+            self._enqueue_merge_work([folder])
+            return
         self._merge_paused = False
         self._merge_stopped = False
+        self._merge_run_root = self._selected_merge_root()
+        self._merge_run_mode = self.cmb_merge_mode.currentData() or ""
+        self._merge_run_encoder = self.cmb_merge_encoder.currentData() or ""
+        self._merge_run_settings = None
         self._merge_queue = [folder]
         self._run_next_merge()
+
+    def _merge_work_busy(self) -> bool:
+        return bool(self._join_task is not None or self._merge_queue
+                    or self._task_is_running() or self._set_work)
+
+    def _enqueue_merge_work(self, folders: list[str]) -> None:
+        wanted = {os.path.normcase(os.path.abspath(path)) for path in folders}
+        tasks = [dict(task) for task in self._merge_tasks
+                 if os.path.normcase(os.path.abspath(task["folder"])) in wanted]
+        if not tasks:
+            return
+        root = self._selected_merge_root() or self.ed_merge_root.text().strip()
+        if not root:
+            return
+        mode = self.cmb_merge_mode.currentData() or ""
+        encoder = self.cmb_merge_encoder.currentData() or ""
+        folder = os.path.abspath(
+            tasks[0].get("source_root") or os.path.dirname(tasks[0]["folder"]))
+        work = _SetMerge(tuple(self.files), folder, tasks, list(self._merge_results),
+                         replace(self.collect_settings()), root, mode, encoder)
+        self._set_work.append(work)
+        self._save_set_queue()
+        self._refresh_source_set_header()
+        self.log("info", f"「{os.path.basename(folder)}」合并已加入队列")
+        self.status_label.setText(f"合并已排队「{os.path.basename(folder)}」")
 
     def retry_selected_merge(self) -> None:
         if not allow_run("retry_selected_merge"):
@@ -3672,6 +3747,10 @@ class MainWindow(QMainWindow):
         if self._task_is_running():
             return
         if not self._merge_queue:
+            self._merge_run_root = ""
+            self._merge_run_mode = ""
+            self._merge_run_encoder = ""
+            self._merge_run_settings = None
             self.cmb_merge_mode.setEnabled(True)
             self.cmb_merge_encoder.setEnabled(True)
             self._refresh_merge_start_button()
@@ -3707,9 +3786,9 @@ class MainWindow(QMainWindow):
             self._run_next_merge()
             return
         name = clean_component(os.path.basename(os.path.normpath(folder)), 80)
-        merge_mode = self.cmb_merge_mode.currentData()
-        encoder = self.cmb_merge_encoder.currentData()
-        merge_root = self._selected_merge_root()
+        merge_mode = self._merge_run_mode or self.cmb_merge_mode.currentData()
+        encoder = self._merge_run_encoder or self.cmb_merge_encoder.currentData()
+        merge_root = self._merge_run_root or self._selected_merge_root()
         source_root = os.path.abspath(task.get("source_root") or folder)
         set_name = os.path.basename(os.path.normpath(source_root))
         direction = self._merge_direction(folder, videos)
@@ -3767,7 +3846,7 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(False)
         self.btn_frames_all.setEnabled(False)
         self.status_label.setText(f"合并 {name}")
-        run_settings = self.collect_settings()
+        run_settings = self._merge_run_settings or self.collect_settings()
         run_settings = self._low_spec_run_settings(run_settings)
         preset = run_settings.preset
         self._join_task = _JoinTask(
@@ -8518,6 +8597,21 @@ class MainWindow(QMainWindow):
                 self.log("info", f"开始扫描「{os.path.basename(work.folder)}」")
                 self._start_batch(list(work.files), "both", force=True)
                 self._refresh_scan_cells()
+                return True
+            if isinstance(work, _SetMerge):
+                self._merge_tasks = [dict(task) for task in work.tasks]
+                self._merge_results = list(work.results)
+                self._merge_run_root = work.merge_root
+                self._merge_run_mode = work.merge_mode
+                self._merge_run_encoder = work.merge_encoder
+                self._merge_run_settings = work.settings
+                self._merge_paused = False
+                self._merge_stopped = False
+                self._merge_queue = [task["folder"] for task in work.tasks]
+                self.refresh_merge_tasks()
+                self.refresh_merge_results()
+                self.log("info", f"开始后台合并「{os.path.basename(work.folder)}」")
+                self._run_next_merge()
                 return True
             visible = self._viewing_set(work)
             jobs = self._jobs if visible else work.jobs
