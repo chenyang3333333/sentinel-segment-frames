@@ -2,11 +2,11 @@
 
 ## 2026-12-08 1.8.4 手动补时间点
 
-- `dist` 已替换为 1.8.4：单文件 213400703 字节，SHA256 `887d1552649996acbc6ff8c476189e682ca9af0c8c9de9551b77cfb039f4dc0b`；目录版 EXE 7025654 字节，SHA256 `bb7e4b8f074c1dd70b3bf62357ded05bcaf8045db6ee335ebc180179f084011f`。
+- `dist` 已替换为 1.8.4：单文件 213401647 字节，SHA256 `af2fa8f9591dc78c3e0c30f5d0126e302fd7dbccb34b32ab9cf7ba22067a77f2`；目录版 EXE 7025654 字节，SHA256 `bb7e4b8f074c1dd70b3bf62357ded05bcaf8045db6ee335ebc180179f084011f`。
 - 新增“补时间点”按钮，播放头手动补锚点，标记“手动补充/盲区估算”。
 - 100 项相关回归通过；两个 EXE `--selftest` 为 1.8.4、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.4/verified.txt`。
 - 1.8.3 最终产物备份在 `build/local-release-1.8.4\previous-dist-1.8.3`。
-- 1.8.4 源码已提交并推送 GitHub `main`（`88baace`）；Release `v1.8.4` 已发布，附件 `SentinelSegmentFrames-1.8.4.exe`（213400703 字节，SHA256 `887d1552649996acbc6ff8c476189e682ca9af0c8c9de9551b77cfb039f4dc0b`）。
+- 1.8.4 源码已提交并推送 GitHub `main`（`ab6820a`）；Release `v1.8.4` 已发布，附件 `SentinelSegmentFrames-1.8.4.exe`（213401647 字节，SHA256 `af2fa8f9591dc78c3e0c30f5d0126e302fd7dbccb34b32ab9cf7ba22067a77f2`）。
 - 更新按钮实测：1.8.3 启动后检测到“1.8.3 → 1.8.4”，弹窗显示 203.5 MiB 和“下载更新”；1.8.4 启动后无新版本提示。
 
 ## 2026-12-08 1.8.3 扫描指纹与 ETA
