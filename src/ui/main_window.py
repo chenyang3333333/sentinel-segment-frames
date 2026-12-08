@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import html
 import json
 import math
@@ -776,6 +777,8 @@ class MainWindow(QMainWindow):
         self._rescan_at: dict[str, float] = {}           # 路径 → 本次会话上次强制重扫时刻
         self._rescan_mtime: dict[str, float] = {}        # 路径 → 重扫时的文件 mtime
         self._rescan_size: dict[str, int] = {}            # 路径 → 重扫时的文件大小
+        self._rescan_hash: dict[str, str] = {}            # 路径 → 首尾指纹
+        self._rescan_started_at = 0.0
         self._clock_progress_text = "时钟 0%"
         # 后台池按 CPU 留出界面余量：低配机不做四路扫描，避免鼠标和播放卡顿。
         cpu = os.cpu_count() or 4
@@ -5675,6 +5678,9 @@ class MainWindow(QMainWindow):
             return None
         if self._file_size(path) != self._rescan_size.get(path):
             return None
+        known_hash = self._rescan_hash.get(path)
+        if known_hash is not None and known_hash != self._file_hash(path):
+            return None
         return max(0.0, time.monotonic() - t)
 
     @staticmethod
@@ -5683,6 +5689,22 @@ class MainWindow(QMainWindow):
             return os.path.getsize(path)
         except OSError:
             return -1
+
+    @staticmethod
+    def _file_hash(path: str) -> str:
+        """首尾各 64KB 的快速内容指纹；小文件整文件读。"""
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                if size <= 131072:
+                    data = f.read()
+                else:
+                    head = f.read(65536)
+                    f.seek(max(0, size - 65536))
+                    data = head + f.read(65536)
+        except OSError:
+            return ""
+        return hashlib.blake2b(data, digest_size=16).hexdigest()
 
     @staticmethod
     def _file_mtime(path: str) -> float:
@@ -5723,6 +5745,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._continue_work_queue)
             return
         self._rescan_queue = tasks
+        self._rescan_started_at = time.monotonic()
         self._rescan_total = len(tasks)
         self._rescan_done = 0
         self._rescan_kind_total = {
@@ -5794,6 +5817,11 @@ class MainWindow(QMainWindow):
                      if value == kind)
         if queued:
             head += f" · 排队 {queued}"
+        if self._rescan_started_at and done >= 1 and total > done:
+            elapsed = time.monotonic() - self._rescan_started_at
+            if elapsed >= 2.0:
+                eta = elapsed / done * (total - done)
+                head += f" · 约剩 {int(max(1.0, eta))}s"
         return head
 
     def _update_scan_labels(self) -> None:
@@ -5907,6 +5935,7 @@ class MainWindow(QMainWindow):
         self._rescan_at[path] = time.monotonic()
         self._rescan_mtime[path] = self._file_mtime(path)
         self._rescan_size[path] = self._file_size(path)
+        self._rescan_hash[path] = self._file_hash(path)
         self._track_pending.discard(path)
         record = self._scan_result_data(path)
         self._record_clock_result(path, anchor, record=record)
@@ -5942,6 +5971,7 @@ class MainWindow(QMainWindow):
         self._rescan_at[path] = time.monotonic()
         self._rescan_mtime[path] = self._file_mtime(path)
         self._rescan_size[path] = self._file_size(path)
+        self._rescan_hash[path] = self._file_hash(path)
         self._track_pending.discard(path)
         self._defect_cache[path] = report
         data = self._scan_result_data(path)

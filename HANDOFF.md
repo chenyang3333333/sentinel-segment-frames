@@ -1,5 +1,13 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-08 1.8.3 扫描指纹与 ETA
+
+- `dist` 已替换为 1.8.3：单文件 213398468 字节，SHA256 `ade52a7a54a4f2602c274b736748b1e5706e522173027bdce5a058124db6d5bf`；目录版 EXE 7023977 字节，SHA256 `b8a7c66adc56822d47a44d225a4ec00854c4012aa9a75f848acbde31f669fc52`。
+- 增量扫描增加首尾 64KB 指纹；扫描标签增加粗略 ETA。
+- 相关回归通过；两个 EXE `--selftest` 为 1.8.3、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.3/verified.txt`。
+- 1.8.2 最终产物备份在 `build/local-release-1.8.3\previous-dist-1.8.2`。
+- 1.8.3 源码与发行包同步状态待本次 GitHub 推送后补记。
+
 ## 2026-12-08 1.8.2 双 OCR 引擎
 
 - `dist` 已替换为 1.8.2：单文件 213398730 字节，SHA256 `0cfe17a011c17a0b7da4e7f145958f9f1e0ac516d03654fdb64a12ee769d7c39`；目录版 EXE 7023156 字节，SHA256 `b3f8f75d99129bf9461f69b7e9196cabdaaf242ab5b7b9f8766fc9e5314cf22ac`。
