@@ -15,10 +15,9 @@ import os
 import subprocess
 import threading
 
-from .ffmpeg_bin import _BELOW_NORMAL, ffmpeg_path
+from .ffmpeg_bin import ffmpeg_path, run_media
 from .paths import cache_dir as app_cache_dir, long_path
 
-_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 # 预览档位：0 = 原画。数字是「短边目标高度」，ffmpeg 按比例缩放，不放大
 QUALITY_CHOICES = (("原画", 0), ("1080p", 1080), ("720p", 720), ("540p", 540))
 _MIN_SRC_HEIGHT = 240          # 源本身就比目标矮时不转，直接播原片
@@ -126,13 +125,13 @@ def build(src: str, height: int, cancel: threading.Event | None = None,
     ]
     try:
         os.makedirs(os.path.dirname(out), exist_ok=True)
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                              creationflags=_CREATE_NO_WINDOW | (_BELOW_NORMAL if low_spec else 0),
-                              timeout=1800)
+        proc = run_media(cmd, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                         timeout=1800, cancel=cancel, kind="encode",
+                         io_paths=(src, tmp))
         if cancel is not None and cancel.is_set():
-            proc = None
-        if proc is not None and proc.returncode != 0:
+            raise InterruptedError("预览代理已取消")
+        if proc.returncode != 0:
             raise RuntimeError(proc.stderr.decode("utf-8", "ignore")[-300:])
         os.replace(tmp, out)
         _prune_cache(os.path.dirname(out))

@@ -67,7 +67,11 @@ def _selftest() -> int:
         lines.append(f"rapidocr_engine=FAIL {exc}")
         failed = True
     try:
+        from PyQt6.QtCore import QCoreApplication
         from PyQt6.QtMultimedia import QMediaDevices
+        # QMediaDevices 需要 QCoreApplication；只枚举不建应用时 Qt 多媒体线程
+        # 会在解释器退出阶段挂住，自检日志写完了进程却退不掉。
+        _selftest_app = QCoreApplication.instance() or QCoreApplication([])
         names = [d.description() for d in QMediaDevices.audioOutputs()]
         lines.append("audio_outputs=" + (",".join(names) or "none"))
     except Exception as exc:  # noqa: BLE001

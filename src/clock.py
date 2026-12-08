@@ -24,13 +24,14 @@ import os
 import re
 import subprocess
 import threading
+from contextlib import nullcontext
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 
-from .ffmpeg_bin import ffmpeg_path
+from .ffmpeg_bin import ffmpeg_path, media_process, run_media
 from .paths import config_dir, long_path
+from .proc_guard import GATE
 
-_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _CACHE_NAME = "clock_cache.json"
 _SCAN_VERSION = 3
 
@@ -355,12 +356,13 @@ def _engine():
     global _ocr_engine, _ocr_failed
     if _ocr_engine is not None:
         return _ocr_engine
-    with _ocr_lock:
+    slot = nullcontext() if threading.current_thread() is threading.main_thread() else GATE.slot()
+    with slot, _ocr_lock:
         if _ocr_engine is not None:
             return _ocr_engine
         try:
             from rapidocr_onnxruntime import RapidOCR
-            _ocr_engine = RapidOCR()
+            _ocr_engine = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
         except Exception as exc:  # noqa: BLE001
             _ocr_failed = True
             raise RuntimeError(f"OCR 引擎不可用：{exc}") from exc
@@ -519,6 +521,12 @@ class _Ocr:
 
     # ---- 对外 ----
     def read_scored(self, png: bytes) -> "tuple[_dt.datetime | None, float | None]":
+        # 识别在媒体子进程之外执行，与它们使用相同的后台槽位。
+        slot = nullcontext() if threading.current_thread() is threading.main_thread() else GATE.slot()
+        with slot:
+            return self._read_scored(png)
+
+    def _read_scored(self, png: bytes) -> "tuple[_dt.datetime | None, float | None]":
         img = _decode(png)
         if img is None:
             return None, None
@@ -558,8 +566,7 @@ class _Ocr:
 def _run_frame_pipe(cmd: list[str], timeout: float) -> tuple[list[float], list[bytes]]:
     """执行输出 PNG 管道的 ffmpeg，返回与 showinfo 一一对应的帧。"""
     try:
-        cp = subprocess.run(cmd, capture_output=True, timeout=timeout,
-                            creationflags=_CREATE_NO_WINDOW)
+        cp = run_media(cmd, capture_output=True, timeout=timeout, kind="scan")
     except subprocess.TimeoutExpired:
         return [], []
     data = cp.stdout or b""
@@ -591,79 +598,77 @@ def _run_frame_pipe_progress(cmd: list[str], timeout: float, duration: float,
                              ) -> tuple[list[float], list[bytes]]:
     """边顺序解码边报告 out_time；超时或尾部报错时保留已解出的完整帧。"""
     try:
-        cp = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=_CREATE_NO_WINDOW)
+        with media_process(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           kind="scan") as cp:
+            out_chunks: list[bytes] = []
+            err_chunks: list[bytes] = []
+            timed_out = False
+
+            def _read_out() -> None:
+                while True:
+                    chunk = cp.stdout.read(65536) if cp.stdout is not None else b""
+                    if not chunk:
+                        break
+                    out_chunks.append(chunk)
+
+            def _read_err() -> None:
+                while True:
+                    line = cp.stderr.readline() if cp.stderr is not None else b""
+                    if not line:
+                        break
+                    err_chunks.append(line)
+                    text = line.decode("utf-8", "replace").strip()
+                    if duration <= 0:
+                        continue
+                    seconds: float | None = None
+                    if text.startswith("out_time_us="):
+                        raw = text.split("=", 1)[1]
+                        if raw not in ("N/A", ""):
+                            try:
+                                seconds = int(raw) / 1_000_000.0
+                            except ValueError:
+                                seconds = None
+                    elif text.startswith("out_time="):
+                        value = text.split("=", 1)[1]
+                        try:
+                            h, m, s = value.split(":")
+                            seconds = int(h) * 3600 + int(m) * 60 + float(s)
+                        except (TypeError, ValueError):
+                            seconds = None
+                    if seconds is not None and on_progress is not None:
+                        try:
+                            on_progress(max(0.0, min(0.99, seconds / duration)))
+                        except Exception:  # noqa: BLE001
+                            pass
+
+            out_thread = threading.Thread(target=_read_out, daemon=True)
+            err_thread = threading.Thread(target=_read_err, daemon=True)
+            out_thread.start()
+            err_thread.start()
+            try:
+                cp.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                cp.kill()
+                cp.wait()
+            finally:
+                out_thread.join(timeout=2.0)
+                err_thread.join(timeout=2.0)
+                try:
+                    if cp.stdout is not None:
+                        cp.stdout.close()
+                    if cp.stderr is not None:
+                        cp.stderr.close()
+                except OSError:
+                    pass
+            data = b"".join(out_chunks)
+            stderr_text = b"".join(err_chunks).decode("utf-8", "replace")
+            pts, frames = _split_frame_pipe(data, stderr_text)
+            if (timed_out or cp.returncode != 0) and not frames:
+                return [], []
+            return pts, frames
     except OSError:
         return [], []
-
-    out_chunks: list[bytes] = []
-    err_chunks: list[bytes] = []
-    timed_out = False
-
-    def _read_out() -> None:
-        while True:
-            chunk = cp.stdout.read(65536) if cp.stdout is not None else b""
-            if not chunk:
-                break
-            out_chunks.append(chunk)
-
-    def _read_err() -> None:
-        while True:
-            line = cp.stderr.readline() if cp.stderr is not None else b""
-            if not line:
-                break
-            err_chunks.append(line)
-            text = line.decode("utf-8", "replace").strip()
-            if duration <= 0:
-                continue
-            seconds: float | None = None
-            if text.startswith("out_time_us="):
-                raw = text.split("=", 1)[1]
-                if raw not in ("N/A", ""):
-                    try:
-                        seconds = int(raw) / 1_000_000.0
-                    except ValueError:
-                        seconds = None
-            elif text.startswith("out_time="):
-                value = text.split("=", 1)[1]
-                try:
-                    h, m, s = value.split(":")
-                    seconds = int(h) * 3600 + int(m) * 60 + float(s)
-                except (TypeError, ValueError):
-                    seconds = None
-            if seconds is not None and on_progress is not None:
-                try:
-                    on_progress(max(0.0, min(0.99, seconds / duration)))
-                except Exception:  # noqa: BLE001
-                    pass
-
-    out_thread = threading.Thread(target=_read_out, daemon=True)
-    err_thread = threading.Thread(target=_read_err, daemon=True)
-    out_thread.start()
-    err_thread.start()
-    try:
-        cp.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        cp.kill()
-        cp.wait()
-    finally:
-        out_thread.join(timeout=2.0)
-        err_thread.join(timeout=2.0)
-        try:
-            if cp.stdout is not None:
-                cp.stdout.close()
-            if cp.stderr is not None:
-                cp.stderr.close()
-        except OSError:
-            pass
-    data = b"".join(out_chunks)
-    stderr_text = b"".join(err_chunks).decode("utf-8", "replace")
-    pts, frames = _split_frame_pipe(data, stderr_text)
-    if (timed_out or cp.returncode != 0) and not frames:
-        return [], []
-    return pts, frames
 
 
 def grab_head_frames(path: str, count: int = 48,
@@ -714,8 +719,7 @@ def grab_frame_at(path: str, seconds: float, timeout: float = 60.0) -> tuple[flo
         "-fps_mode", "passthrough",
         "-f", "image2pipe", "-vcodec", "png", "-",
     ]
-    cp = subprocess.run(cmd, capture_output=True, timeout=timeout,
-                        creationflags=_CREATE_NO_WINDOW)
+    cp = run_media(cmd, capture_output=True, timeout=timeout, kind="scan")
     pts = [float(v) for v in _PTS_RE.findall(cp.stderr.decode("utf-8", "replace"))]
     data = cp.stdout or b""
     start = data.find(_PNG_SIG)

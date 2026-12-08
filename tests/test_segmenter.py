@@ -85,6 +85,29 @@ class SegmentCommandTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(calls, ["h264_mf", "libx264"])
 
+    def test_hard_timeout_scales_and_hardware_uses_gpu_lane(self):
+        """超时重试放宽看门狗上限；硬件编码走 GPU 会话池。"""
+        settings = replace(
+            Settings(), hardware_encoder="h264_mf", precision_mode="encode")
+        seen = []
+
+        def fake_ffmpeg(args, **kwargs):
+            seen.append((kwargs.get("kind"), kwargs.get("hard_timeout"),
+                         kwargs.get("io_paths")))
+            with open(args[-1], "wb") as f:
+                f.write(b"ok")
+            return 0, ""
+
+        out = os.path.join(tempfile.gettempdir(), "sentinel_seg_scale.mp4")
+        with mock.patch("src.segmenter.run_ffmpeg", side_effect=fake_ffmpeg):
+            rc, _err = run_segment(
+                self.info, self.seg, out, "mp4", settings, hard_scale=2.0)
+        self.assertEqual(rc, 0)
+        kind, hard, io_paths = seen[0]
+        self.assertEqual(kind, "gpu")
+        self.assertGreaterEqual(hard, (self.seg.dur * 20.0 + 300.0) * 2.0 - 1e-6)
+        self.assertEqual(io_paths[0], self.info.path)
+
     def test_auto_encoder_benchmarks_once_and_persists_fastest(self):
         settings = replace(
             Settings(), hardware_encoder="auto", auto_encoder_choice="")

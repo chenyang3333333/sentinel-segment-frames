@@ -110,19 +110,41 @@ def resolve_snapshot_paths(data: dict, snapshot: str | os.PathLike) -> dict:
     return result
 
 
+def _current_rev(batch_dir: str = "") -> int:
+    """当前快照修订号；没有快照或旧快照按 0 起算。"""
+    try:
+        with open(_path(batch_dir=batch_dir), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    try:
+        return max(0, int(data.get("rev") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def save_session_snapshot(jobs: list[dict], marks: dict,
                           files: list[str], clean: bool = False,
                           manual: bool = False,
                           context: dict | None = None, *,
-                          batch_dir: str = "") -> tuple[bool, str]:
+                          batch_dir: str = "",
+                          expected_rev: int | None = None) -> tuple[bool, str]:
     """原子写入任务快照。jobs/marks/files 由主窗口整理好传入。
 
     clean=True 表示正常退出：下次启动不再恢复（任务列表从空开始）；
     False 表示会话仍在进行（编辑中/开跑前）：异常退出后启动会恢复。
+    expected_rev 用于“读-改-写”场景：快照在此期间被别的操作改过时返回失败，
+    调用方可以重读后合并，避免后台扫描把切套刚保存的任务覆盖掉。
     返回 (成功?, 失败原因)；失败时主文件保持上一次的完整内容，不受影响。
     """
+    current_rev = _current_rev(batch_dir)
+    if expected_rev is not None and current_rev != expected_rev:
+        return False, "快照已被其他操作更新，请重试"
     data = {
         "version": _VERSION,
+        "rev": current_rev + 1,
         "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "clean": bool(clean),
         "manual": bool(manual),

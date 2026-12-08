@@ -1428,14 +1428,12 @@ class PreviewPane(QWidget):
         if not self.path:
             return None
         try:
-            import subprocess
-
-            from ..ffmpeg_bin import _CREATE_NO_WINDOW, ffmpeg_path
-            cp = subprocess.run(
+            from ..ffmpeg_bin import ffmpeg_path, run_media
+            cp = run_media(
                 [ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-ss", f"{seconds:.3f}",
-                 "-i", long_path(self.path), "-frames:v", "1", "-f", "image2pipe",
-                 "-vcodec", "png", "-"],
-                capture_output=True, timeout=30, creationflags=_CREATE_NO_WINDOW,
+                 "-threads", "1", "-i", long_path(self.path), "-frames:v", "1",
+                 "-f", "image2pipe", "-vcodec", "png", "-threads", "1", "-"],
+                capture_output=True, timeout=30, foreground=True, kind="preview",
             )
             if cp.returncode == 0 and cp.stdout:
                 img = QImage.fromData(cp.stdout, "PNG")
@@ -1754,6 +1752,9 @@ class VideoPlayer(QWidget):
         self.stack.setCurrentWidget(self.video)
         self.player.setSource(QUrl.fromLocalFile(os.path.abspath(self.play_path)))
         self.player.setPosition(int(self._start_at * 1000))
+        if self._start_at > 0 and self.slider.maximum() > 0:
+            self.slider.setValue(min(int(self._start_at * 1000),
+                                     self.slider.maximum()))
         self.lbl_time.setText("加载中…")
 
     def stop(self) -> None:
@@ -1984,6 +1985,8 @@ class VideoPlayer(QWidget):
     def _on_dur(self, ms: int) -> None:
         self.slider.setRange(0, max(0, ms))
         self.slider.set_duration(ms / 1000.0)
+        if self._start_at > 0 and self._ignore_positions:
+            self.slider.setValue(min(int(self._start_at * 1000), max(0, ms)))
         if ms > 0:
             self.durationChanged.emit(ms / 1000.0)
             if not self._frame_mode:
@@ -2012,6 +2015,9 @@ class VideoPlayer(QWidget):
             self._want_first = False
             # 解出目标位置那一帧用于显示（切轨道时停在原进度，不退回片头），不自动播放
             self.player.setPosition(int(self._start_at * 1000))
+            if self._start_at > 0 and self.slider.maximum() > 0:
+                self.slider.setValue(min(int(self._start_at * 1000),
+                                         self.slider.maximum()))
             if self._play_when_loaded:
                 self._play_when_loaded = False
                 self.player.play()

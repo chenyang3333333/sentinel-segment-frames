@@ -6,7 +6,9 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
+from dataclasses import fields
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -22,6 +24,7 @@ from src.task_outputs import task_output_ref                # noqa: E402
 from src.ui.main_window import MainWindow                   # noqa: E402
 from src.clock import ClockAnchor                          # noqa: E402
 from src.session_backup import load_session_snapshot, save_session_snapshot  # noqa: E402
+from src.set_queue import load_queue as load_set_queue              # noqa: E402
 from src.worker import JobWorker                            # noqa: E402
 
 
@@ -263,6 +266,188 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual(self.w.files, [source])
         self.assertEqual(self.w._jobs[0]["name"], "靠近")
         self.assertIn(os.path.basename(batch), self.w.lbl_source_set.text())
+
+    def test_switch_accepts_snapshot_after_source_mtime_changes(self):
+        """素材被复制/touch 后 size 或 mtime 变了，仍按快照目录切回去。"""
+        source = os.path.join(self.tmp, "前.mp4")
+        with open(source, "wb") as f:
+            f.write(b"fixture")
+        output = os.path.join(self.tmp, "输出")
+        os.makedirs(output, exist_ok=True)
+        self.w.ed_out.setText(output)
+        self.w.files = [source]
+        self.w._jobs = [{"no": 1, "name": "靠近", "master": source,
+                         "ranges": "00:00:01-00:00:02"}]
+        self.assertTrue(self.w.save_current_tasks())
+        batch = source_set_dir(output, [source])
+        self.w.clear_queue()
+        self.w._jobs = []
+        os.utime(source, (time.time() + 30, time.time() + 30))
+        with mock.patch.object(self.w, "_start_probe"), \
+                mock.patch.object(self.w, "_prefetch_siblings"):
+            self.w._switch_source_set(batch, output)
+        self.assertEqual(self.w.files, [source])
+        self.assertEqual(self.w._jobs[0]["name"], "靠近")
+        self.assertIn(os.path.basename(batch), self.w.lbl_source_set.text())
+
+    def test_switch_raw_folder_reuses_snapshot_after_mtime_changes(self):
+        """直接选素材文件夹时，也要找回旧的套，而不是新建 _2 目录。"""
+        source = os.path.join(self.tmp, "前.mp4")
+        with open(source, "wb") as f:
+            f.write(b"fixture")
+        output = os.path.join(self.tmp, "输出")
+        os.makedirs(output, exist_ok=True)
+        self.w.ed_out.setText(output)
+        self.w.files = [source]
+        self.w._jobs = [{"no": 1, "name": "靠近", "master": source,
+                         "ranges": "00:00:01-00:00:02"}]
+        self.assertTrue(self.w.save_current_tasks())
+        batch = source_set_dir(output, [source])
+        self.w.clear_queue()
+        self.w._jobs = []
+        os.utime(source, (time.time() + 30, time.time() + 30))
+        with mock.patch.object(self.w, "_start_probe"), \
+                mock.patch.object(self.w, "_prefetch_siblings"):
+            self.w._switch_source_set(self.tmp, output)
+        self.assertEqual(self.w.files, [source])
+        self.assertIn(os.path.basename(batch), self.w.lbl_source_set.text())
+        self.assertFalse(os.path.isdir(batch + "_2"))
+
+    def test_switch_relinks_missing_source_by_filename(self):
+        """旧套素材丢了，选择新文件夹后按同名文件恢复并改写快照。"""
+        old_folder = os.path.join(self.tmp, "旧")
+        new_folder = os.path.join(self.tmp, "新")
+        os.makedirs(old_folder)
+        os.makedirs(new_folder)
+        old = os.path.join(old_folder, "前.mp4")
+        with open(old, "wb") as f:
+            f.write(b"fixture")
+        output = os.path.join(self.tmp, "输出")
+        os.makedirs(output, exist_ok=True)
+        self.w.ed_out.setText(output)
+        self.w.files = [old]
+        self.w._jobs = [{"no": 1, "name": "靠近", "master": old,
+                         "ranges": "00:00:01-00:00:02"}]
+        self.assertTrue(self.w.save_current_tasks())
+        batch = source_set_dir(output, [old])
+        self.w.clear_queue()
+        self.w._jobs = []
+        os.remove(old)
+        new = os.path.join(new_folder, "前.mp4")
+        with open(new, "wb") as f:
+            f.write(b"fixture")
+        with mock.patch.object(self.w, "_start_probe"), \
+                mock.patch.object(self.w, "_prefetch_siblings"), \
+                mock.patch.object(QMessageBox, "question",
+                                  return_value=QMessageBox.StandardButton.Yes), \
+                mock.patch.object(QMessageBox, "warning") as warn, \
+                mock.patch("src.ui.main_window.QFileDialog.getExistingDirectory",
+                           return_value=new_folder):
+            self.w._switch_source_set(batch, output)
+        warn.assert_not_called()
+        self.assertEqual(self.w.files, [new])
+        self.assertEqual(self.w._jobs[0]["master"], new)
+        self.assertEqual(load_session_snapshot(batch_dir=batch)["files"], [new])
+
+    def test_scan_completion_merges_results_when_set_files_changed(self):
+        """扫描期间套里增删了素材，已扫到的路径仍要写回快照。"""
+        a = os.path.join(self.tmp, "前.mp4")
+        with open(a, "wb") as f:
+            f.write(b"a")
+        output = os.path.join(self.tmp, "输出")
+        os.makedirs(output, exist_ok=True)
+        batch = source_set_dir(output, [a])
+        self.assertTrue(save_session_snapshot([], {}, [a], batch_dir=batch)[0])
+        self.w._active_set_scan = SimpleNamespace(files=("other",), folder=batch, media={})
+        self.w._set_scan_updates = {
+            a: {"clock_done": True, "jumps": [{"pts": 1.0, "delta": 2.0}]},
+            os.path.join(self.tmp, "已删除.mp4"): {"clock_done": True},
+        }
+        self.w._save_completed_scan(SimpleNamespace(folder=batch, files=(a, "gone.mp4")))
+        data = load_session_snapshot(batch_dir=batch)
+        self.assertIn(a, data["scan_records"])
+        self.assertNotIn(os.path.join(self.tmp, "已删除.mp4"), data["scan_records"])
+        self.assertEqual(data["scan_records"][a]["jumps"][0]["delta"], 2.0)
+
+    def test_parallel_scan_starts_while_output_running_when_enabled(self):
+        source = os.path.join(self.tmp, "前.mp4")
+        with open(source, "wb") as f:
+            f.write(b"fixture")
+        output = os.path.join(self.tmp, "输出")
+        os.makedirs(output, exist_ok=True)
+        self.w.files = [source]
+        self.w.ed_out.setText(output)
+        self.w.settings.parallel_scan = True
+        self.w.worker = mock.Mock(cancelled=False)
+        try:
+            with mock.patch.object(self.w, "_start_batch") as start:
+                self.w.scan_all_queue()
+            start.assert_called_once()
+            self.assertIsNotNone(self.w._active_set_scan)
+            self.assertFalse(self.w._set_work)
+        finally:
+            self.w.worker = None
+            self.w._active_set_scan = None
+
+    def test_set_queue_survives_new_window(self):
+        """跨套扫描入队后落盘，新窗口能恢复。"""
+        source = os.path.join(self.tmp, "前.mp4")
+        with open(source, "wb") as f:
+            f.write(b"fixture")
+        output = os.path.join(self.tmp, "输出")
+        os.makedirs(output, exist_ok=True)
+        self.w.files = [source]
+        self.w.ed_out.setText(output)
+        with mock.patch.object(self.w, "_start_batch"), \
+                mock.patch.object(self.w, "_continue_work_queue"):
+            self.w.scan_all_queue()
+        self.assertIn("排队 1", self.w.btn_set_queue.text())
+        items = load_set_queue()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["type"], "scan")
+        self.assertEqual(items[0]["files"], [source])
+
+        self.w._set_work.clear()
+        with mock.patch.object(QMessageBox, "question",
+                               return_value=QMessageBox.StandardButton.Yes), \
+                mock.patch.object(self.w, "_continue_work_queue"):
+            self.w._restore_set_queue()
+        self.assertEqual(len(self.w._set_work), 1)
+
+    def test_switch_restores_per_set_settings_and_output_root(self):
+        """每套的采样参数和输出根跟着快照走，不沿用上一套的全局值。"""
+        base = Path(self.tmp)
+        first, second = base / "甲", base / "乙"
+        for folder in (first, second):
+            folder.mkdir()
+        a = first / "前.mp4"
+        b = second / "前.mp4"
+        a.write_bytes(b"a")
+        b.write_bytes(b"b")
+        out1, out2 = base / "输出1", base / "输出2"
+        out1.mkdir()
+        out2.mkdir()
+        batch1 = source_set_dir(str(out1), [str(a)], create=True)
+        batch2 = source_set_dir(str(out2), [str(b)], create=True)
+        s1 = Settings(sampling_mode="time", frame_interval=1.0, output_root=str(out1))
+        s2 = Settings(sampling_mode="count", sampling_value=5, output_root=str(out2))
+        self.assertTrue(save_session_snapshot(
+            [], {}, [str(a)], batch_dir=batch1,
+            context={"settings": {f.name: getattr(s1, f.name) for f in fields(Settings)},
+                     "output_root": str(out1)})[0])
+        self.assertTrue(save_session_snapshot(
+            [], {}, [str(b)], batch_dir=batch2,
+            context={"settings": {f.name: getattr(s2, f.name) for f in fields(Settings)},
+                     "output_root": str(out2)})[0])
+        self.w.files = [str(a)]
+        self.w.ed_out.setText(str(out1))
+        with mock.patch.object(self.w, "_start_probe"), \
+                mock.patch.object(self.w, "_prefetch_siblings"):
+            self.w._switch_source_set(batch2, str(out1))
+        self.assertEqual(self.w.files, [str(b)])
+        self.assertEqual(self.w.settings.sampling_mode, "count")
+        self.assertEqual(self.w.settings.sampling_value, 5)
+        self.assertEqual(self.w.ed_out.text(), str(out2))
 
     def test_switch_during_processing_keeps_run_and_new_set_separate(self):
         w = self.w

@@ -122,7 +122,9 @@ class ProxyBuildTest(_CacheIsolated):
             self.skipTest("没有可用的 ffmpeg/ffprobe")
 
     def test_生成的低画质代理确实更低(self):
-        with patch("src.preview_proxy.subprocess.run", wraps=subprocess.run) as run:
+        from src.ffmpeg_bin import run_media
+
+        with patch("src.preview_proxy.run_media", wraps=run_media) as run:
             out = build(self.src, 240, low_spec=True)
             cmd = run.call_args.args[0]
             self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-threads"],
@@ -210,6 +212,14 @@ class VideoPlayerQualityTest(_CacheIsolated):
         p.set_quality(0)
         p.open(src, 25.0, 0, start=0.0, src_height=2160)
         self.assertEqual(p.play_path, src)
+
+    def test_切轨目标位置先显示在进度条(self):
+        p = self._player()
+        p._start_at = 180.2
+        p._ignore_positions = True
+        p._on_dur(600000)
+        self.assertEqual(p.slider.value(), 180200)
+        p.deleteLater()
 
     def test_切轨加载期间忽略归零位置直到目标点(self):
         p = self._player()

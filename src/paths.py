@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "哨兵分段抽帧"
-TOOL_VERSION = "1.6.6"
+TOOL_VERSION = "1.6.10"
 
 _ALLOWED: set[str] = set()
 
@@ -80,6 +80,13 @@ def source_set_dir(root: str, files: list[str], *, create: bool = False) -> str:
         parent.mkdir(parents=True, exist_ok=True)
     if not parent.is_dir():
         return root
+    folders = sorted({os.path.dirname(os.path.abspath(path)) for path in files},
+                     key=os.path.normcase)
+    try:
+        common = os.path.commonpath(folders)
+    except ValueError:
+        common = ""
+    label = Path(common).name or Path(folders[0]).name or Path(files[0]).stem
     marker = ".source-set"
     for folder in parent.iterdir():
         if not folder.is_dir() or folder.is_symlink():
@@ -89,15 +96,33 @@ def source_set_dir(root: str, files: list[str], *, create: bool = False) -> str:
                 return str(folder)
         except (OSError, UnicodeError):
             continue
+    # 输出根里已有同编号目录（如 062）时直接并进去，不再生成 062_2。
+    source_dirs = {os.path.realpath(folder) for folder in folders}
+
+    def reuse(folder: Path) -> str:
+        if create:
+            try:
+                (folder / marker).write_text(identity, encoding="ascii")
+            except OSError:
+                pass
+        return str(folder)
+
+    if label.isdigit():
+        parent_real = os.path.realpath(parent)
+        if (parent.name == label and parent.is_dir()
+                and parent_real not in source_dirs):
+            return reuse(parent)
+        named = parent / label
+        if (named.is_dir() and not named.is_symlink()
+                and os.path.realpath(named) not in source_dirs):
+            try:
+                existing = (named / marker).read_text(encoding="ascii").strip()
+            except (OSError, UnicodeError):
+                existing = ""
+            if not existing or existing in identities:
+                return reuse(named)
     if not create:
         return root
-    folders = sorted({os.path.dirname(os.path.abspath(path)) for path in files},
-                     key=os.path.normcase)
-    try:
-        common = os.path.commonpath(folders)
-    except ValueError:
-        common = ""
-    label = Path(common).name or Path(folders[0]).name or Path(files[0]).stem
     number = 1
     while True:
         folder = parent / (label if number == 1 else f"{label}_{number}")

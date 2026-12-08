@@ -48,6 +48,7 @@ class Settings:
     frames_output_root: str = ""           # 独立抽帧输出根；空表示写回各任务原目录
     container_mode: str = "mp4"           # 导出视频统一为 MP4
     concurrency: int = 2                  # 无损模式并发段数
+    gpu_sessions: int = 0                 # 硬件编码并发；0=按设备自动（核显1/独显2）
     crf: int = 20
     preset: str = "medium"
     hardware_encoder: str = "cpu"         # cpu | auto | h264_nvenc | h264_qsv | h264_amf | h264_mf
@@ -58,6 +59,7 @@ class Settings:
     eta_samples: int = 0
     base_wallclock: str = ""              # 视频 0 点对应的墙钟时间，可空
     verify_after: bool = True
+    parallel_scan: bool = False           # 输出/合并运行时是否允许同时扫描
     keep_pts: bool = False                # 段文件保留画面时间轴（start_time=当天秒）；
                                           # 默认关闭：时间轴从 0 开始，播放器兼容性最好
     # 界面
@@ -71,6 +73,7 @@ class Settings:
     task_sheet_path: str = ""             # 已记住的拍摄表文件；文件失效时重新选择
     task_sheet_pinned: bool = False       # 固定拍摄表路径后不能取消
     batch_name_history: dict[str, list[str]] = field(default_factory=dict)
+    batch_name_hidden: dict[str, list[str]] = field(default_factory=dict)
     source_set_history: list[str] = field(default_factory=list)
     ui_split: str = ""                   # 四处分栏的尺寸 JSON：下次启动照原样恢复
 

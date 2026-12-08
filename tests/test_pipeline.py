@@ -30,7 +30,7 @@ from PyQt6.QtWidgets import QApplication                       # noqa: E402
 from src.config import Settings                                 # noqa: E402
 from src.manifest import SegmentRow                             # noqa: E402
 from src.planner import PlanStats, Segment                      # noqa: E402
-from src.proc_guard import encode_threads, limit, set_limit      # noqa: E402
+from src.proc_guard import GATE, encode_threads, limit, set_limit      # noqa: E402
 from src.worker import JobWorker, OsdUnreadableError             # noqa: E402
 
 _app = QApplication.instance() or QApplication([])
@@ -236,7 +236,7 @@ class PipelineTest(unittest.TestCase):
                 pool = ThreadPoolExecutor(max_workers=expected_workers)
 
                 def fake_cut(_info, _seg, out_path, *_args, **_kwargs):
-                    budgets.append((limit(), encode_threads(8)))
+                    budgets.append((GATE.heavy_capacity, encode_threads(8)))
                     with open(out_path, "wb") as f:
                         f.write(b"segment")
                     return 0, ""

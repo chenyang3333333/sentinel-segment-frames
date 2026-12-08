@@ -341,7 +341,7 @@ class TestFindPtsForEpoch(unittest.TestCase):
         from unittest import mock
         from src.clock import _run_frame_pipe
 
-        with mock.patch("src.clock.subprocess.run",
+        with mock.patch("src.clock.run_media",
                         side_effect=subprocess.TimeoutExpired("ffmpeg", 1)):
             self.assertEqual(_run_frame_pipe(["ffmpeg"], 1.0), ([], []))
 
@@ -663,8 +663,10 @@ class TestScanJumps(unittest.TestCase):
             def close(self):
                 pass
 
+        from contextlib import nullcontext
+
         seen = []
-        with mock.patch("src.clock.subprocess.Popen", return_value=_FakeProc()):
+        with mock.patch("src.clock.media_process", return_value=nullcontext(_FakeProc())):
             pts, frames = _run_frame_pipe_progress(
                 ["ffmpeg"], 1.0, 200.0, on_progress=seen.append)
         self.assertEqual(pts, [10.0, 100.0])

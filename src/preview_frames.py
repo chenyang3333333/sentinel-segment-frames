@@ -9,7 +9,7 @@ from bisect import bisect_right
 from dataclasses import dataclass
 
 from .clock import _split_frame_pipe
-from .ffmpeg_bin import _BELOW_NORMAL, _CREATE_NO_WINDOW, ffmpeg_path
+from .ffmpeg_bin import ffmpeg_path, media_process
 from .paths import long_path
 
 _WINDOW_FRAMES = 32
@@ -50,10 +50,10 @@ def _read_window(path: str, start: float, height: int,
         "-frames:v", str(_WINDOW_FRAMES), "-fps_mode", "passthrough",
         "-c:v", "png", "-threads", "1", "-compression_level", "1", "-f", "image2pipe", "-",
     ]
-    deadline = time.monotonic() + 8
     try:
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              creationflags=_CREATE_NO_WINDOW | _BELOW_NORMAL) as proc:
+        with media_process(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           foreground=True, kind="preview", cancel=cancel) as proc:
+            deadline = time.monotonic() + 8
             while True:
                 if cancel.is_set() or time.monotonic() >= deadline:
                     proc.kill()

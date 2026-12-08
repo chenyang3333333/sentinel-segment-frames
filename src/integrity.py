@@ -21,12 +21,10 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from .ffmpeg_bin import ffprobe_path, run_ffprobe
+from .ffmpeg_bin import ffprobe_path, media_process, run_ffprobe
 from .mp4index import read_track_index
 from .paths import config_dir, long_path
 
-_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
-_BELOW_NORMAL = 0x00004000 if os.name == "nt" else 0
 GAP_RATIO = 1.55          # 间隔超过「一帧」的 1.55 倍就算丢了帧（25fps: 40→62ms）
 MILD_DROP_RATIO = 1.20    # 连续偏慢超过 1.20 倍且持续 >=1s 判定为降帧
 _MAX_DEFECTS = 4000       # 事件上限，坏得离谱的文件不至于把界面拖死
@@ -261,44 +259,40 @@ def _list_packet_pts(path: str, duration: float = 0.0,
             append_pts(line)
     else:
         try:
-            cp = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
-                creationflags=_CREATE_NO_WINDOW | _BELOW_NORMAL,
-            )
+            with media_process(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, encoding="utf-8", errors="replace") as cp:
+                errors: list[str] = []
+
+                def read_packets() -> None:
+                    origin = None
+                    last_emit = time.monotonic() - 1
+                    with cp.stdout as stream:
+                        for line in stream:
+                            if not append_pts(line):
+                                if line.strip() not in ("", "N/A") and len(errors) < 5:
+                                    errors.append(line.strip())
+                                continue
+                            if origin is None:
+                                origin = pts[-1]
+                            now = time.monotonic()
+                            if now - last_emit >= 0.25:
+                                on_progress(max(0.0, min(0.99, (pts[-1] - origin) / duration)))
+                                last_emit = now
+
+                reader = threading.Thread(target=read_packets, daemon=True)
+                reader.start()
+                try:
+                    cp.wait(timeout=_PACKET_SCAN_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    cp.kill()
+                    cp.wait()
+                    reader.join()
+                    return [], "ffprobe 超时"
+                reader.join()
+                if cp.returncode != 0:
+                    return [], f"ffprobe 读取失败：{' '.join(errors) or '无输出'}"
         except OSError as exc:
             return [], f"ffprobe 启动失败：{exc}"
-
-        errors: list[str] = []
-
-        def read_packets() -> None:
-            origin = None
-            last_emit = time.monotonic() - 1
-            with cp.stdout as stream:
-                for line in stream:
-                    if not append_pts(line):
-                        if line.strip() not in ("", "N/A") and len(errors) < 5:
-                            errors.append(line.strip())
-                        continue
-                    if origin is None:
-                        origin = pts[-1]
-                    now = time.monotonic()
-                    if now - last_emit >= 0.25:
-                        on_progress(max(0.0, min(0.99, (pts[-1] - origin) / duration)))
-                        last_emit = now
-
-        reader = threading.Thread(target=read_packets, daemon=True)
-        reader.start()
-        try:
-            cp.wait(timeout=_PACKET_SCAN_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            cp.kill()
-            cp.wait()
-            reader.join()
-            return [], "ffprobe 超时"
-        reader.join()
-        if cp.returncode != 0:
-            return [], f"ffprobe 读取失败：{' '.join(errors) or '无输出'}"
     pts.sort()
     if pts and pts[0] != 0.0:
         origin = pts[0]

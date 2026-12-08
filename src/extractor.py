@@ -16,7 +16,7 @@ import os
 import shutil
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
@@ -115,26 +115,38 @@ def _unlink(path: str) -> None:
 
 def grab_frame(source: str, abs_seconds: float, out_path: str, quality: int = 2,
                scale: str | None = None, log_path: str | None = None,
-               retries: int = 0) -> tuple[bool, str]:
+               retries: int = 0, cancel: threading.Event | None = None) -> tuple[bool, str]:
     """从源视频精确取某绝对时间的一帧。返回 (是否成功, 失败原因)。
 
     失败不是直接放弃：先按同一命令重试 `retries` 次（瞬时 IO 故障），
     再换两种 seek 口径各试一次（索引异常 / 贴片尾）。三层都失败才算失败。
+    取消事件会一路传到 ffmpeg：排队中的请求立刻放弃，运行中的进程由看门狗
+    结束，换 seek 口径前也会再检查一次，避免停止后继续起新进程。
     """
     ext = os.path.splitext(out_path)[1].lower()
     err = ""
     rc = -1
+    if cancel is not None and cancel.is_set():
+        return False, "已取消"
     for i, variant in enumerate(("fast", "accurate", "double")):
+        if cancel is not None and cancel.is_set():
+            return False, "已取消"
         tries = max(0, retries) + 1 if i == 0 else 1
         args = _seek_args(source, abs_seconds, out_path, quality, scale, ext, variant)
         for _ in range(tries):
+            if cancel is not None and cancel.is_set():
+                return False, "已取消"
             try:
                 # 单帧正常几秒就完；20s 没心跳多半是句柄/解码卡死，直接掐掉重试
                 rc, err = run_ffmpeg(args, log_path=log_path, stall_timeout=20.0,
-                                     hard_timeout=120.0,
+                                     hard_timeout=120.0, cancel=cancel,
+                                     kind="extract",
+                                     io_paths=(source, out_path),
                                      tag=os.path.basename(out_path))
             except Exception as exc:  # noqa: BLE001
                 rc, err = -1, str(exc)
+            if rc == -2 or (cancel is not None and cancel.is_set()):
+                return False, "已取消"
             if rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
                 return True, ""
             _unlink(out_path)                 # 半截文件，免得被当成成功
@@ -143,24 +155,29 @@ def grab_frame(source: str, abs_seconds: float, out_path: str, quality: int = 2,
 
 def _rescue_frame(source: str, abs_sec: float, out_path: str, seg: Segment,
                   quality: int, scale: str | None, log_path: str | None,
-                  fps: float, alt_source: str = "") -> tuple[bool, str]:
+                  fps: float, alt_source: str = "",
+                  cancel: threading.Event | None = None) -> tuple[bool, str]:
     """三层 seek 都失败后的兜底：先取邻近帧，再从已切好的段文件取。
 
     返回 (是否成功, 备注)。备注写进 _index.csv，标明这一张不是原定点。
     """
+    if cancel is not None and cancel.is_set():
+        return False, ""
     frame = 1.0 / fps if fps > 0 else 0.04
     for k in (-1, 1, -2, 2):
         cand = abs_sec + k * frame
         if cand < seg.start - 1e-6 or cand >= seg.end:
             continue                          # 不跨出本段，免得抽到别段的内容
-        if grab_frame(source, cand, out_path, quality, scale, log_path, 0)[0]:
+        if grab_frame(source, cand, out_path, quality, scale, log_path, 0,
+                      cancel=cancel)[0]:
             return True, f"邻近帧替代 {k * frame * 1000:+.0f}ms"
     if alt_source and os.path.isfile(alt_source):
         for base in (seg.start, seg.ts_base):
             off = abs_sec - base
             if off < 0:
                 continue
-            if grab_frame(alt_source, off, out_path, quality, scale, log_path, 0)[0]:
+            if grab_frame(alt_source, off, out_path, quality, scale, log_path, 0,
+                          cancel=cancel)[0]:
                 return True, "段文件替代"
     return False, ""
 
@@ -285,7 +302,8 @@ def extract_segment_dense(source: str, seg: Segment, frames_dir: str,
     args.append(pattern)
     try:
         rc, err = run_ffmpeg(args, log_path=log_path, cancel=cancel,
-                             stall_timeout=30.0, tag="dense")
+                             stall_timeout=30.0, kind="extract",
+                             io_paths=(source, frames_dir), tag="dense")
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "files": [], "pts": [], "error": str(exc)}
     if rc != 0:
@@ -316,7 +334,8 @@ def _cleanup_dense(frames_dir: str, ext: str) -> None:
 
 def _gate_dense(dense: dict, seqs: list[int], offs: list[float], source: str,
                 seg: Segment, frames_dir: str, prefix: str, ext: str, quality: int,
-                scale: str | None, fps: float, log_path: str | None):
+                scale: str | None, fps: float, log_path: str | None,
+                cancel: threading.Event | None = None):
     """三道闸门：张数 → showinfo 时间戳 → 首/中/尾像素比对。返回 (items, 说明)。"""
     files = dense.get("files") or []
     pts = dense.get("pts") or []
@@ -338,8 +357,12 @@ def _gate_dense(dense: dict, seqs: list[int], offs: list[float], source: str,
     try:
         os.makedirs(tmp, exist_ok=True)
         for i in idxs:
+            if cancel is not None and cancel.is_set():
+                _cleanup_dense(frames_dir, ext)
+                return None, "已取消"
             ref = os.path.join(tmp, f"ref_{i:05d}{ext}")
-            ok, _ = grab_frame(source, seg.start + offs[i], ref, quality, scale, log_path)
+            ok, _ = grab_frame(source, seg.start + offs[i], ref, quality, scale, log_path,
+                               cancel=cancel)
             if not ok:
                 _cleanup_dense(frames_dir, ext)
                 return None, "闸门参照帧没抽出来"
@@ -429,6 +452,8 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
     """
     value = float(interval if quantity is None else quantity)
     ext = ext if ext.startswith(".") else f".{ext}"
+    if cancel is not None and cancel.is_set():
+        return ExtractResult()
     if value <= 0 and mode != "count":
         return ExtractResult()
     os.makedirs(frames_dir, exist_ok=True)
@@ -472,9 +497,12 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
                                       ext, fps, log_path, cancel, span)
         timings["密集解码"] = time.monotonic() - dense_started
         gate_started = time.monotonic()
-        items, note = _gate_dense(dense, seqs, offs, dense_source, dense_seg, frames_dir, prefix,
-                                  ext, quality, scale, fps, log_path)
+        items, note = _gate_dense(dense, seqs, offs, dense_source, dense_seg, frames_dir,
+                                  prefix, ext, quality, scale, fps, log_path, cancel)
         timings["密集校验"] = time.monotonic() - gate_started
+        if cancel is not None and cancel.is_set():
+            _cleanup_dense(frames_dir, ext)
+            return ExtractResult(timings=timings)
         if items is not None:
             if abs(dense_seg.start - seg.start) > 1e-9:
                 shift = seg.start - dense_seg.start
@@ -511,19 +539,31 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
         if cancel is not None and cancel.is_set():
             return None
         seq, abs_sec, path = job
-        ok, err = grab_frame(source, abs_sec, path, quality, scale, log_path, retries)
+        ok, err = grab_frame(source, abs_sec, path, quality, scale, log_path, retries,
+                             cancel=cancel)
         note = ""
-        if not ok:
+        if not ok and not (cancel is not None and cancel.is_set()):
             ok, note = _rescue_frame(source, abs_sec, path, seg, quality, scale,
-                                     log_path, fps, alt_source)
+                                     log_path, fps, alt_source, cancel=cancel)
         with lock:
             done += 1
             if on_progress:
                 on_progress(done / max(1, len(jobs)))
+        if cancel is not None and cancel.is_set():
+            return None
         return (ok, path, abs_sec, seq, err, note)
 
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        for item in pool.map(_one, jobs):
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    futures = [pool.submit(_one, job) for job in jobs]
+    try:
+        for future in as_completed(futures):
+            if cancel is not None and cancel.is_set():
+                for item in futures:
+                    item.cancel()
+            try:
+                item = future.result()
+            except CancelledError:
+                continue
             if not item:
                 continue
             ok, path, abs_sec, seq, err, note = item
@@ -541,6 +581,8 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
                     "idx": seq, "offset": abs_sec - seg.start, "abs": abs_sec,
                     "clock": format_tc(seg.ts_base + (abs_sec - seg.start)), "error": err,
                 })
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
     results.sort(key=lambda x: x[1])
     failures.sort(key=lambda r: r["idx"])

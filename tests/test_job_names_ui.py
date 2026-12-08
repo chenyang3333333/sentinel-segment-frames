@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QPoint, Qt                    # noqa: E402
+from PyQt6.QtWidgets import QTableWidget
 from PyQt6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox,  # noqa: E402
                              QHeaderView, QLabel, QMenu, QMessageBox)
 
@@ -101,25 +102,33 @@ class JobNamesTest(unittest.TestCase):
         w = self.w
         w._jobs[0]["name"] = "徘徊_阴天_地上停车场"
         w._refresh_jobs()
-        w.tbl_jobs.selectRow(0)
+        w.tbl_jobs.selectRow(2)
+        w.settings.batch_name_history = {"site": ["地上停车场"], "weather": ["阴天"]}
 
         def fill(dialog):
-            site, weather, action = dialog.findChildren(QComboBox)[:3]
+            site, weather = dialog.findChildren(QComboBox)[:2]
+            table = dialog.findChild(QTableWidget)
+            self.assertEqual(table.rowCount(), 3)
+            self.assertEqual([table.item(i, 0).text() for i in range(3)], ["01", "02", "03"])
+            self.assertTrue(all(isinstance(table.cellWidget(i, 1), QComboBox) for i in range(3)))
+            action = table.cellWidget(0, 1)
             self.assertEqual((site.currentText(), weather.currentText()),
                              ("地上停车场", "阴天"))
             self.assertGreaterEqual(action.findText("扎轮胎放气"), 0)
+            self.assertGreaterEqual(action.findText("人员拍打车身"), 0)
+            self.assertGreaterEqual(weather.findText("夜晚"), 0)
             action.setEditText("自定义动作")
             site.setEditText("厂区")
             weather.setEditText("薄雾")
-            self.assertIn("自定义动作_厂区_薄雾",
-                          [label.text() for label in dialog.findChildren(QLabel)])
+            self.assertEqual(action.toolTip(), "自定义动作_厂区_薄雾")
+            self.assertEqual(table.item(2, 2).text(), w.tbl_jobs.item(2, 2).text())
             return QDialog.DialogCode.Accepted
 
         with mock.patch.object(QDialog, "exec", new=fill):
             w.pick_structured_task_names()
         self.assertEqual(w._jobs[0]["name"], "自定义动作_厂区_薄雾")
         self.assertEqual(load_settings().batch_name_history,
-                         {"action": ["自定义动作"], "site": ["厂区"], "weather": ["薄雾"]})
+                         {"action": ["自定义动作"], "site": ["厂区", "地上停车场"], "weather": ["薄雾", "阴天"]})
         w._jobs[1]["name"] = ""
         w._refresh_jobs()
         w.tbl_jobs.selectRow(1)
@@ -133,6 +142,58 @@ class JobNamesTest(unittest.TestCase):
         with mock.patch.object(QDialog, "exec", new=reopen):
             w.pick_structured_task_names()
         self.assertEqual(w._jobs[1]["name"], "")
+
+    def test_batch_name_defaults_to_last_site_weather_and_new_options(self):
+        """场地/天气默认上一次；动作和天气使用新清单。"""
+        w = self.w
+        w._jobs[0]["name"] = "靠近_地下停车场_晴天"
+        w._refresh_jobs()
+        w.tbl_jobs.selectRow(0)
+        w.settings.batch_name_history = {"site": ["厂区"], "weather": ["薄雾"]}
+
+        def inspect(dialog):
+            site, weather = dialog.findChildren(QComboBox)[:2]
+            action = dialog.findChild(QTableWidget).cellWidget(0, 1)
+            self.assertEqual((site.currentText(), weather.currentText()), ("厂区", "薄雾"))
+            for text in ("徘徊", "人员破坏", "人员拍打车身", "扎轮胎放气", "拔电枪"):
+                self.assertGreaterEqual(action.findText(text), 0, text)
+            for text in ("晴天", "雨天", "阴天", "白天", "夜晚"):
+                self.assertGreaterEqual(weather.findText(text), 0, text)
+            return QDialog.DialogCode.Rejected
+
+        with mock.patch.object(QDialog, "exec", new=inspect):
+            w.pick_structured_task_names()
+        self.assertEqual(w._jobs[0]["name"], "靠近_地下停车场_晴天")
+
+    def test_batch_name_preset_can_be_deleted_and_restored(self):
+        w = self.w
+        w.settings.batch_name_history = {}
+        w.settings.batch_name_hidden = {}
+
+        def fill(dialog):
+            action = dialog.findChild(QTableWidget).cellWidget(0, 1)
+            self.assertGreaterEqual(action.findText("徘徊"), 0)
+            action.setEditText("徘徊")
+
+            def delete_first(menu, *args, **kwargs):
+                menu.actions()[0].trigger()
+
+            with mock.patch.object(QMenu, "exec", new=delete_first):
+                action.lineEdit().customContextMenuRequested.emit(QPoint(1, 1))
+            self.assertLess(action.findText("徘徊"), 0)
+            self.assertIn("徘徊", load_settings().batch_name_hidden.get("action", []))
+
+            def restore_last(menu, *args, **kwargs):
+                menu.actions()[-1].trigger()
+
+            with mock.patch.object(QMenu, "exec", new=restore_last):
+                action.lineEdit().customContextMenuRequested.emit(QPoint(1, 1))
+            self.assertGreaterEqual(action.findText("徘徊"), 0)
+            self.assertNotIn("action", load_settings().batch_name_hidden)
+            return QDialog.DialogCode.Rejected
+
+        with mock.patch.object(QDialog, "exec", new=fill):
+            w.pick_structured_task_names()
 
     def test_name_and_time_columns_are_inline_editable(self):
         """名称、时间段双击后直接在单元格编辑，其余列只读。"""

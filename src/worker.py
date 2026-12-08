@@ -37,12 +37,14 @@ from .pending import descriptor_base, frame_retry_records, mark_frame_fixed, rea
 from .planner import (PlanStats, Segment, parse_ranges, plan, plan_ranges,
                       resolve_targets)
 from .preflight import PreflightError, check_writable, free_gb
-from .proc_guard import (STALLS, auto_limit, encode_threads, kill_all, limit,
+from .proc_guard import (GATE, STALLS, auto_limit, encode_threads, kill_all,
                          disk_is_slow, live_pids, resolve_low_spec,
-                         set_encode_thread_cap, set_limit)
+                         available_memory_gb as _available_memory_gb,
+                         set_encode_thread_cap)
 from .probe import keyframe_stats, list_keyframes, probe_media, verify_segment
 from .quality import pct_to_qv
-from .segmenter import benchmark_auto_encoder, container_for, retime_segment, run_segment, tail_error
+from .segmenter import (benchmark_auto_encoder, container_for, retime_segment,
+                        run_segment, selected_encoder, tail_error)
 from .task_outputs import remember_frame_export
 from .timecode import format_clock, job_clock_ranges, marked_master_range, parse_clock_ranges
 from .verify import verify_output_osd
@@ -98,33 +100,6 @@ def _process_memory_mb() -> float:
         return counters.WorkingSetSize / (1024 * 1024) if ok else 0.0
     except Exception:  # noqa: BLE001
         return 0.0
-
-
-def _available_memory_gb() -> float:
-    if os.name != "nt":
-        return 0.0
-
-    class MemoryStatus(ctypes.Structure):
-        _fields_ = [
-            ("dwLength", ctypes.c_ulong),
-            ("dwMemoryLoad", ctypes.c_ulong),
-            ("ullTotalPhys", ctypes.c_ulonglong),
-            ("ullAvailPhys", ctypes.c_ulonglong),
-            ("ullTotalPageFile", ctypes.c_ulonglong),
-            ("ullAvailPageFile", ctypes.c_ulonglong),
-            ("ullTotalVirtual", ctypes.c_ulonglong),
-            ("ullAvailVirtual", ctypes.c_ulonglong),
-            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-        ]
-
-    try:
-        status = MemoryStatus()
-        status.dwLength = ctypes.sizeof(status)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return status.ullAvailPhys / (1024 ** 3)
-    except Exception:  # noqa: BLE001
-        pass
-    return 0.0
 
 
 class _ResourceSampler:
@@ -261,6 +236,7 @@ class JobWorker(QThread):
         self._warm_seen: set[tuple[str, float]] = set()
         self.current_proc = None
         self._dynamic_load_level = 0
+        self._dynamic_load_changed_at = 0.0
         self._base_limit = 1
         self._cpu_count = os.cpu_count() or 4
         self.rescued_total = 0                   # 兜底取到的张数（全批次）
@@ -285,15 +261,23 @@ class JobWorker(QThread):
 
     def _force_stop(self, grace: float = 6.0) -> None:
         """先给 6 秒体面退出，还不走就强杀 —— 免得「停止」按下去半天没反应，
-        也免得关了程序还有 ffmpeg 赖在后台占着输出文件。"""
+        也免得关了程序还有 ffmpeg 赖在后台占着输出文件。
+
+        强杀后再补一轮：取消瞬间可能正好有抽帧线程刚登记新进程，第一轮快照
+        抓不到它；现在取消事件已传到抽帧和 ffmpeg，补这一轮只为兜底。
+        """
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
             if not live_pids():
                 return
             time.sleep(0.3)
-        n = kill_all()
+        n = kill_all(output_only=True)
         if n:
             self.log_signal.emit("warn", f"已强制结束 {n} 个未响应的 ffmpeg 进程")
+        time.sleep(0.4)
+        rest = kill_all(output_only=True)
+        if rest:
+            self.log_signal.emit("warn", f"补杀 {rest} 个刚启动的 ffmpeg 进程")
 
     @property
     def cancelled(self) -> bool:
@@ -505,8 +489,9 @@ class JobWorker(QThread):
             # 抽帧再开 4 路，两层叠加后机械盘被打满，界面跟着一起卡。
             cpu = os.cpu_count() or 4
             io_bound = self.settings.precision_mode == "copy"
-            set_limit(auto_limit(cpu, io_bound))
-            base_limit = limit()
+            # 只压本批作业的重任务额度，不改全局策略：扫描和代理仍按原额度走。
+            GATE.set_job_limit(auto_limit(cpu, io_bound))
+            base_limit = GATE.heavy_capacity
             self._base_limit = base_limit
             self._cpu_count = cpu
             STALLS.take()                     # 清掉上轮的看门狗记录
@@ -515,7 +500,7 @@ class JobWorker(QThread):
                     "info",
                     "低配置档：跳过输出首末 OSD 复验，保留帧数、时长和清单校验")
             self.log_signal.emit(
-                "info", f"进程池 {limit()} 路并行（{cpu} 核，"
+                "info", f"进程池 {GATE.heavy_capacity} 路并行（{cpu} 核，"
                         f"{'无损搬运' if io_bound else '重编码'}"
                         + (f"，x264 {encode_threads(cpu)} 线程"
                            if not io_bound and encode_threads(cpu) else
@@ -555,6 +540,12 @@ class JobWorker(QThread):
                 if needs_probe:
                     self.log_signal.emit(
                         "ok", f"自动编码器已选择并保存：{choice}")
+            encoder = selected_encoder(self.settings)
+            configured_gpu = int(self.settings.gpu_sessions or 0)
+            GATE.set_gpu_sessions(
+                configured_gpu or (1 if encoder in ("h264_qsv", "h264_mf") else 2))
+            if configured_gpu:
+                self.log_signal.emit("info", f"GPU 编码并发：手动 {configured_gpu} 路")
             self._warm_batch_endpoints(jobs)
             total = max(1, len(jobs) * len(self.files))
             done = 0
@@ -769,11 +760,18 @@ class JobWorker(QThread):
             level = self._dynamic_load_level
         else:
             level = 2 if available < 1.5 else (1 if available < 2.5 else 0)
+        # 降载立即生效；恢复（level 变小）加 20 秒冷却，避免内存抖动时反复升降。
+        now = time.monotonic()
+        if level != self._dynamic_load_level:
+            if level < self._dynamic_load_level and now - self._dynamic_load_changed_at < 20.0:
+                level = self._dynamic_load_level
+            else:
+                self._dynamic_load_changed_at = now
         memory_cap = 1 if level == 2 else (min(2, max(1, cpu // 2)) if level == 1 else None)
         if memory_cap is not None:
             thread_budget = min(thread_budget or memory_cap, memory_cap)
         set_encode_thread_cap(thread_budget)
-        set_limit(1 if level else base_limit)
+        GATE.set_job_limit(1 if level else base_limit)
         if level != self._dynamic_load_level:
             self._dynamic_load_level = level
             if level == 2:
@@ -2885,11 +2883,12 @@ class JobWorker(QThread):
         constrained = self._low_spec or any(
             disk_is_slow(path, unknown_is_slow=True) for path in (source, job_dir))
         disk_limit = 1 if constrained else self._base_limit
+        current_limit = GATE.heavy_capacity
         if precision == "copy":
-            workers = max(1, min(s.concurrency, 4, disk_limit, limit()))
+            workers = max(1, min(s.concurrency, 4, disk_limit, current_limit))
         else:
             workers = (2 if (not constrained and self._cpu_count >= 8
-                             and min(s.concurrency, disk_limit, limit()) >= 2)
+                             and min(s.concurrency, disk_limit, current_limit) >= 2)
                        else 1)
             if workers > 1:
                 self.log_signal.emit(
@@ -2921,26 +2920,33 @@ class JobWorker(QThread):
                 self._apply_dynamic_load(
                     self._cpu_count, pipeline_limit, thread_budget)
                 encode_started_at = time.monotonic()
+                hard_scale = 1.0
                 for attempt in (1, 2):
                     rc, err = run_segment(
                         info, seg, out_path, ext, s,
                         absolute_ts=s.keep_pts, cancel=self._cancel, log_path=log_path,
                         precision=precision, tag=f"段{seg.idx:04d}",
+                        hard_scale=hard_scale,
                     )
                     if (rc in (-3, -4) and not self.cancelled
                             and not pipeline_stop.is_set() and attempt == 1):
-                        # 看门狗判的卡死/超时：段文件已清掉，重跑一次
+                        # 卡死原样重试；超时则放宽时间上限再试，避免长段被硬上限误杀
+                        if rc == -4:
+                            hard_scale = 2.0
                         self.log_signal.emit(
                             "warn", f"段 {seg.idx:04d} "
-                                    f"{'卡住不动' if rc == -3 else '超时'}，"
-                                    f"看门狗已终止该进程，重试一次…")
+                                    f"{'卡住不动' if rc == -3 else '超过时间上限'}，"
+                                    f"看门狗已终止该进程，"
+                                    f"{'放宽上限后重试一次' if rc == -4 else '重试一次'}…")
                         continue
                     break
                 _phase_add("切段编码", time.monotonic() - encode_started_at)
                 if rc in (-3, -4):
                     r.status = "failed"
-                    r.error = ("该段连续两次卡住/超时被看门狗终止，"
-                               "请检查源文件是否损坏、磁盘是否掉速后重跑")
+                    r.error = ("该段连续两次卡住被看门狗终止，"
+                               "请检查源文件是否损坏、磁盘是否掉速后重跑"
+                               if rc == -3 else
+                               "该段连续两次超过时间上限，请检查源文件、磁盘或编码器设置")
                     return r
                 if rc == -2 or self.cancelled:
                     r.status = "cancelled"
@@ -2987,7 +2993,7 @@ class JobWorker(QThread):
         order = sorted(rows, key=lambda item: item.seg_index)
         arg = sampling_arg(s) if do_frames else 0.0
         inflight: dict[int, Future] = {}
-        previous_limit = limit()
+        previous_job_limit = GATE.job_limit
 
         def _submit_more() -> None:
             while queue and len(inflight) < window and not self.cancelled:
@@ -3042,7 +3048,7 @@ class JobWorker(QThread):
         finally:
             pipeline_stop.set()
             pool.shutdown(wait=True, cancel_futures=True)
-            set_limit(previous_limit)
+            GATE.set_job_limit(previous_job_limit)
             set_encode_thread_cap(None)
 
     def _after_segment(self, row: int, r: SegmentRow) -> None:
@@ -3190,7 +3196,7 @@ class JobWorker(QThread):
                 index_name=f"_index_seg{seg.idx:04d}.csv",
                 failures_name=f"_failures_seg{seg.idx:04d}.csv",
                 index_dir=meta_dir,
-                workers=max(1, min(4, limit())),
+                workers=max(1, min(4, GATE.heavy_capacity)),
                 seq_start=max(self._next_seq(frames_dir, prefix, ext),
                               self._next_seq(frames_dir, self._cam_name, ext)
                               if self._cam_name else 0),

@@ -12,7 +12,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -108,6 +110,45 @@ class FrameRescueTest(unittest.TestCase):
         ok, note = _rescue_frame(missing, 0.5, out, seg, 4, None, None, FPS, "")
         self.assertFalse(ok)
         self.assertEqual(note, "")
+
+    def test_grab_frame_cancel_skips_spawning(self):
+        """已取消时连 ffmpeg 都不该启动。"""
+        cancel = threading.Event()
+        cancel.set()
+        out = os.path.join(self.out, "cancel.jpg")
+        with mock.patch("src.extractor.run_ffmpeg") as run:
+            ok, err = grab_frame(self.video, 0.5, out, retries=2, cancel=cancel)
+        self.assertFalse(ok)
+        self.assertEqual(err, "已取消")
+        run.assert_not_called()
+
+    def test_grab_frame_cancel_midway_stops_retry_variants(self):
+        """运行中被取消：不换 seek 口径、不重试。"""
+        cancel = threading.Event()
+        calls = []
+
+        def fake(*_args, **_kwargs):
+            calls.append(1)
+            cancel.set()
+            return -2, ""
+
+        out = os.path.join(self.out, "cancel2.jpg")
+        with mock.patch("src.extractor.run_ffmpeg", side_effect=fake):
+            ok, err = grab_frame(self.video, 0.5, out, retries=3, cancel=cancel)
+        self.assertFalse(ok)
+        self.assertEqual(err, "已取消")
+        self.assertEqual(len(calls), 1)
+
+    def test_rescue_frame_cancel_does_not_probe_neighbours(self):
+        cancel = threading.Event()
+        cancel.set()
+        out = os.path.join(self.out, "cancel3.jpg")
+        with mock.patch("src.extractor.grab_frame") as grab:
+            ok, note = _rescue_frame(self.video, 0.5, out, self._seg(0.0, 1.0),
+                                     4, None, None, FPS, "", cancel=cancel)
+        self.assertFalse(ok)
+        self.assertEqual(note, "")
+        grab.assert_not_called()
 
 
 if __name__ == "__main__":

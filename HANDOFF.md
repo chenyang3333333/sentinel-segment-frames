@@ -1,5 +1,47 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-08 1.6.10 界面细节、切轨位置、GPU/磁盘判定
+
+- `dist` 已替换为 1.6.10：单文件 213378865 字节，SHA256 `9888f753ed25fd54250201fe93dc82c4bd0d606b90a341ea2ac513921900e2eb`；目录版 EXE 7004481 字节，SHA256 `93cf75bcf04cffa667b7778b3bedfd1b451d8a64d0cb6dcb8cb2afe35e6ad77d`。
+- 任务表总进度列加宽；动作改为“扎轮胎放气”；批量取名右键可删除/恢复预置项和历史项并持久化；切换预览轨道时进度条停在当前时刻。
+- GPU 编码并发按编码器自动（核显/MFT 1 路、独显 2 路），设置中可手动指定；USB/SD 按 BusType 判慢，USB SSD 使用 1 路卷配额并触发低配。
+- 输出根或输出根下已有同编号目录（如 062）时自动并入，不再生成后缀目录或嵌套同名目录。
+- 相关回归 147 项通过；两个 EXE `--selftest` 为 1.6.10、`selftest=OK`；构建版关闭验证 left=0；已启动新版，窗口 1.6.10、当前套 062、8 条任务 100%、性能“自动·低配”。记录见 `build/local-release-v1.6.10/verified.txt`。
+- 1.6.9 最终产物备份在 `build/local-release-v1.6.10/previous-dist-1.6.9`。
+- 1.6.10 源码仍未提交、未推送 GitHub。仓库 `main` 为 1.6.6（`a60f391`），最新正式 Release 为 1.6.4，1.6.5 仍为草稿。
+
+## 2026-12-07 1.6.9 批量取名与退出修复
+
+- `dist` 已替换为 1.6.9：单文件 213372061 字节，SHA256 `ca1c9a675e12073ff2279df7dd528ac856e2dfa9ede72132b51252500090f4cb`；目录版 EXE 6997554 字节，SHA256 `9538b4bfda19a3718d19ddc3880f80c4017ee1e4f170045a09cadf4e9c7f7829`。
+- 批量取名更新动作和天气清单；手动输入继续写历史缓存；右键可删除历史选项；场地和天气默认上一次确认值。
+- 关闭主窗口时关闭弹窗、收后台线程；单文件版 10 秒未退出时连 PyInstaller 引导进程一起结束，解决关闭后任务管理器残留。
+- `tests.test_job_names_ui` 31 项通过；最终 dist 单文件启动后发送 WM_CLOSE，25 秒内进程全部退出（left=0）。两个 EXE `--selftest` 为 1.6.9、`selftest=OK`；目录版连续复跑 3 次通过。记录见 `build/local-release-v1.6.9/verified.txt`。
+- 1.6.8 最终产物备份在 `build/local-release-v1.6.9/previous-dist-1.6.8`。
+- 1.6.9 源码仍未提交、未推送 GitHub。仓库 `main` 为 1.6.6（`a60f391`），最新正式 Release 为 1.6.4，1.6.5 仍为草稿。
+
+## 2026-12-07 1.6.8 并发治理与切换套本地发行
+
+- `dist` 已替换为 1.6.8：单文件 213369559 字节，SHA256 `5d1565a57f38489b1ee4d65451a060ecd7a034e64e0bee50a70ee70083c97634`；目录版 EXE 6994254 字节，SHA256 `9d019028db077332d6dc7c90630f062f66986342b3edbd6a11223d8a3b4ff3ef`。
+- 本版含并发 P0–P2、切换套 P0–P2、启动顺序修复。切换套：套身份去 mtime、缺素材重新定位、跨套排队持久化、扫描结果按路径合并、快照 rev、每套参数/输出根、队列面板、并行扫描开关、`SourceSetSession`。
+- 切换/队列/快照/UI 最终回归 169 项、并发/媒体 243 项和 132 项通过；两个 EXE `--selftest` 为 1.6.8、`selftest=OK` 且正常退出；最终 dist 用真实配置启动 20 秒无新 crash 日志。记录见 `build/local-release-v1.6.8/verified.txt`。
+- 1.6.7 最终产物备份在 `build/local-release-v1.6.8/previous-dist-1.6.7`；更早备份仍在 `build/local-release-v1.6.7/` 各 `previous-dist-*` 目录。
+- 1.6.8 源码仍未提交、未推送 GitHub。仓库 `main` 为 1.6.6（`a60f391`），最新正式 Release 为 1.6.4，1.6.5 仍为草稿。
+
+## 2026-12-07 1.6.7 并发治理 P0–P2 本地发行
+
+- `dist` 已替换为最终 1.6.7：单文件 213369460 字节，SHA256 `2ea611b11668ce84ff7cc325fd886365fbb669a8c2ad18bd639e10983e4b7831`；目录版 EXE 6994254 字节，SHA256 `504e52b9ddeac1130f23c30fdb40138f270b13ae4aaa226f4eff4b51215da438`。
+- 本版含并发 P0–P2、切换套 P0–P2、启动顺序修复。切换套：套身份去 mtime、缺素材重新定位、跨套排队持久化、扫描结果按路径合并、快照 rev、每套参数/输出根、队列面板、并行扫描开关、`SourceSetSession`。
+- 切换/队列/快照/UI 最终回归 169 项、并发/媒体 243 项和 132 项通过；两个 EXE `--selftest` 为 1.6.7、`selftest=OK` 且正常退出；最终 dist 用真实配置启动 20 秒无新 crash 日志。记录见 `build/local-release-v1.6.7/verified.txt`。
+- 备份：1.6.6 在 `previous-dist`；P0/P1 前 `previous-dist-pre-p1`；P2 前 `previous-dist-pre-p2`；启动修复前 `previous-dist-pre-hotfix`；扫描限流修复前 `previous-dist-pre-scanfix`；切换重构前 `previous-dist-pre-setrefactor`。
+- 1.6.7 源码仍未提交、未推送 GitHub。仓库 `main` 为 1.6.6（`a60f391`），最新正式 Release 为 1.6.4，1.6.5 仍为草稿。
+
+## 2026-12-07 1.6.7 本地构建与后续
+
+- 使用 Windows x64（10.0.26300）、`D:/开发环境/Python311/python.exe` 3.11.9、PyQt6 6.12.1、PyInstaller 6.22.3。依赖来源和安装顺序沿用下方 Windows x64 环境，固定依赖见 `requirements-windows-x64.lock.txt`。从仓库根目录运行 `python -B main.py` 启动源码，运行 `python -B -m PyInstaller --noconfirm --distpath build/local-release-v1.6.7/dist --workpath build/local-release-v1.6.7/work sentinel.spec` 生成两种 EXE。
+- 后台 FFmpeg、ffprobe 和 OCR 共用 `src/proc_guard.py` 的并发控制。Windows 作业对象限制后台媒体子进程的总 CPU 份额，应用内 OCR 单线程参与后台排队，逐帧及当前镜头探测使用前台槽位。Windows 作业对象不适用时仍按共享槽位和进程优先级限流。
+- 验证时打开四路任务，启动扫描或输出后快速切套和逐帧，检查前台响应、排队顺序和取消输出时的预览。批量取名先在任务表只高亮第三行，弹窗应依旧显示整套。填场地、天气和动作后核对最终名称。源码回归使用 `tests.test_proc_guard.GateTest` 和 `tests.test_job_names_ui`，实测 CPU 设置记录在 `build/budget-local-1.6.7.log`。
+- 任务和扫描快照仍位于各套输出目录的 `_记录`。跨电脑携带任务并重新匹配新素材路径的导出和恢复功能留待后续。备份程序旁的 `config` 和套快照，恢复旧版时保留原有输入和输出目录。
+
 ## 2026-12-07 1.6.6 切套队列和本地打包
 
 - 本地 `dist/哨兵分段抽帧_单文件.exe` 与 `dist/哨兵分段抽帧/哨兵分段抽帧.exe` 已更新到 1.6.6。旧包保存在 `build/local-release-v1.6.6/previous-dist`。如需回退，退出应用后把备份中的单文件或整个目录版放回原位置。任务和软件配置在对应 EXE 旁的 `config` 中，套快照在各套输出目录。替换程序前备份这些数据，恢复时保留原有素材和输出目录结构，避免破坏快照中的相对路径。

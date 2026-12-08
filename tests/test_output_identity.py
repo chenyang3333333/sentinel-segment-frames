@@ -50,6 +50,22 @@ class OutputIdentityTest(unittest.TestCase):
         self.assertEqual(os.path.basename(second), f"{label}_2")
         self.assertEqual(source_set_dir(output, [self.front, self.back], create=True), first)
 
+    def test_numbered_output_folder_is_merged_by_name(self) -> None:
+        """输出根里已有 062 时，选中输出根或 062 本身都并进 062，不再套一层。"""
+        source_dir = os.path.join(self.tmp, "062")
+        os.makedirs(source_dir)
+        source = os.path.join(source_dir, "后_merged.mp4")
+        with open(source, "wb") as f:
+            f.write(b"video")
+        output = os.path.join(self.tmp, "舱外输出")
+        os.makedirs(os.path.join(output, "062"))
+        self.assertEqual(
+            source_set_dir(output, [source], create=True),
+            os.path.join(output, "062"))
+        self.assertEqual(
+            source_set_dir(os.path.join(output, "062"), [source], create=True),
+            os.path.join(output, "062"))
+
     def test_legacy_numbered_directory_is_reused(self) -> None:
         old = os.path.join(self.tmp, "第一套")
         os.mkdir(old)

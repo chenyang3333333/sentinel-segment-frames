@@ -11,16 +11,20 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from .paths import app_dir, long_path, resource_dir
 from .proc_guard import (DEFAULT_HARD_SECONDS, DEFAULT_STALL_SECONDS, GATE, STALLS,
-                         register, unregister)
+                         acquire_volumes, attach_media_process, register,
+                         release_volumes, unregister, wait_for_memory)
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 # 子进程一律降到「低于正常」优先级：切段/抽帧都是长跑，别跟界面抢 CPU，
 # 否则多开几路时鼠标都在飘。
 _BELOW_NORMAL = 0x00004000 if os.name == "nt" else 0
 _CACHE: dict[str, str | None] = {}
+_PREVIEW_COMMANDS: ContextVar[bool] = ContextVar("preview_media_commands", default=False)
 
 
 def _first_existing(paths) -> str | None:
@@ -102,6 +106,129 @@ def _stop(proc: subprocess.Popen, wait: float = 6.0) -> None:
         pass
 
 
+@contextmanager
+def preview_media_commands():
+    """由当前镜头的探测任务使用；同线程内的 ffprobe 走前台槽位。"""
+    token = _PREVIEW_COMMANDS.set(True)
+    try:
+        yield
+    finally:
+        _PREVIEW_COMMANDS.reset(token)
+
+
+def _looks_like_path(value: str) -> bool:
+    if not isinstance(value, str) or value in ("-", "pipe:", "pipe:1", "pipe:2"):
+        return False
+    if value.startswith(("lavfi", "color=", "testsrc", "movie=", "null")):
+        return False
+    drive, _tail = os.path.splitdrive(value)
+    return bool(drive) or value.startswith("\\\\")
+
+
+def _guess_io_paths(cmd: list[str]) -> tuple[str, ...]:
+    """从 ffmpeg/ffprobe 参数里认出输入和输出路径，给按卷配额用。
+
+    认不出（lavfi、管道输出）就返回空，不影响命令本身。
+    """
+    values: list[str] = []
+    for i, arg in enumerate(cmd):
+        if arg == "-i" and i + 1 < len(cmd):
+            values.append(cmd[i + 1])
+    if cmd:
+        values.append(cmd[-1])
+    paths: list[str] = []
+    for value in values:
+        if not _looks_like_path(value):
+            continue
+        path = os.path.dirname(value) if "%" in value else value
+        if path and os.path.normcase(path) not in {os.path.normcase(p) for p in paths}:
+            paths.append(path)
+    return tuple(paths)
+
+
+@contextmanager
+def media_process(cmd: list[str], *, foreground: bool = False,
+                  cancel: threading.Event | None = None, kind: str = "heavy",
+                  io_paths: tuple[str, ...] | None = None,
+                  **options):
+    """在共享预算内启动并回收一个 ffmpeg 或 ffprobe。
+
+    前台进程同样计入总预算并加入 CPU 作业对象；预览期间由闸门预留的槽位
+    保证它不必排长队，而不是像旧逻辑那样在总额度之外额外加 1。
+    后台进程还要按卷拿 IO 配额：机械盘/网络盘同卷只放 1 个，SSD 放 2 个。
+    """
+    foreground = foreground or _PREVIEW_COMMANDS.get()
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("媒体操作已取消")
+    if not GATE.acquire(cancel, foreground=foreground, kind=kind):
+        raise InterruptedError("媒体操作已取消")
+    volume_keys: list[str] = []
+    proc = None
+    try:
+        if not foreground:
+            if kind in ("encode", "gpu") and not wait_for_memory(cancel=cancel):
+                raise InterruptedError("媒体操作已取消")
+            if kind != "probe":
+                keys = acquire_volumes(
+                    io_paths if io_paths is not None else _guess_io_paths(cmd), cancel)
+                if keys is None:
+                    raise InterruptedError("媒体操作已取消")
+                volume_keys = keys
+        flags = _CREATE_NO_WINDOW | (0 if foreground else _BELOW_NORMAL)
+        options["creationflags"] = options.get("creationflags", 0) | flags
+        proc = subprocess.Popen(cmd, **options)
+        attach_media_process(proc)
+        register(proc.pid, os.path.basename(cmd[0]), cancel_with_output=False)
+        yield proc
+    finally:
+        try:
+            if proc is not None:
+                _stop(proc)
+                unregister(proc.pid)
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+        finally:
+            release_volumes(volume_keys)
+            GATE.release(foreground=foreground, kind=kind)
+
+
+def run_media(cmd: list[str], *, timeout: float, foreground: bool = False,
+              cancel: threading.Event | None = None, capture_output: bool = False,
+              kind: str = "heavy", io_paths: tuple[str, ...] | None = None,
+              **options) -> subprocess.CompletedProcess:
+    """同步媒体命令，超时从实际启动开始计时。"""
+    if capture_output:
+        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with media_process(cmd, foreground=foreground, cancel=cancel, kind=kind,
+                       io_paths=io_paths, **options) as proc:
+        if cancel is None:
+            try:
+                out, err = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                proc.kill()
+                exc.stdout, exc.stderr = proc.communicate()
+                raise
+            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        # 带取消时轮询，预览代理这类长命令才能真正被“任务开始/关闭”打断。
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                out, err = proc.communicate()
+                raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+            try:
+                out, err = proc.communicate(timeout=min(0.25, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                if cancel.is_set():
+                    proc.kill()
+                    proc.communicate()
+                    raise InterruptedError("媒体操作已取消")
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
 def supervise(proc: subprocess.Popen, beat: list[float],
               cancel: threading.Event | None, stall: float, hard: float,
               started: float, tag: str = "",
@@ -145,6 +272,8 @@ def run_ffmpeg(
     stall_timeout: float | None = None,
     hard_timeout: float | None = None,
     tag: str = "",
+    kind: str = "encode",
+    io_paths: tuple[str, ...] | None = None,
 ) -> tuple[int, str]:
     """执行 ffmpeg，带看门狗，返回 (退出码, stderr 全文)。
 
@@ -160,14 +289,26 @@ def run_ffmpeg(
     cmd = [ffmpeg_path(), "-hide_banner", "-nostdin", "-y",
            "-progress", "pipe:1", "-nostats", *args]
 
-    # 全局闸门：切段与抽帧共用一套并发上限，排队时也认取消
-    if not GATE.acquire(cancel):
+    if cancel is not None and cancel.is_set():
         return -2, ""
 
+    # 全局闸门：切段、抽帧、扫描和预览共用一套预算，排队时也认取消
+    if not GATE.acquire(cancel, kind=kind):
+        return -2, ""
+
+    volume_keys: list[str] = []
     err_lines: list[str] = []
     proc = None
     code: int | None = None
     try:
+        if kind in ("encode", "gpu") and not wait_for_memory(cancel=cancel):
+            return -2, ""
+        if kind != "probe":
+            keys = acquire_volumes(
+                io_paths if io_paths is not None else _guess_io_paths(cmd), cancel)
+            if keys is None:
+                return -2, ""
+            volume_keys = keys
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -179,6 +320,7 @@ def run_ffmpeg(
             bufsize=1,
             creationflags=_CREATE_NO_WINDOW | _BELOW_NORMAL,
         )
+        attach_media_process(proc)
         register(proc.pid, tag or (args[-1] if args else "ffmpeg"))
         beat = [time.monotonic()]
 
@@ -224,8 +366,10 @@ def run_ffmpeg(
         drain.join(timeout=2)
     finally:
         if proc is not None:
+            _stop(proc)
             unregister(proc.pid)
-        GATE.release()
+        release_volumes(volume_keys)
+        GATE.release(kind=kind)
 
     stderr_text = "".join(err_lines)
     if log_path:
@@ -244,9 +388,11 @@ def run_ffmpeg(
 def run_ffprobe(args: list[str], timeout: float = 120.0) -> tuple[int, str, str]:
     cmd = [ffprobe_path(), "-hide_banner", *args]
     try:
-        cp = subprocess.run(
+        cp = run_media(
             cmd,
+            foreground=threading.current_thread() is threading.main_thread(),
             capture_output=True,
+            kind="probe",
             text=True,
             encoding="utf-8",
             errors="replace",

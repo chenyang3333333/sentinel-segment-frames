@@ -2,8 +2,7 @@
 
 三件事：
 
-    gate     全局令牌，切段与抽帧共用一套上限。以前切段自己开 N 路、抽帧再开
-             4 路，两层线程池叠起来能把机械盘打满，UI 跟着一起卡。
+    gate     统一限制媒体计算；逐帧预览和当前素材探测有单独的前台槽。
     watchdog 子进程超过 stall_timeout 没有进度输出就判定卡死，terminate 后
              再 kill，返回专门的状态码让上层重试，而不是整个任务挂在那里。
     registry 记下所有活着的 pid，取消 / 退出时统一清理，不留孤儿进程占着
@@ -16,27 +15,82 @@ import ctypes
 import os
 import threading
 import time
+from collections import deque
 
 # 卡死判定：这么久没有任何进度输出就动手（ffmpeg 带 -progress pipe:1 时
 # 每 0.5s 必出一行，所以这个阈值足够宽松，不会误杀慢机器上的大文件 seek）。
 DEFAULT_STALL_SECONDS = 45.0
 # 兜底硬上限：一直有输出但慢到离谱（坏盘重试、SMART 告警）也给它掐了。
 DEFAULT_HARD_SECONDS = 30 * 60.0
+# 重任务启动前至少保留的可用内存；低于它就等一会儿，不让编码和 OCR 一起挤爆。
+MEMORY_ADMIT_GB = 0.7
 
-_LIVE: dict[int, tuple[str, float]] = {}       # pid → (任务标签, 启动时间)
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(low, min(high, int(raw)))
+    except ValueError:
+        return default
+
+
+# 硬件编码器会话数：消费级 NVENC 常见 2~3 路，默认留 2 路，可用环境变量覆盖。
+GPU_SESSIONS = _env_int("SENTINEL_GPU_SESSIONS", 2, 1, 4)
+# 排队优先级：数字越小越优先；低优先级等久了会逐级提升，避免饿死。
+KIND_PRIORITY = {"encode": 1, "extract": 1, "gpu": 1, "heavy": 1,
+                 "scan": 2, "probe": 3}
+PRIORITY_FOREGROUND = 0
+PRIORITY_AGING_SECONDS = 30.0
+
+
+class _Waiter:
+    __slots__ = ("priority", "seq", "kind", "foreground", "event",
+                 "admitted", "cancelled", "enqueued")
+
+    def __init__(self, priority: int, seq: int, kind: str, foreground: bool) -> None:
+        self.priority = priority
+        self.seq = seq
+        self.kind = kind
+        self.foreground = foreground
+        self.event = threading.Event()
+        self.admitted = False
+        self.cancelled = False
+        self.enqueued = time.monotonic()
+
+_LIVE: dict[int, tuple[str, float, bool]] = {}   # pid → (标签, 启动时间, 随输出取消)
 _LIVE_LOCK = threading.Lock()
 _THREAD_CAP: int | None = None
 _THREAD_CAP_LOCK = threading.Lock()
 
 
 class _Gate:
-    """统计正在运行的进程，降限时只暂停新的放行。"""
+    """媒体计算预算：总进程数 + 前台预留 + 轻任务分池。
+
+    总预算来自策略额度。预览/定位期间预留 1 个槽给前台；前台请求计入总数，
+    因此不会再出现「后台满额时前台再额外加 1」的超发。额度为 1 的低配机保留
+    「前台 +1」例外（前台进程已纳入同一 CPU 作业对象，不会无限叠加）。
+    扫描、探测属于轻任务，各有独立上限，避免重编码把槽位全占满。
+    """
+
+    LIGHT_KINDS = ("scan", "probe")
+    PROBE_CAP = 1
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._limit = 4
         self._active = 0
-        self.peak = 0                           # 观测用：跑到过的最大并发
+        self._foreground = 0
+        self._reserve = 0                        # 预览期间给前台预留 1 个槽
+        self._kinds: dict[str, int] = {}         # 后台租约按类型计数
+        self._waiters: list[_Waiter] = []        # 排队中的请求，按优先级 + 序号调度
+        self._next_seq = 0
+        self._wait_samples: deque[float] = deque(maxlen=200)
+        self._job_limit: int | None = None       # 当前批次的作业额度，只压重任务
+        self._policy_limit: int | None = None
+        self._gpu_sessions = GPU_SESSIONS         # 硬件编码并发；按设备在运行时调整
+        self.peak = 0                            # 观测用：跑到过的最大并发（含前台）
 
     def set_limit(self, n: int) -> None:
         n = max(1, int(n))
@@ -44,48 +98,464 @@ class _Gate:
             if n == self._limit:
                 return
             self._limit = n
-            self._condition.notify_all()
+            self._dispatch_locked()
 
     @property
     def limit(self) -> int:
         with self._condition:
             return self._limit
 
-    def acquire(self, cancel=None) -> bool:
-        """拿一个槽位。给了 cancel 就边排队边看取消 —— 用户点停的时候
-        不能让线程卡在排队上等前面那些 ffmpeg 跑完。"""
+    def set_policy_limit(self, n: int | None) -> None:
         with self._condition:
-            while True:
-                if cancel is not None and cancel.is_set():
-                    return False
-                if self._active < self._limit:
-                    self._active += 1
-                    self.peak = max(self.peak, self._active)
-                    return True
-                self._condition.wait(timeout=0.2 if cancel is not None else None)
+            if n != self._policy_limit:
+                self._policy_limit = n
+                self._dispatch_locked()
 
-    def release(self) -> None:
+    def set_job_limit(self, n: int | None) -> None:
+        """当前批次的作业额度，只压重任务，不改全局策略。
+
+        worker 以前直接 set_limit() 改全局，扫描和代理也会跟着被压；
+        拆开后，动态降载只影响切段/抽帧/合并，扫描与探测仍按策略额度走。
+        """
+        value = None if n is None else max(1, int(n))
         with self._condition:
+            if value != self._job_limit:
+                self._job_limit = value
+                self._dispatch_locked()
+
+    def set_gpu_sessions(self, n: int) -> None:
+        """按硬件编码器/显卡类型调整 GPU 并发；排队中的 GPU 请求要重新调度。"""
+        value = max(1, min(4, int(n)))
+        with self._condition:
+            if value != self._gpu_sessions:
+                self._gpu_sessions = value
+                self._dispatch_locked()
+
+    @property
+    def gpu_sessions(self) -> int:
+        with self._condition:
+            return self._gpu_sessions
+
+    @property
+    def job_limit(self) -> int | None:
+        with self._condition:
+            return self._job_limit
+
+    @property
+    def heavy_capacity(self) -> int:
+        """重任务当前可用额度（已扣前台预留和作业额度）。"""
+        with self._condition:
+            return self._heavy_capacity()
+
+    def _heavy_capacity(self) -> int:
+        cap = self._background_cap()
+        return min(cap, self._job_limit) if self._job_limit else cap
+
+    def set_foreground_reserve(self, reserved: bool) -> None:
+        """预览期间给前台留 1 个槽；停止预览后回收成后台额度。"""
+        with self._condition:
+            value = 1 if reserved else 0
+            if value != self._reserve:
+                self._reserve = value
+                self._dispatch_locked()
+
+    @property
+    def effective_limit(self) -> int:
+        with self._condition:
+            return self._effective_limit()
+
+    def _effective_limit(self) -> int:
+        return min(self._limit, self._policy_limit or self._limit)
+
+    def _background_cap(self) -> int:
+        """后台可用额度：总预算扣掉前台预留，至少留 1 路。"""
+        return max(1, self._effective_limit() - self._reserve)
+
+    def _kind_cap(self, kind: str, cap: int) -> int:
+        if kind == "probe":
+            return min(self.PROBE_CAP, cap)
+        # 扫描是主业务，允许用满后台额度；它仍按“轻任务”优先级排队，
+        # 重编码排队时会让出 1 个槽，但不再固定只给一半（8 核上会退化成 1 路）。
+        return cap
+
+    def _take(self, kind: str) -> None:
+        self._active += 1
+        self._kinds[kind] = self._kinds.get(kind, 0) + 1
+        self.peak = max(self.peak, self._active + self._foreground)
+
+    @staticmethod
+    def _priority_for(kind: str, foreground: bool) -> int:
+        return PRIORITY_FOREGROUND if foreground else KIND_PRIORITY.get(kind, 1)
+
+    @staticmethod
+    def _effective_priority(waiter: _Waiter, now: float) -> int:
+        if waiter.foreground:
+            return PRIORITY_FOREGROUND
+        # 等得越久优先级越高；最多提到和重任务同级，不抢前台。
+        boost = int(max(0.0, now - waiter.enqueued) // PRIORITY_AGING_SECONDS)
+        return max(1, waiter.priority - boost)
+
+    def _light_waiting_locked(self) -> bool:
+        return any(not w.cancelled and not w.foreground and w.kind in self.LIGHT_KINDS
+                   for w in self._waiters)
+
+    def _admissible_locked(self, waiter: _Waiter) -> bool:
+        limit = self._effective_limit()
+        if waiter.foreground:
+            return self._foreground == 0 and (
+                self._active + self._foreground < limit or limit <= 1)
+        cap = self._background_cap()
+        if waiter.kind in self.LIGHT_KINDS:
+            return (self._active < cap
+                    and self._kinds.get(waiter.kind, 0)
+                    < self._kind_cap(waiter.kind, cap))
+        if waiter.kind == "gpu" and self._kinds.get("gpu", 0) >= self._gpu_sessions:
+            return False
+        heavy_cap = self._heavy_capacity()
+        if self._light_waiting_locked():
+            heavy_cap = max(1, heavy_cap - 1)
+        return self._active < heavy_cap
+
+    def _dispatch_locked(self) -> None:
+        """按优先级 + 先来后到挑下一个能放行的请求。"""
+        while True:
+            now = time.monotonic()
+            best: _Waiter | None = None
+            best_key: tuple[int, int] | None = None
+            for waiter in self._waiters:
+                if waiter.admitted or waiter.cancelled:
+                    continue
+                if not self._admissible_locked(waiter):
+                    continue
+                key = (self._effective_priority(waiter, now), waiter.seq)
+                if best_key is None or key < best_key:
+                    best, best_key = waiter, key
+            if best is None:
+                return
+            self._admit_locked(best)
+
+    def _admit_locked(self, waiter: _Waiter) -> None:
+        waiter.admitted = True
+        if waiter.foreground:
+            self._foreground += 1
+            self.peak = max(self.peak, self._active + self._foreground)
+        else:
+            self._take(waiter.kind)
+        self._wait_samples.append(max(0.0, time.monotonic() - waiter.enqueued))
+        try:
+            self._waiters.remove(waiter)
+        except ValueError:
+            pass
+        waiter.event.set()
+
+    def _release_locked(self, *, foreground: bool, kind: str) -> None:
+        if foreground:
+            if not self._foreground:
+                raise RuntimeError("没有运行中的前台进程")
+            self._foreground -= 1
+        else:
             if not self._active:
-                raise RuntimeError("释放进程槽位时没有运行中的进程")
+                raise RuntimeError("没有运行中的后台进程")
             self._active -= 1
-            self._condition.notify_all()
+            left = self._kinds.get(kind, 0) - 1
+            if left > 0:
+                self._kinds[kind] = left
+            else:
+                self._kinds.pop(kind, None)
+
+    def acquire(self, cancel=None, *, foreground: bool = False,
+                kind: str = "heavy") -> bool:
+        """拿一个槽位。给了 cancel 就边排队边看取消 —— 用户点停的时候
+        不能让线程卡在排队上等前面那些 ffmpeg 跑完。
+
+        排队按优先级（前台 > 输出 > 扫描 > 探测）和先来后到调度；低优先级
+        等满 30 秒提升一级，避免长编码一直占着位置把扫描饿死。
+        """
+        if cancel is not None and cancel.is_set():
+            return False
+        with self._condition:
+            self._next_seq += 1
+            waiter = _Waiter(self._priority_for(kind, foreground),
+                             self._next_seq, kind, foreground)
+            self._waiters.append(waiter)
+            self._dispatch_locked()
+        while True:
+            if waiter.event.wait(timeout=0.2):
+                break
+            if cancel is not None and cancel.is_set():
+                with self._condition:
+                    waiter.cancelled = True
+                    try:
+                        self._waiters.remove(waiter)
+                    except ValueError:
+                        pass
+                    if waiter.admitted:
+                        self._release_locked(foreground=foreground, kind=kind)
+                    self._dispatch_locked()
+                return False
+        with self._condition:
+            if cancel is not None and cancel.is_set():
+                self._release_locked(foreground=foreground, kind=kind)
+                self._dispatch_locked()
+                return False
+        return True
+
+    def release(self, *, foreground: bool = False, kind: str = "heavy") -> None:
+        with self._condition:
+            self._release_locked(foreground=foreground, kind=kind)
+            self._dispatch_locked()
+
+    def stats(self) -> dict:
+        """当前额度占用，供界面和日志展示。"""
+        with self._condition:
+            samples = sorted(self._wait_samples)
+            if samples:
+                index = min(len(samples) - 1, int(round(0.95 * (len(samples) - 1))))
+                wait_p95 = samples[index]
+                wait_max = samples[-1]
+            else:
+                wait_p95 = wait_max = 0.0
+            waiting = [w for w in self._waiters if not w.admitted and not w.cancelled]
+            return {"limit": self._effective_limit(), "background_cap": self._background_cap(),
+                    "heavy_cap": self._heavy_capacity(), "job_limit": self._job_limit,
+                    "active": self._active, "foreground": self._foreground,
+                    "reserve": self._reserve, "kinds": dict(self._kinds),
+                    "waiting": len(waiting),
+                    "waiting_light": sum(1 for w in waiting if w.kind in self.LIGHT_KINDS),
+                    "wait_p95": round(wait_p95, 2), "wait_max": round(wait_max, 2),
+                    "peak": self.peak}
 
     class _Ctx:
-        def __init__(self, gate: "_Gate") -> None:
+        def __init__(self, gate: "_Gate", kind: str) -> None:
             self._g = gate
+            self._kind = kind
 
         def __enter__(self) -> None:
-            self._g.acquire()
+            if not self._g.acquire(kind=self._kind):
+                raise InterruptedError("媒体操作已取消")
 
         def __exit__(self, *exc) -> None:
-            self._g.release()
+            self._g.release(kind=self._kind)
 
-    def slot(self) -> "_Gate._Ctx":
-        return _Gate._Ctx(self)
+    def slot(self, kind: str = "heavy") -> "_Gate._Ctx":
+        return _Gate._Ctx(self, kind)
 
 
 GATE = _Gate()
+
+
+# ---------------------------------------------------------------- 按卷 IO 配额
+_VOLUME_LOCK = threading.Lock()
+_VOLUME_CAPS: dict[str, int] = {}
+
+
+def _volume_root(path: str) -> str:
+    drive, _tail = os.path.splitdrive(os.path.abspath(path))
+    if not drive:
+        return ""
+    return drive.rstrip("\\/") + "\\"
+
+
+def _volume_key(path: str) -> str:
+    drive, _tail = os.path.splitdrive(os.path.abspath(path))
+    return drive.upper()
+
+
+def volume_cap(path: str) -> int:
+    """同一卷允许几个后台媒体进程同时读写。
+
+    机械盘、移动盘、网络盘和无法识别的卷只放 1 个；固定 SSD 放 3 个
+    （不区分 SATA/NVMe，取中间值，兼顾吞吐和寻道压力）。
+    前台预览不走这个配额，避免机械盘上点一下帧要等编码跑完。
+    """
+    key = _volume_key(path)
+    if not key:
+        return 1
+    with _VOLUME_LOCK:
+        cached = _VOLUME_CAPS.get(key)
+    if cached is not None:
+        return cached
+    cap = 3
+    if os.name == "nt":
+        drive_type = 1
+        try:
+            drive_type = int(ctypes.windll.kernel32.GetDriveTypeW(
+                ctypes.c_wchar_p(_volume_root(path))))
+        except Exception:  # noqa: BLE001
+            drive_type = 1
+        if drive_type in (0, 1, 2, 4):       # 未知 / 无根 / 可移动 / 网络
+            cap = 1
+        elif disk_is_slow(path, unknown_is_slow=True):   # 机械盘或查询不到的固定盘
+            cap = 1
+    with _VOLUME_LOCK:
+        _VOLUME_CAPS[key] = cap
+    return cap
+
+
+class _VolumeBudget:
+    """按卷限制后台媒体的并发读写；多个卷按固定顺序申请，避免互相死锁。"""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._counts: dict[str, int] = {}
+
+    def acquire(self, paths, cancel=None) -> list[str] | None:
+        entries: dict[str, int] = {}
+        for path in paths:
+            if not path:
+                continue
+            key = _volume_key(path)
+            if key:
+                entries[key] = volume_cap(path)
+        acquired: list[str] = []
+        with self._condition:
+            for key in sorted(entries):
+                while self._counts.get(key, 0) >= entries[key]:
+                    if cancel is not None and cancel.is_set():
+                        self._release_locked(acquired)
+                        return None
+                    self._condition.wait(timeout=0.2)
+                self._counts[key] = self._counts.get(key, 0) + 1
+                acquired.append(key)
+        return acquired
+
+    def _release_locked(self, keys: list[str]) -> None:
+        for key in keys:
+            left = self._counts.get(key, 0) - 1
+            if left > 0:
+                self._counts[key] = left
+            else:
+                self._counts.pop(key, None)
+        if keys:
+            self._condition.notify_all()
+
+    def release(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        with self._condition:
+            self._release_locked(keys)
+
+
+_VOLUMES = _VolumeBudget()
+
+
+def acquire_volumes(paths, cancel=None) -> list[str] | None:
+    return _VOLUMES.acquire(paths, cancel)
+
+
+def release_volumes(keys: list[str]) -> None:
+    _VOLUMES.release(keys)
+
+
+def wait_for_memory(*, minimum_gb: float = MEMORY_ADMIT_GB, timeout: float = 30.0,
+                    cancel=None) -> bool:
+    """重任务启动前的内存准入：低于阈值先等，超时仍放行，避免排队卡死。"""
+    if minimum_gb <= 0:
+        return True
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        available = available_memory_gb()
+        if available <= 0 or available >= minimum_gb:
+            return True
+        if cancel is not None and cancel.is_set():
+            return False
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(0.5)
+
+
+class _WindowsCpuBudget:
+    """同一程序的后台媒体子进程共享一个 Windows CPU 硬上限。
+
+    作业对象用 Global 命名：同机多个 Portable 实例（不同用户会话）也能共享
+    同一份额度，而不是各自 80% 叠加。没有创建全局对象的权限时退回匿名作业，
+    行为与原来一致。
+    """
+
+    _JOB_NAME = r"Global\SentinelSegmentFrames_Media"
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rate = 8000
+        self._job = None
+        self._available = os.name == "nt"
+
+    def _apply(self) -> bool:
+        # JobObjectCpuRateControlInformation；启用硬上限，单位为万分之一。
+        info = (ctypes.c_uint32 * 2)(0x01 | 0x04, self._rate)
+        return bool(self._kernel.SetInformationJobObject(
+            self._job, 15, ctypes.byref(info), ctypes.sizeof(info)))
+
+    def set_percent(self, value: int) -> None:
+        with self._lock:
+            rate = value * 100
+            if rate == self._rate:
+                return
+            self._rate = rate
+            if self._job:
+                self._apply()
+
+    def add(self, process_handle: int | None) -> None:
+        if not process_handle or not self._available:
+            return
+        with self._lock:
+            if not self._available:
+                return
+            if self._job is None:
+                self._kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                self._kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+                self._kernel.CreateJobObjectW.restype = ctypes.c_void_p
+                self._kernel.OpenJobObjectW.argtypes = [
+                    ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+                self._kernel.OpenJobObjectW.restype = ctypes.c_void_p
+                self._kernel.SetInformationJobObject.argtypes = [
+                    ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+                self._kernel.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+                self._kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+                created = False
+                job = self._kernel.CreateJobObjectW(None, self._JOB_NAME)
+                if job:
+                    created = True
+                elif ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
+                    job = self._kernel.OpenJobObjectW(0x0007, False, self._JOB_NAME)
+                if not job:
+                    # 没有全局对象权限：退回进程内匿名作业，行为与旧版一致。
+                    job = self._kernel.CreateJobObjectW(None, None)
+                    created = bool(job)
+                self._job = job
+                if not self._job or (created and not self._apply()):
+                    if self._job:
+                        self._kernel.CloseHandle(self._job)
+                        self._job = None
+                    self._available = False
+                    return
+            # 已退出的短命探测进程和禁止嵌套作业的主机均依靠共享槽位降载。
+            self._kernel.AssignProcessToJobObject(self._job, process_handle)
+
+
+_CPU_BUDGET = _WindowsCpuBudget()
+
+
+def set_resource_policy(*, preview: bool, constrained: bool, cpu: int | None = None,
+                        reserve: bool | None = None) -> None:
+    """空闲给系统和界面共留 20%，预览和交互时共留 30%。
+
+    reserve 只在真正需要前台媒体槽位时（拖动/逐帧/探测）为 True；
+    单纯播放预览由 Qt 解码，不必占掉后台额度，否则后台只剩 1 路，
+    预览代理会把切段任务挡在闸门外。
+    """
+    cpu = cpu or os.cpu_count() or 4
+    percent = 70 if preview else 80
+    slots = 1 if constrained else max(1, min(6, cpu * percent // 200))
+    GATE.set_policy_limit(slots)
+    GATE.set_foreground_reserve(preview if reserve is None else reserve)
+    _CPU_BUDGET.set_percent(percent)
+
+
+def attach_media_process(proc) -> None:
+    """把本程序创建的所有媒体子进程纳入限额，前台预览与探测也不例外。"""
+    if os.name == "nt":
+        _CPU_BUDGET.add(getattr(proc, "_handle", None))
 
 
 def auto_limit(cpu: int | None = None, io_bound: bool = True) -> int:
@@ -131,6 +601,7 @@ def set_encode_thread_cap(value: int | None) -> None:
 _SYSTEM_INFO_LOCK = threading.Lock()
 _TOTAL_MEMORY_GB = 0.0
 _DISK_SLOW_CACHE: dict[str, bool | None] = {}
+_DISK_BUS_CACHE: dict[str, int | None] = {}
 
 
 def total_memory_gb() -> float:
@@ -166,11 +637,94 @@ def total_memory_gb() -> float:
     return value
 
 
+def available_memory_gb() -> float:
+    if os.name != "nt":
+        return 0.0
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    try:
+        status = MemoryStatus()
+        status.dwLength = ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.ullAvailPhys / (1024 ** 3)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
+
 def _drive_root(path: str) -> str:
     drive, _tail = os.path.splitdrive(os.path.abspath(path or "."))
     if not drive:
         return ""
     return drive.rstrip("\\/") + "\\"
+
+
+def _storage_bus_type(root: str) -> int | None:
+    """查询卷所在磁盘的总线类型；USB/SD 卡即使显示为固定盘也要按慢盘处理。"""
+    if os.name != "nt" or not root:
+        return None
+    root = _drive_root(root)
+    if not root:
+        return None
+    with _SYSTEM_INFO_LOCK:
+        if root in _DISK_BUS_CACHE:
+            return _DISK_BUS_CACHE[root]
+    bus = None
+    try:
+        k32 = ctypes.windll.kernel32
+        class StorageQuery(ctypes.Structure):
+            _fields_ = [("PropertyId", ctypes.c_ulong),
+                        ("QueryType", ctypes.c_ulong),
+                        ("AdditionalParameters", ctypes.c_ubyte * 1)]
+
+        create_file = k32.CreateFileW
+        create_file.restype = ctypes.c_void_p
+        create_file.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+        close_handle = k32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        device_io = k32.DeviceIoControl
+        device_io.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.c_void_p]
+        device = root.replace("\\", "")
+        handle = create_file(
+            ctypes.c_wchar_p(f"\\\\.\\{device}"), 0, 7, None, 3, 0, None)
+        invalid = ctypes.c_void_p(-1).value
+        if handle not in (None, invalid):
+            try:
+                query = StorageQuery()
+                query.PropertyId = 0       # StorageDeviceProperty
+                query.QueryType = 0
+                buffer = ctypes.create_string_buffer(1024)
+                returned = ctypes.c_ulong(0)
+                ok = device_io(
+                    handle, 0x002D1400, ctypes.byref(query),
+                    ctypes.sizeof(query), ctypes.cast(buffer, ctypes.c_void_p),
+                    ctypes.sizeof(buffer), ctypes.byref(returned), None)
+                if ok and returned.value >= 32:
+                    # STORAGE_DEVICE_DESCRIPTOR: BusType 在偏移 28。
+                    bus = ctypes.c_int.from_buffer(buffer, 28).value
+            finally:
+                close_handle(handle)
+    except Exception:  # noqa: BLE001
+        bus = None
+    with _SYSTEM_INFO_LOCK:
+        _DISK_BUS_CACHE[root] = bus
+    return bus
 
 
 def disk_is_slow(path: str, *, unknown_is_slow: bool = False) -> bool:
@@ -243,6 +797,10 @@ def disk_is_slow(path: str, *, unknown_is_slow: bool = False) -> bool:
                     close_handle(handle)
     except Exception:  # noqa: BLE001
         slow = None
+    if slow is not True:
+        bus = _storage_bus_type(root)
+        if bus in (7, 12, 13):              # USB / SD / MMC，即便报告为固定盘
+            slow = True
     with _SYSTEM_INFO_LOCK:
         _DISK_SLOW_CACHE[root] = slow
     return unknown_is_slow if slow is None else slow
@@ -275,9 +833,9 @@ def limit() -> int:
 
 
 # ---------------------------------------------------------------- 子进程登记
-def register(pid: int, tag: str = "") -> None:
+def register(pid: int, tag: str = "", *, cancel_with_output: bool = True) -> None:
     with _LIVE_LOCK:
-        _LIVE[pid] = (tag or "ffmpeg", time.time())
+        _LIVE[pid] = (tag or "ffmpeg", time.time(), cancel_with_output)
 
 
 def unregister(pid: int) -> None:
@@ -289,19 +847,22 @@ def live_pids() -> list[tuple[int, str, float]]:
     """还活着的子进程（pid, 标签, 跑了多久秒）。"""
     now = time.time()
     with _LIVE_LOCK:
-        return [(pid, tag, now - t0) for pid, (tag, t0) in _LIVE.items()]
+        return [(pid, tag, now - t0) for pid, (tag, t0, _) in _LIVE.items()]
 
 
 def _kill_pid(pid: int) -> None:
     if os.name == "nt":
-        try:
-            import subprocess
-
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
-                           capture_output=True, timeout=8,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except Exception:  # noqa: BLE001
-            pass
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+        if handle:
+            try:
+                kernel.TerminateProcess(handle, 1)
+            finally:
+                kernel.CloseHandle(handle)
     else:
         try:
             os.kill(pid, 9)
@@ -309,14 +870,14 @@ def _kill_pid(pid: int) -> None:
             pass
 
 
-def kill_all() -> int:
-    """把所有还挂着的子进程干掉（程序退出 / 强制取消时用），返回杀掉的个数。"""
-    rows = live_pids()
-    for pid, _, _ in rows:
-        _kill_pid(pid)
+def kill_all(*, output_only: bool = False) -> int:
+    """取消输出时保留独立预览与探测，退出时清理本程序的全部媒体子进程。"""
     with _LIVE_LOCK:
-        _LIVE.clear()
-    return len(rows)
+        pids = [pid for pid, (_, _, output) in _LIVE.items() if output or not output_only]
+    for pid in pids:
+        _kill_pid(pid)
+        unregister(pid)
+    return len(pids)
 
 
 atexit.register(kill_all)

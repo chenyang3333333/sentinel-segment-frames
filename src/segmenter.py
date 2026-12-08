@@ -256,8 +256,12 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
                 cancel: threading.Event | None = None,
                 on_progress=None, log_path: str | None = None,
                 precision: str | None = None,
-                tag: str = "") -> tuple[int, str]:
-    """切一段。返回码 0 成功 / -2 取消 / -3 卡死 / -4 超时（后两个由看门狗判）。"""
+                tag: str = "",
+                hard_scale: float = 1.0) -> tuple[int, str]:
+    """切一段。返回码 0 成功 / -2 取消 / -3 卡死 / -4 超时（后两个由看门狗判）。
+
+    hard_scale 用于超时重试：第一次被看门狗判超时后，调用方可以放宽上限再跑。
+    """
     part = out_path + ".part"
     if os.path.exists(part):
         try:
@@ -285,10 +289,12 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
         else:
             args = build_copy_cmd(info, seg, part, ext, absolute_ts)
         hard = (seg.dur * (20.0 if mode == "encode" else 3.0)
-                + (300.0 if mode == "encode" else 120.0))
+                + (300.0 if mode == "encode" else 120.0)) * max(1.0, hard_scale)
         rc, err = run_ffmpeg(
             args, on_progress=on_progress, cancel=cancel, log_path=log_path,
-            hard_timeout=hard, tag=tag or os.path.basename(out_path))
+            hard_timeout=hard, kind="encode" if candidate == "cpu" else "gpu",
+            io_paths=(info.path, out_path),
+            tag=tag or os.path.basename(out_path))
         if rc == 0 and os.path.exists(part) and os.path.getsize(part) > 0:
             break
         if candidate != "cpu" and mode == "encode":
@@ -342,7 +348,8 @@ def retime_segment(path: str, duration: float, master_duration: float, verify,
         if ext == "mp4":
             args += ["-video_track_timescale", "90000"]
         args += ["-avoid_negative_ts", "disabled", "-f", _FORMAT_MAP[ext], staged]
-        rc, _err = run_ffmpeg(args, cancel=cancel, hard_timeout=max(60.0, duration * 2.0))
+        rc, _err = run_ffmpeg(args, cancel=cancel, hard_timeout=max(60.0, duration * 2.0),
+                              io_paths=(path, staged))
         if rc != 0 or (cancel and cancel.is_set()):
             return None
         adjusted = verify(staged)

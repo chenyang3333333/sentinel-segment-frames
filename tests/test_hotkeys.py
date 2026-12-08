@@ -283,6 +283,32 @@ class MiscTest(HotkeyBase):
         self.w.cur_clock = None
         self.assertEqual(self.w._now_text(0.0), "视频 00:00:00.0")
 
+    def test_preview_priority_is_ready_before_ui_build(self):
+        """恢复会话可能在 _build_ui 期间选中队列行，字段必须提前存在。"""
+        seen = []
+        original = MainWindow._build_ui
+
+        def build(self):
+            seen.append(hasattr(self, "_preview_priority_until"))
+            return original(self)
+
+        with mock.patch.object(MainWindow, "_build_ui", build):
+            w = MainWindow()
+        try:
+            self.assertEqual(seen, [True])
+            self.assertEqual(w._preview_priority_until, 0.0)
+        finally:
+            w.close()
+            w.deleteLater()
+
+    def test_status_budget_label_reports_effective_capacity(self):
+        self.w._refresh_budget_label()
+        text = self.w.lbl_budget.text()
+        self.assertTrue(text.startswith("并发"), text)
+        tip = self.w.lbl_budget.toolTip()
+        self.assertIn("总预算", tip)
+        self.assertIn("排队", tip)
+
     def test_splitter_state_roundtrip(self):
         state = self.w._splitter_state()
         self.assertIn("body", state)
@@ -511,7 +537,9 @@ class MiscTest(HotkeyBase):
             ["合并", "分段", "抽帧"])
 
     def test_right_panels_default_to_video60_track20_log20(self):
-        self.w.resize(1280, 800)
+        # 高度低于 820 时窗口会自动折叠日志，20% 比例本来就不成立；
+        # 这里用非紧凑尺寸，验证展开状态下的默认分配。
+        self.w.resize(1280, 900)
         self.app.processEvents()
         self.w.timeline.set_tracks([
             TimelineTrack(key=str(i), label=str(i), duration=100.0)

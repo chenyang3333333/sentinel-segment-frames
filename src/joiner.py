@@ -496,6 +496,7 @@ def run_join(paths: list[str], out_path: str,
             cancel=cancel,
             log_path=log_path,
             hard_timeout=max(1800.0, plan.duration * 20.0),
+            io_paths=tuple(paths) + (out_path,),
             tag=os.path.basename(out_path),
         )
         if rc == 0 and os.path.isfile(part) and os.path.getsize(part) > 0:
@@ -548,6 +549,8 @@ def run_join(paths: list[str], out_path: str,
                         cancel=cancel,
                         log_path=log_path,
                         hard_timeout=max(1800.0, plan.duration * 20.0),
+                        kind="encode" if candidate == "cpu" else "gpu",
+                        io_paths=tuple(paths) + (out_path,),
                         tag=os.path.basename(out_path),
                     )
                 finally:
@@ -564,6 +567,8 @@ def run_join(paths: list[str], out_path: str,
                     cancel=cancel,
                     log_path=log_path,
                     hard_timeout=max(1800.0, plan.duration * 20.0),
+                    kind="encode" if candidate == "cpu" else "gpu",
+                    io_paths=tuple(paths) + (out_path,),
                     tag=os.path.basename(out_path),
                 )
             if rc == 0 and os.path.isfile(part) and os.path.getsize(part) > 0:

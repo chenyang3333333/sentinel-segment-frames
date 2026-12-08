@@ -65,6 +65,7 @@ class JobProgressUiTest(unittest.TestCase):
             self.w.tbl_jobs.horizontalHeaderItem(5).text(), "总进度")
         self.assertEqual(
             self.w.tbl_jobs.horizontalHeaderItem(6).text(), "操作")
+        self.assertGreaterEqual(self.w.tbl_jobs.columnWidth(5), 80)
         self.assertGreaterEqual(self.w.tbl_jobs.columnWidth(6), 64)
         self.assertEqual(self.w.tbl_jobs.item(0, 5).text(), "排队")
         self.assertEqual(

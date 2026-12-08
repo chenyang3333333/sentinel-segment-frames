@@ -7,10 +7,12 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 from collections import Counter, deque
-from dataclasses import dataclass, replace
+from contextlib import nullcontext
+from dataclasses import dataclass, field, fields, replace
 
 from PyQt6.QtCore import (QEvent, QEventLoop, QFile, QObject, QRunnable, Qt,
                           QThreadPool, QTimer, pyqtSignal)
@@ -41,10 +43,16 @@ from ..manifest import (camera_short, camera_tag, clean_component, frame_index_n
                         rows_from_payload, split_camera, task_storage_name)
 from ..pending import archive_pending, pending_counts, pending_output_dir, read_descriptor, repair_pending
 from ..paths import APP_NAME, TOOL_VERSION, allow_run, logs_dir, output_root, source_set_dir
+from ..set_queue import clear_queue as clear_set_queue
+from ..set_queue import load_queue as load_set_queue
+from ..set_queue import save_queue as save_set_queue
+from ..set_relink import apply_file_map, match_missing, missing_files
 from ..planner import parse_ranges, plan, plan_ranges, resolve_targets
 from ..probe import keyframe_stats, list_keyframes, probe_media
 from ..preview_proxy import build as build_proxy, ready as proxy_ready
-from ..proc_guard import encode_threads, resolve_low_spec
+from ..ffmpeg_bin import preview_media_commands
+from ..proc_guard import (GATE, available_memory_gb, encode_threads, kill_all,
+                          resolve_low_spec, set_resource_policy)
 from ..quality import pct_to_qv
 from ..report import from_segments, write_report
 from ..session_backup import (discard_session_snapshot, has_batch_snapshot, load_session_snapshot,
@@ -65,10 +73,10 @@ LEVEL_COLOR = {"info": "#b8bec5", "ok": "#7bdc8a", "warn": "#ffb020", "error": "
 
 # 镜头标识与显示顺序（四路并排时按 前/左/右/后 排，切来切去不会跳位）
 _CAM_ORDER = {"前": 0, "F": 0, "左": 1, "L": 1, "右": 2, "R": 2, "后": 3, "B": 3}
-_BATCH_ACTIONS = ("踹车", "划车破坏", "靠近", "窥视", "拉车门", "拍打或敲击",
-                  "拍照", "徘徊", "贴条或插卡片", "倚靠", "扎轮胎放气")
+_BATCH_ACTIONS = ("靠近", "徘徊", "拉车门", "人员破坏", "拍照", "贴条或插卡片",
+                  "踹车", "人员拍打车身", "倚靠", "扎轮胎放气", "窥视", "拔电枪")
 _BATCH_SITES = ("室外停车场", "地上停车场", "地下停车场")
-_BATCH_WEATHER = ("晴天", "阴天", "雨天")
+_BATCH_WEATHER = ("晴天", "雨天", "阴天", "白天", "夜晚")
 
 # 任务名上限：与 worker 里 clean_component(name, 40) 的口径一致，超了会被截断
 JOB_NAME_LIMIT = 40
@@ -122,6 +130,17 @@ class _SetOutput:
     requested: list[tuple[dict, bool]]
     settings: Settings
     batch: bool = False
+
+
+@dataclass
+class SourceSetSession:
+    """一个素材套的完整会话状态；后台运行时不再散落成多个字段。"""
+    files: list[str] = field(default_factory=list)
+    folder: str = ""
+    jobs: list[dict] = field(default_factory=list)
+    settings: Settings | None = None
+    marks: dict = field(default_factory=dict)
+    context: dict = field(default_factory=dict)
 
 
 class _TaskCellDelegate(QStyledItemDelegate):
@@ -339,15 +358,18 @@ class _TaskSignals(QObject):
 class _ProbeTask(QRunnable):
     """后台探测媒体信息与关键帧表。"""
 
-    def __init__(self, path: str, want_keys: bool):
+    def __init__(self, path: str, want_keys: bool, *, for_preview: bool = False):
         super().__init__()
         self.path = path
         self.want_keys = want_keys
+        self.for_preview = for_preview
         self.signals = _TaskSignals()
 
     def run(self) -> None:
         try:
-            info = probe_media(self.path)
+            with preview_media_commands() if self.for_preview else nullcontext():
+                info = probe_media(self.path)
+                # 序列扫描仍按后台预算执行，当前预览的短媒体探测先完成。
             keys = (list_keyframes(self.path, info.fps_float if info else 0.0)
                     if self.want_keys else [])
             self.signals.done.emit(self.path, {"info": info, "keys": keys})
@@ -477,20 +499,29 @@ class _ProxyTask(QRunnable):
     失败就静默退回原画——预览卡一点总比打不开强。
     """
 
-    def __init__(self, path: str, height: int, *, low_spec: bool = False):
+    def __init__(self, path: str, height: int, *, low_spec: bool = False,
+                 cancel: threading.Event | None = None):
         super().__init__()
         self.path = path
         self.height = int(height)
         self.low_spec = low_spec
+        self.cancel = cancel
         self.signals = _TaskSignals()
 
     def run(self) -> None:
+        if self.cancel is not None and self.cancel.is_set():
+            return
         try:
-            out = build_proxy(self.path, self.height, low_spec=self.low_spec)
+            out = build_proxy(self.path, self.height, cancel=self.cancel,
+                              low_spec=self.low_spec)
+            if self.cancel is not None and self.cancel.is_set():
+                return
             if not out:
                 raise RuntimeError("ffmpeg 未能生成预览代理（源文件可能正被占用）")
             self.signals.done.emit(self.path, {"height": self.height, "proxy": out})
         except Exception as exc:  # noqa: BLE001
+            if self.cancel is not None and self.cancel.is_set():
+                return
             self.signals.error.emit(self.path, str(exc))
 
 
@@ -741,23 +772,23 @@ class MainWindow(QMainWindow):
         self._endpoint_warm_pool.setMaxThreadCount(1)
         self._proxy_pool = QThreadPool(self)
         self._proxy_pool.setMaxThreadCount(1)
+        self._maintenance_pool = QThreadPool(self)          # 校验/验收/合并/修复逐个跑
+        self._maintenance_pool.setMaxThreadCount(1)
         configure_thread_pools(
             (self._scan_pool, self._track_pool, self._probe_pool,
-             self._endpoint_warm_pool, self._proxy_pool))
+             self._endpoint_warm_pool, self._proxy_pool, self._maintenance_pool))
         self._endpoint_warm_enabled = (
             os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen")
         self._endpoint_warm_cancel = threading.Event()
         self._endpoint_warm_task: _EndpointWarmTask | None = None
         self._proxy_building: set[tuple[str, int]] = set()    # 正在转的预览代理，防重复排队
+        self._proxy_cancel: threading.Event | None = None
         self._quality_hinted: set[str] = set()                # 高分辨率素材的画质提示只提一次
         self._hint_shown: set[str] = set()                   # 同目录还有几路没加入，只提示一次
         self._last_batch: str = ""
-        self._jobs_running_in_other_set: list[dict] | None = None
-        self._background_set_settings: Settings | None = None
-        self._background_set_marks: dict = {}
-        self._background_set_context: dict = {}
+        self._background_session: SourceSetSession | None = None
+        self._processing_files: list[str] = []
         self._last_run_id: str = ""
-        self._active_paths: list[str] = []
         self._task_progress_active = False
         self._status_before_preplan: str | None = None
         self._task_progress_values: dict[int, int] = {}
@@ -783,6 +814,8 @@ class MainWindow(QMainWindow):
         self._batch_run_active = False
         self._batch_run_paused = False
         self._set_work: deque[_SetScan | _SetOutput] = deque()
+        self._set_queue_warned = False
+        self._switching = False
         self._active_set_scan: _SetScan | None = None
         self._set_scan_updates: dict[str, dict] = {}
         self._scan_waiting = False
@@ -846,10 +879,19 @@ class MainWindow(QMainWindow):
         self.resize(min(max(self.settings.window_w, 1660), max(1120, avail.width() - 40)),
                     min(max(self.settings.window_h, 980), max(700, avail.height() - 60)))
         self.setStyleSheet(dark_qss())
+        # 恢复会话时会选中队列行并触发 on_select -> _reserve_preview；
+        # 这个字段必须在 _build_ui/_apply_settings 之前就存在。
+        self._preview_priority_until = 0.0
         self._build_ui()
         self._apply_settings()
+        self._resource_timer = QTimer(self)
+        self._resource_timer.setInterval(750)
+        self._resource_timer.timeout.connect(self._sync_resource_budget)
+        self._resource_timer.start()
+        self._sync_resource_budget()
         self._install_shortcuts()
         QTimer.singleShot(0, self._apply_default_right_ratio)
+        QTimer.singleShot(0, self._restore_set_queue)
         self.log("info", "就绪。添加视频后可预览切点；扫描状态显示在输入队列，选好任务后点该行「开始」。")
         self.log("info", "键盘：I/O 标起止（排完自动接下一段）｜空格播放｜←→ 短按逐帧、长按快览、Shift 1 秒、"
                          "Ctrl 5 秒｜1-4 切轨道｜Tab 跳段｜点右下「键位」看全部。",
@@ -1347,6 +1389,9 @@ class MainWindow(QMainWindow):
             "scan_records": scan_records,
             "clock_errors": {path: events for path, events in self._clock_errors_by_path.items()
                              if path in self.files},
+            "settings": {field.name: getattr(self.settings, field.name)
+                         for field in fields(Settings)},
+            "output_root": self.ed_out.text().strip() or output_root(),
         }
 
     def _save_set_tasks(self, root: str, jobs: list[dict]) -> bool:
@@ -1445,6 +1490,52 @@ class MainWindow(QMainWindow):
         self.lbl_source_set.setText(label)
         self.lbl_source_set.setToolTip(batch)
         self.btn_open_source_set.setEnabled(batch != output)
+        if hasattr(self, "btn_set_queue"):
+            self.btn_set_queue.setText(f"排队 {len(self._set_work)}")
+            self.btn_set_queue.setEnabled(bool(self._set_work))
+
+    def show_set_queue(self) -> None:
+        """查看/取消跨套排队；正在跑的当前任务不在这里。"""
+        if not self._set_work:
+            QMessageBox.information(self, "跨套排队", "当前没有排队的扫描或输出。")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("跨套排队")
+        dlg.resize(620, 320)
+        layout = QVBoxLayout(dlg)
+        listing = QListWidget()
+        for work in self._set_work:
+            name = os.path.basename(work.folder) or (
+                os.path.basename(os.path.dirname(work.files[0])) if work.files else "未命名")
+            if isinstance(work, _SetScan):
+                text = f"扫描 · {name} · {len(work.files)} 路"
+            else:
+                text = f"输出 · {name} · {len(work.requested)} 条任务"
+            listing.addItem(text)
+        layout.addWidget(listing, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        remove = buttons.addButton("取消所选", QDialogButtonBox.ButtonRole.ActionRole)
+        buttons.rejected.connect(dlg.reject)
+        buttons.accepted.connect(dlg.accept)
+        layout.addWidget(buttons)
+
+        def cancel_selected():
+            rows = sorted({index.row() for index in listing.selectedIndexes()}, reverse=True)
+            if not rows:
+                return
+            items = list(self._set_work)
+            for row in rows:
+                if 0 <= row < len(items):
+                    items.pop(row)
+            self._set_work = deque(items)
+            self._save_set_queue()
+            self._refresh_source_set_header()
+            self._refresh_jobs()
+            self.log("info", f"已取消 {len(rows)} 个跨套排队任务")
+            dlg.accept()
+
+        remove.clicked.connect(cancel_selected)
+        dlg.exec()
 
     def _remember_source_set(self, folder: str) -> None:
         history = self.settings.source_set_history
@@ -1477,9 +1568,10 @@ class MainWindow(QMainWindow):
         for folder in dict.fromkeys(os.path.normpath(path) for path in folders):
             data = load_session_snapshot(batch_dir=folder) if os.path.isdir(folder) else None
             files = (data or {}).get("files", [])
-            if not isinstance(files, list) or not files or not all(isinstance(p, str) and os.path.isfile(p)
-                                                                   for p in files):
+            if not isinstance(files, list) or not files or not all(
+                    isinstance(p, str) and p for p in files):
                 continue
+            missing = sum(1 for p in files if not os.path.isfile(p))
             records = data.get("scan_records") or {}
             scanned = sum(isinstance(records.get(p), dict) and bool(records[p].get("clock_done"))
                           for p in files) if isinstance(records, dict) else 0
@@ -1491,6 +1583,8 @@ class MainWindow(QMainWindow):
                     state = " · 已暂停"
                 elif self._task_progress_active or self._pending_job_rows:
                     state = " · 处理中"
+            if missing:
+                state += f" · 缺 {missing} 路"
             item = QListWidgetItem(f"{os.path.basename(folder)} · {len(files)} 路 · 时钟 {scanned}/{len(files)}"
                                    f" · {count} 条任务{state}\n"
                                    + (os.path.dirname(files[0]) or folder))
@@ -1547,7 +1641,198 @@ class MainWindow(QMainWindow):
         if folder:
             self._switch_source_set(folder, root)
 
+    def _find_set_snapshot(self, parent: str, files: list[str]) -> tuple[str, dict] | None:
+        """按素材路径集合找已保存的套，不依赖 size/mtime 标记。"""
+        wanted = {os.path.normcase(os.path.realpath(p)) for p in files if p}
+        if not wanted:
+            return None
+        try:
+            entries = list(os.scandir(parent))
+        except OSError:
+            return None
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            data = load_session_snapshot(batch_dir=entry.path)
+            if not data:
+                continue
+            actual = {os.path.normcase(os.path.realpath(p))
+                      for p in (data.get("files") or []) if isinstance(p, str) and p}
+            if actual == wanted:
+                return entry.path, data
+        return None
+
+    @staticmethod
+    def _set_job_key(job: dict, files) -> str:
+        """排队恢复用的任务身份，不含文件大小/mtime，素材改名也不失效。"""
+        sources = sorted(os.path.normcase(os.path.realpath(p))
+                         for p in (files or []) if isinstance(p, str) and p)
+        ranges = " ".join(str(job.get("ranges") or "").replace("→", "-").split())
+        master = (os.path.normcase(os.path.realpath(str(job.get("master") or "")))
+                  if job.get("master") else "")
+        try:
+            no = int(job.get("no") or 0)
+        except (TypeError, ValueError):
+            no = 0
+        return json.dumps([sources, no, str(job.get("name") or ""), ranges, master],
+                          ensure_ascii=False)
+
+    @staticmethod
+    def _settings_from_queue(data: dict) -> Settings:
+        known = {field.name for field in fields(Settings)}
+        try:
+            return Settings(**{key: value for key, value in (data or {}).items()
+                               if key in known})
+        except (TypeError, ValueError):
+            return Settings()
+
+    def _serialize_set_work(self, work) -> dict:
+        if isinstance(work, _SetScan):
+            return {"type": "scan", "files": list(work.files), "folder": work.folder}
+        settings = {field.name: getattr(work.settings, field.name)
+                    for field in fields(Settings)}
+        requested = [{"key": self._set_job_key(job, work.files), "retry": bool(retry)}
+                     for job, retry in work.requested]
+        return {"type": "output", "files": list(work.files), "folder": work.folder,
+                "jobs": work.jobs, "requested": requested, "settings": settings,
+                "batch": bool(work.batch)}
+
+    def _save_set_queue(self) -> None:
+        """把跨套排队写盘；失败只提醒一次，不影响当前操作。"""
+        items = [self._serialize_set_work(work) for work in self._set_work]
+        ok, message = save_set_queue(items)
+        if not ok and not self._set_queue_warned:
+            self._set_queue_warned = True
+            self.log("warn", f"跨套排队保存失败：{message}")
+
+    def _restore_set_queue(self) -> None:
+        """启动时恢复上次未跑完的跨套扫描/输出，由用户确认是否继续。"""
+        if getattr(self, "_closing", False):
+            return
+        items = load_set_queue()
+        if not items:
+            return
+        restored: list[_SetScan | _SetOutput] = []
+        for item in items:
+            files = [path for path in (item.get("files") or [])
+                     if isinstance(path, str) and os.path.isfile(path)]
+            if not files:
+                continue
+            folder = str(item.get("folder") or "")
+            if item.get("type") == "scan":
+                restored.append(_SetScan(tuple(files), folder, {}))
+                continue
+            snapshot = load_session_snapshot(batch_dir=folder) if folder else None
+            jobs = (snapshot or {}).get("jobs")
+            if (not isinstance(jobs, list) or not jobs
+                    or set(snapshot.get("files") or []) != set(files)):
+                jobs = item.get("jobs")
+            if not isinstance(jobs, list) or not jobs:
+                continue
+            by_key = {self._set_job_key(job, files): job for job in jobs
+                      if isinstance(job, dict)}
+            requested = []
+            for entry in item.get("requested") or []:
+                if not isinstance(entry, dict):
+                    continue
+                job = by_key.get(str(entry.get("key") or ""))
+                if job is not None:
+                    requested.append((job, bool(entry.get("retry"))))
+            if not requested:
+                continue
+            restored.append(_SetOutput(tuple(files), folder, jobs, requested,
+                                       self._settings_from_queue(item.get("settings")),
+                                       bool(item.get("batch"))))
+        if not restored:
+            clear_set_queue()
+            return
+        answer = QMessageBox.question(
+            self, "恢复排队任务",
+            f"上次退出时有 {len(restored)} 个跨套扫描/输出没跑完，现在继续排队？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if answer != QMessageBox.StandardButton.Yes:
+            clear_set_queue()
+            return
+        self._set_work.extend(restored)
+        self._save_set_queue()
+        self.log("ok", f"已恢复 {len(restored)} 个跨套排队任务")
+        self._refresh_source_set_header()
+        self._continue_work_queue()
+
+    def _relink_set_data(self, folder: str, data: dict,
+                         missing: list[str]) -> dict | None:
+        """素材缺失时按文件名在新文件夹里找，改写快照后返回；取消返回 None。"""
+        preview = "、".join(os.path.basename(p) for p in missing[:4])
+        if len(missing) > 4:
+            preview += "…"
+        answer = QMessageBox.question(
+            self, "重新定位素材",
+            f"「{os.path.basename(folder)}」有 {len(missing)} 路素材不存在：\n{preview}\n\n"
+            "是否选择新的素材文件夹，按文件名重新匹配？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if answer != QMessageBox.StandardButton.Yes:
+            return None
+        start = os.path.dirname(missing[0]) if missing else folder
+        chosen = QFileDialog.getExistingDirectory(self, "选择新的素材文件夹", start)
+        if not chosen:
+            return None
+        mapping, unmatched = match_missing(missing, chosen)
+        if not mapping:
+            QMessageBox.warning(
+                self, "重新定位素材",
+                "选择的文件夹里没有找到同名视频。请确认文件名，或直接重新拖入素材。")
+            return None
+        if unmatched:
+            names = "、".join(os.path.basename(p) for p in unmatched[:4])
+            if len(unmatched) > 4:
+                names += "…"
+            answer = QMessageBox.question(
+                self, "重新定位素材",
+                f"匹配到 {len(mapping)} 路，仍有 {len(unmatched)} 路没找到：\n{names}\n\n"
+                "只恢复匹配到的镜头，其余从本套移除？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return None
+        updated = apply_file_map(data, mapping)
+        files = [p for p in (updated.get("files") or [])
+                 if isinstance(p, str) and os.path.isfile(p)]
+        if not files:
+            QMessageBox.warning(self, "重新定位素材", "没有可用的素材。")
+            return None
+        updated["files"] = files
+        if updated.get("active_file") not in files:
+            updated["active_file"] = ""
+        if updated.get("master_file") not in files:
+            updated["master_file"] = ""
+        context = {key: value for key, value in updated.items()
+                   if key not in ("version", "saved_at", "clean", "manual",
+                                  "timeline_axis", "jobs", "marks", "files")}
+        ok, message = save_session_snapshot(
+            updated.get("jobs") or [], updated.get("marks") or {}, files,
+            batch_dir=folder, context=context)
+        if not ok:
+            QMessageBox.warning(self, "重新定位素材", f"快照保存失败：{message}")
+            return None
+        self.log("ok", f"已重新定位 {len(mapping)} 路素材：{os.path.basename(folder)}")
+        return load_session_snapshot(batch_dir=folder) or updated
+
     def _switch_source_set(self, folder: str, root: str) -> None:
+        """切换入口：防重入，异常只报错不把界面卡死。"""
+        if getattr(self, "_switching", False):
+            return
+        self._switching = True
+        try:
+            self._switch_source_set_impl(folder, root)
+        except Exception as exc:  # noqa: BLE001
+            self.log("error", f"切换套失败：{exc}")
+            QMessageBox.critical(self, "切换套", f"切换失败，当前套可能未完整恢复：\n{exc}")
+        finally:
+            self._switching = False
+
+    def _switch_source_set_impl(self, folder: str, root: str) -> None:
         folder = os.path.abspath(folder)
         data = load_session_snapshot(batch_dir=folder)
         parent = os.path.dirname(folder)
@@ -1555,28 +1840,43 @@ class MainWindow(QMainWindow):
             try:
                 files = self._input_videos(folder)
                 parent = os.path.abspath(root)
-                batch = source_set_dir(parent, files)
-                saved = load_session_snapshot(batch_dir=batch) if batch != parent else None
-                data = saved or {"files": files, "jobs": []}
-                folder = batch
+                found = self._find_set_snapshot(parent, files)
+                if found is not None:
+                    folder, data = found
+                else:
+                    batch = source_set_dir(parent, files)
+                    saved = load_session_snapshot(batch_dir=batch) if batch != parent else None
+                    data = saved or {"files": files, "jobs": []}
+                    folder = batch
             except OSError as exc:
                 QMessageBox.warning(self, "切换套", str(exc))
                 return
         files = data.get("files")
         if not isinstance(files, list) or not files or not all(
-                isinstance(p, str) and os.path.isfile(p) for p in files):
+                isinstance(p, str) and p for p in files):
             QMessageBox.warning(self, "切换套", "没有可用的任务快照，或快照中的素材路径已失效。")
             return
+        missing = missing_files(files)
+        if missing:
+            data = self._relink_set_data(folder, data, missing)
+            if data is None:
+                return
+            files = data.get("files")
+            if not isinstance(files, list) or not files:
+                QMessageBox.warning(self, "切换套", "重新定位后没有可用的素材。")
+                return
         if (os.path.normcase(self._current_segment_output(root)) == os.path.normcase(folder)
                 and set(self.files) == set(files)):
             return
         try:
-            if os.path.normcase(source_set_dir(parent, files)) != os.path.normcase(folder):
-                QMessageBox.warning(self, "切换套", "该目录与快照中的素材组合不匹配。")
-                return
+            expected = source_set_dir(parent, files)
         except OSError as exc:
-            QMessageBox.warning(self, "切换套", str(exc))
-            return
+            expected = ""
+            self.log("warn", f"检查套目录标记失败：{exc}")
+        if expected and os.path.normcase(expected) != os.path.normcase(folder):
+            # 素材被转码、复制或 touch 过时，size/mtime 标记会和快照目录对不上。
+            # 快照本身已经记录了 files，按快照目录继续切换，不再直接拒绝。
+            self.log("info", "套目录标记与素材时间戳不一致，已按快照目录继续切换")
         if not self._can_switch_source_set():
             QMessageBox.information(self, "切换套", "后台状态已变化，请在当前操作结束后重试。")
             return
@@ -1609,14 +1909,21 @@ class MainWindow(QMainWindow):
         returning = (self._jobs_running_in_other_set is not None
                      and os.path.normcase(folder) == os.path.normcase(self._last_batch)
                      and set(files) == set(self._active_paths))
+        self._reserve_preview()
         self.clear_queue()
         self._jobs = []
         self._history.clear()
         if self._jobs_running_in_other_set is None:
+            self._processing_files = []
+        if self._jobs_running_in_other_set is None:
             self._last_batch = folder if folder != parent else ""
-        self.ed_out.setText(parent)
-        self.settings.output_root = parent
+        target_output = str(data.get("output_root") or parent)
+        if not os.path.isdir(target_output):
+            target_output = parent
+        self.settings.output_root = target_output
+        self.ed_out.setText(target_output)
         self.add_paths(files)
+        self._apply_set_settings(data.get("settings"))
         self._restore_scan_records(data, files)
         if self._viewing_set(self._active_set_scan):
             for path, record in self._set_scan_updates.items():
@@ -1650,6 +1957,9 @@ class MainWindow(QMainWindow):
         for button in (self.btn_mark_reset, self.btn_mark_undo):
             button.setEnabled(self._jobs_running_in_other_set is not None or not self._task_progress_active)
         self.log("ok", f"已切换素材套：{os.path.basename(folder) if folder != parent else os.path.basename(os.path.dirname(files[0]))}")
+        if self._jobs_running_in_other_set is not None and self._pending_job_rows:
+            # 只有待启动行、没有 worker 时切走：让原套排队的任务继续跑。
+            QTimer.singleShot(0, self._continue_work_queue)
 
     def open_source_set(self) -> None:
         if not allow_run("open_source_set"):
@@ -1801,20 +2111,23 @@ class MainWindow(QMainWindow):
                     if key in record
                 }
                 anchor_data = record.get("anchor")
+                anchor = None
                 if isinstance(anchor_data, dict):
                     anchor = ClockAnchor.from_dict(anchor_data)
-                    if anchor.ok:
-                        clean["anchor"] = anchor
-                        clean["jumps"] = anchor.missing_time_events()
-                        clean.setdefault("clock_done", True)
                 elif not clean.get("clock_failed"):
                     # 旧快照只存了 jumps/integrity；缓存仍在时直接补回时钟锚点，
                     # 不触发 OCR，也不会让重启后的四轨重新扫描。
-                    cached = load_cached_clock(target)
-                    if cached is not None:
-                        clean["anchor"] = cached
-                        clean["jumps"] = cached.missing_time_events()
-                        clean.setdefault("clock_done", True)
+                    anchor = load_cached_clock(target)
+                if anchor is not None and anchor.ok:
+                    clean["anchor"] = anchor
+                    events = anchor.missing_time_events()
+                    if events:
+                        clean["jumps"] = events
+                    else:
+                        # 快照里已有 jumps、锚点却算不出跳变时保留快照值，
+                        # 不能用空列表把旧记录覆盖掉。
+                        clean["jumps"] = clean.get("jumps") or []
+                    clean.setdefault("clock_done", True)
                 self._track_data[target] = clean
                 restored_scans += 1
         clock_errors = data.get("clock_errors") or {}
@@ -1886,6 +2199,8 @@ class MainWindow(QMainWindow):
         self.btn_join.setObjectName("primary")
         self.btn_perf = QPushButton("性能：自动")
         self.btn_perf.setToolTip(
+            "扫描、代理、合并、分段、抽帧及复验共用后台并发。"
+            "后台 CPU 上限平时 80%，预览、定位或切套时 70%。\n"
             "自动：CPU≤4 核、内存≤8GB，或素材/输出位于机械盘、移动盘、网络盘时启用低配加速；\n"
             "强制低配加速：所有机器使用 540p 预览、veryfast 和精简验收；\n"
             "标准：保持完整预览与输出验收。")
@@ -2017,6 +2332,7 @@ class MainWindow(QMainWindow):
         self.vplayer.backendFailed.connect(self._on_backend_failed)
         self.vplayer.proxyRequested.connect(self._build_preview_proxy)
         self.vplayer.qualityChanged.connect(self._on_preview_quality)
+        self.vplayer.slider.sliderPressed.connect(self._reserve_preview)
         lv.addWidget(self.vplayer, 1)
         inner.addWidget(w_video)
 
@@ -2201,7 +2517,11 @@ class MainWindow(QMainWindow):
         self.lbl_now.setToolTip("当前播放位置：视频内时间 + 画面上烧录的内置时间")
         self._now_ms = 0.0
         self.status_label = QLabel("空闲")
+        self.lbl_budget = QLabel("并发 空闲")
+        self.lbl_budget.setObjectName("hint")
+        self.lbl_budget.setToolTip("后台媒体额度、排队和前台预留")
         self.statusBar().addPermanentWidget(self.lbl_now)
+        self.statusBar().addPermanentWidget(self.lbl_budget)
         self.statusBar().addPermanentWidget(self.status_label)
         self.statusBar().addPermanentWidget(self.progress)
 
@@ -2234,6 +2554,11 @@ class MainWindow(QMainWindow):
         btn_choose_set = QPushButton("切换套")
         btn_choose_set.clicked.connect(self.choose_source_set)
         suite.addWidget(btn_choose_set)
+        self.btn_set_queue = QPushButton("排队 0")
+        self.btn_set_queue.setEnabled(False)
+        self.btn_set_queue.setToolTip("查看或取消跨套排队的扫描/输出")
+        self.btn_set_queue.clicked.connect(self.show_set_queue)
+        suite.addWidget(self.btn_set_queue)
         self.btn_open_source_set = QPushButton("打开本套输出")
         self.btn_open_source_set.setEnabled(False)
         self.btn_open_source_set.clicked.connect(self.open_source_set)
@@ -2251,6 +2576,12 @@ class MainWindow(QMainWindow):
             "输出结构和输出目录都走本页“切段输出”，不受独立抽帧模块影响。\n"
             "取消：只切段。")
         run.addWidget(self.ck_extract)
+        self.ck_parallel_scan = QCheckBox("输出时也可扫描")
+        self.ck_parallel_scan.setToolTip(
+            "勾选：输出或合并运行时，仍可直接开始扫描，扫描按低优先级排队。\n"
+            "取消：扫描等当前输出结束后再开始（默认，避免同时抢磁盘和 CPU）。")
+        self.ck_parallel_scan.toggled.connect(self._set_parallel_scan)
+        run.addWidget(self.ck_parallel_scan)
         run.addStretch(1)
         g.addLayout(run)
 
@@ -2352,7 +2683,7 @@ class MainWindow(QMainWindow):
         jh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
         self.tbl_jobs.setColumnWidth(4, 40)
         jh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.tbl_jobs.setColumnWidth(5, 64)
+        self.tbl_jobs.setColumnWidth(5, 84)
         jh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
         self.tbl_jobs.setColumnWidth(6, 64)
         bv.addWidget(self.tbl_jobs, 1)
@@ -3315,7 +3646,7 @@ class MainWindow(QMainWindow):
         self._join_task.signals.progress.connect(self._on_merge_progress)
         self._join_task.signals.done.connect(self._on_merge_done)
         self._join_task.signals.error.connect(self._on_merge_error)
-        QThreadPool.globalInstance().start(self._join_task)
+        self._maintenance_pool.start(self._join_task)
         self.refresh_merge_results()
 
     def toggle_merge_pause(self) -> None:
@@ -3454,6 +3785,13 @@ class MainWindow(QMainWindow):
         self.sp_conc.setValue(2)
         row3.addWidget(self.sp_conc)
         row3.addWidget(QLabel("重编码模式固定串行"))
+        row3.addSpacing(10)
+        row3.addWidget(QLabel("GPU 会话"))
+        self.sp_gpu = QSpinBox()
+        self.sp_gpu.setRange(0, 4)
+        self.sp_gpu.setSpecialValueText("自动")
+        self.sp_gpu.setToolTip("硬件编码并发：自动按核显 1 路、独显 2 路；也可手动指定")
+        row3.addWidget(self.sp_gpu)
         row3.addStretch(1)
         g.addLayout(row3, 2, 1)
 
@@ -3525,9 +3863,17 @@ class MainWindow(QMainWindow):
         # 任务列表不再从设置恢复（那是旧素材时代存下的遗留，会造成「默认三条任务」
         # 的假象）；启动默认为空，崩溃恢复走 _restore_session 的快照。
         self._restore_session()
+        self._apply_settings_controls()
+
+    def _apply_settings_controls(self) -> None:
+        s = self.settings
         self.ed_mark_in.setPlaceholderText("起点")
         self.ed_mark_out.setPlaceholderText("终点")
         self.ck_extract.setChecked(s.extract_frames)
+        if hasattr(self, "ck_parallel_scan"):
+            self.ck_parallel_scan.blockSignals(True)
+            self.ck_parallel_scan.setChecked(bool(s.parallel_scan))
+            self.ck_parallel_scan.blockSignals(False)
         self.ck_skip_first.setChecked(s.skip_first_frame)
         self.sp_quality.setValue(max(1, min(100, s.quality_pct)))
         self.cmb_format.setCurrentIndex(max(0, self.cmb_format.findData(s.image_format)))
@@ -3540,6 +3886,7 @@ class MainWindow(QMainWindow):
             self.ed_frames_out.setText(s.frames_output_root)
         self.cmb_container.setCurrentIndex(max(0, self.cmb_container.findData(s.container_mode)))
         self.sp_conc.setValue(s.concurrency)
+        self.sp_gpu.setValue(max(0, min(4, int(s.gpu_sessions or 0))))
         self.sp_crf.setValue(s.crf)
         self.cmb_preset.setCurrentText(s.preset)
         self.cmb_encoder.setCurrentIndex(
@@ -3559,6 +3906,20 @@ class MainWindow(QMainWindow):
         self._sync_performance_button()
         self._restore_splitters(s.ui_split)
         self._schedule_replan()
+
+    def _apply_set_settings(self, data: dict | None) -> None:
+        """切套时恢复该套保存的参数；旧快照没有就保持当前设置。"""
+        if not isinstance(data, dict):
+            return
+        known = {field.name for field in fields(Settings)}
+        for key, value in data.items():
+            if key in known:
+                setattr(self.settings, key, value)
+        self._apply_settings_controls()
+
+    def _set_parallel_scan(self, checked: bool) -> None:
+        self.settings.parallel_scan = bool(checked)
+        save_settings(self.settings)
 
     def _sync_performance_button(self) -> None:
         mode = self.settings.performance_mode
@@ -3624,6 +3985,8 @@ class MainWindow(QMainWindow):
         s.job_nos = [self._job_no(j, i) for i, j in enumerate(keep, 1)]
         s.job_names = [j.get("name", "") or "" for j in keep]
         s.extract_frames = self.ck_extract.isChecked()
+        s.parallel_scan = (self.ck_parallel_scan.isChecked()
+                           if hasattr(self, "ck_parallel_scan") else False)
         s.sampling_mode = self.cmb_sampling.currentData() or "time"
         set_sampling_arg(s, self.sp_sampling.value())
         s.skip_first_frame = self.ck_skip_first.isChecked()
@@ -3636,6 +3999,7 @@ class MainWindow(QMainWindow):
         s.frames_output_root = self.ed_frames_out.text().strip()
         s.container_mode = self.cmb_container.currentData()
         s.concurrency = self.sp_conc.value()
+        s.gpu_sessions = self.sp_gpu.value()
         s.crf = self.sp_crf.value()
         s.preset = self.cmb_preset.currentText()
         s.hardware_encoder = self.cmb_encoder.currentData() or "cpu"
@@ -3751,7 +4115,8 @@ class MainWindow(QMainWindow):
                 self.table.selectRow(0)
 
     def _start_probe(self, path: str) -> None:
-        task = _ProbeTask(path, want_keys=True)
+        visible = self.cur_path or (self.files[0] if self.files else "")
+        task = _ProbeTask(path, want_keys=True, for_preview=path == visible)
         task.signals.done.connect(self._on_probe_done)
         task.signals.error.connect(self._on_probe_error)
         self._probe_pool.start(task)
@@ -4037,6 +4402,7 @@ class MainWindow(QMainWindow):
         path = item.data(Qt.ItemDataRole.UserRole)
         if path == self.cur_path:
             return
+        self._reserve_preview()
         self._pending_set_view = None
         # 同组换镜头（点轨道/点队列）：接着看当前这一刻，别退回片头；
         # 换到另一组素材才从片头开始。
@@ -4713,6 +5079,65 @@ class MainWindow(QMainWindow):
         self._scan_pool.start(task)
 
     # ------------------------------------------------------------ 批量重扫
+    @property
+    def _jobs_running_in_other_set(self) -> list[dict] | None:
+        session = self._background_session
+        return session.jobs if session is not None else None
+
+    @_jobs_running_in_other_set.setter
+    def _jobs_running_in_other_set(self, value: list[dict] | None) -> None:
+        if value is None:
+            self._background_session = None
+            return
+        if self._background_session is None:
+            self._background_session = SourceSetSession(
+                files=list(self._processing_files), jobs=value)
+        else:
+            self._background_session.jobs = value
+
+    @property
+    def _active_paths(self) -> list[str]:
+        session = self._background_session
+        return list(session.files if session is not None else self._processing_files)
+
+    @_active_paths.setter
+    def _active_paths(self, value) -> None:
+        files = list(value)
+        if self._background_session is not None:
+            self._background_session.files = files
+        else:
+            self._processing_files = files
+
+    @property
+    def _background_set_settings(self) -> Settings | None:
+        session = self._background_session
+        return session.settings if session is not None else None
+
+    @_background_set_settings.setter
+    def _background_set_settings(self, value: Settings | None) -> None:
+        if self._background_session is not None:
+            self._background_session.settings = value
+
+    @property
+    def _background_set_marks(self) -> dict:
+        session = self._background_session
+        return session.marks if session is not None else {}
+
+    @_background_set_marks.setter
+    def _background_set_marks(self, value: dict) -> None:
+        if self._background_session is not None:
+            self._background_session.marks = value
+
+    @property
+    def _background_set_context(self) -> dict:
+        session = self._background_session
+        return session.context if session is not None else {}
+
+    @_background_set_context.setter
+    def _background_set_context(self, value: dict) -> None:
+        if self._background_session is not None:
+            self._background_session.context = value
+
     def _viewing_set(self, work: _SetScan | _SetOutput | None) -> bool:
         return work is not None and set(self.files) == set(work.files)
 
@@ -4726,6 +5151,14 @@ class MainWindow(QMainWindow):
     def _scan_visible(self) -> bool:
         return self._active_set_scan is None or self._viewing_set(self._active_set_scan)
 
+    def _begin_set_scan(self, work: _SetScan) -> None:
+        self._active_set_scan = work
+        self._set_scan_updates.clear()
+        self.log("info", f"开始扫描「{os.path.basename(work.folder)}」")
+        self._start_batch(list(work.files), "both", force=True)
+        self._refresh_scan_cells()
+        self._refresh_source_set_header()
+
     def scan_all_queue(self) -> None:
         """以点击时的素材套排队，切套后仍扫描原来的文件。"""
         if not allow_run("scan_all_queue"):
@@ -4735,6 +5168,8 @@ class MainWindow(QMainWindow):
         if not self.files:
             QMessageBox.information(self, "提示", "队列里没有视频。")
             return
+        self._refresh_performance_mode()
+        self._sync_resource_budget()
         output = self.ed_out.text().strip() or output_root()
         try:
             folder = source_set_dir(output, self.files, create=True)
@@ -4742,7 +5177,16 @@ class MainWindow(QMainWindow):
             self.log("warn", f"未能准备扫描快照目录：{exc}")
             folder = ""
         work = _SetScan(tuple(self.files), folder, dict(self.cache))
+        output_running = self.worker is not None or self._join_task is not None
+        if (self.settings.parallel_scan and output_running
+                and self._active_set_scan is None):
+            self._scan_waiting = False
+            self._refresh_scan_buttons()
+            self._begin_set_scan(work)
+            return
         self._set_work.append(work)
+        self._save_set_queue()
+        self._refresh_source_set_header()
         self._scan_waiting = True
         self._refresh_scan_buttons()
         self._refresh_scan_cells()
@@ -4767,22 +5211,45 @@ class MainWindow(QMainWindow):
             self._save_set_tasks(scan.folder, self._jobs)
             self._schedule_session_save()
             return
-        snapshot = load_session_snapshot(batch_dir=scan.folder)
-        if snapshot is None or set(snapshot.get("files") or []) != set(scan.files):
-            self.log("warn", f"找不到「{os.path.basename(scan.folder)}」对应的扫描快照")
-            return
-        records = snapshot.setdefault("scan_records", {})
-        for path, data in self._set_scan_updates.items():
-            record = records.setdefault(path, {})
-            if data.get("clock_failed") and "anchor" not in data:
-                record.pop("anchor", None)
-                record.pop("sub", None)
-            record.update(self._serialize_scan_record(data))
-        ok, message = save_session_snapshot(snapshot["jobs"], snapshot["marks"],
-                                            list(scan.files), batch_dir=scan.folder,
-                                            context=snapshot)
-        if not ok:
+        for attempt in (1, 2):
+            snapshot = load_session_snapshot(batch_dir=scan.folder)
+            if snapshot is None:
+                self.log("warn", f"找不到「{os.path.basename(scan.folder)}」对应的扫描快照")
+                return
+            current_files = {p for p in (snapshot.get("files") or []) if isinstance(p, str)}
+            if not current_files:
+                self.log("warn", f"「{os.path.basename(scan.folder)}」快照里没有素材")
+                return
+            if attempt == 1 and set(scan.files) != current_files:
+                self.log("info", f"「{os.path.basename(scan.folder)}」素材已变化，"
+                                 f"按路径合并扫描结果（扫描 {len(scan.files)} 路，"
+                                 f"当前 {len(current_files)} 路）")
+            records = snapshot.setdefault("scan_records", {})
+            merged = 0
+            for path, data in self._set_scan_updates.items():
+                if path not in current_files:
+                    continue
+                record = records.setdefault(path, {})
+                if data.get("clock_failed") and "anchor" not in data:
+                    record.pop("anchor", None)
+                    record.pop("sub", None)
+                record.update(self._serialize_scan_record(data))
+                merged += 1
+            if not merged:
+                self.log("warn", f"「{os.path.basename(scan.folder)}」没有可合并的扫描结果")
+                return
+            expected = int(snapshot.get("rev") or 0)
+            ok, message = save_session_snapshot(
+                snapshot["jobs"], snapshot["marks"],
+                list(snapshot.get("files") or []),
+                batch_dir=scan.folder, context=snapshot, expected_rev=expected)
+            if ok:
+                return
+            if attempt == 1 and "更新" in message:
+                self.log("info", "扫描快照刚被其他操作更新，重新读取后合并")
+                continue
             self.log("warn", f"扫描快照保存失败：{message}")
+            return
 
     def _recently_rescanned(self, path: str) -> float | None:
         """会话内刚强制重扫过且文件未变化 → 返回距今秒数；否则 None。"""
@@ -5481,6 +5948,7 @@ class MainWindow(QMainWindow):
     def seek_preview(self, seconds: float, immediate: bool = False) -> None:
         if not allow_run("seek_preview"):
             return
+        self._reserve_preview()
         self._stop_frame_hold()
         display = max(0.0, min(float(seconds), self.timeline.duration or seconds))
         self.timeline.set_playhead(display, follow=True)   # 主动定位才接管视野
@@ -5633,6 +6101,9 @@ class MainWindow(QMainWindow):
         height = int(height or 0)
         if height <= 0 or not path:
             return
+        if self._background_job_running() or self._pending_job_rows:
+            self.log("info", "任务处理中，暂不转预览代理；先保证切段/抽帧的媒体槽位")
+            return
         if proxy_ready(path, height):
             return
         key = (os.path.normcase(os.path.abspath(path)), height)
@@ -5640,15 +6111,26 @@ class MainWindow(QMainWindow):
             return
         self._proxy_building.add(key)
         self.log("info", f"预览画质 {height}p：后台转码一次（切段、抽帧仍用原片）…")
-        task = _ProxyTask(path, height, low_spec=self._low_spec)
+        cancel = threading.Event()
+        self._proxy_cancel = cancel
+        task = _ProxyTask(path, height, low_spec=self._low_spec, cancel=cancel)
         task.signals.done.connect(self._on_proxy_done)
         task.signals.error.connect(
             lambda p, msg, h=height: self._on_proxy_failed(p, h, msg))
         self._proxy_pool.start(task)
 
+    def _cancel_preview_proxy(self) -> None:
+        """开始处理/关闭时取消预览代理，把媒体槽位让给切段和抽帧。"""
+        cancel = self._proxy_cancel
+        self._proxy_cancel = None
+        if cancel is not None:
+            cancel.set()
+        self._proxy_building.clear()
+
     def _on_proxy_done(self, src: str, payload: object) -> None:
         data = payload or {}
         height = int(data.get("height") or 0)
+        self._proxy_cancel = None
         self._proxy_building.discard((os.path.normcase(os.path.abspath(src)), height))
         out = data.get("proxy") or ""
         if not out:
@@ -5671,6 +6153,7 @@ class MainWindow(QMainWindow):
         self.log("ok", f"已切到 {height}p 预览代理（原片不动，切段/抽帧/画面时间仍读原片）")
 
     def _on_proxy_failed(self, src: str, height: int, message: str) -> None:
+        self._proxy_cancel = None
         self._proxy_building.discard((os.path.normcase(os.path.abspath(src)), height))
         self.log("warn", f"{height}p 预览代理转码失败，继续用原画播放：{message}")
 
@@ -6648,15 +7131,13 @@ class MainWindow(QMainWindow):
         return len(real)
 
     def pick_structured_task_names(self) -> None:
-        rows = sorted({index.row() for index in self.tbl_jobs.selectedIndexes()})
-        rows = rows or list(range(len(self._jobs)))
-        if not rows:
+        if not self._jobs:
             QMessageBox.information(self, "批量取名", "请先添加任务。")
             return
         protected = self._protected_job_rows()
-        rows = [row for row in rows if row not in protected]
+        rows = [row for row in range(len(self._jobs)) if row not in protected]
         if not rows:
-            QMessageBox.information(self, "批量取名", "所选任务已交给后台处理，请等处理结束。")
+            QMessageBox.information(self, "批量取名", "任务已交给后台处理，请等处理结束。")
             return
         history = self.settings.batch_name_history
         history = history if isinstance(history, dict) else {}
@@ -6668,6 +7149,19 @@ class MainWindow(QMainWindow):
 
         site_history = recent("site")
         weather_history = recent("weather")
+        preset_defaults = {"action": _BATCH_ACTIONS, "site": _BATCH_SITES,
+                           "weather": _BATCH_WEATHER}
+
+        def hidden_presets(key: str) -> set[str]:
+            values = self.settings.batch_name_hidden
+            values = values.get(key) if isinstance(values, dict) else None
+            return {value for value in values if isinstance(value, str)
+                    } if isinstance(values, list) else set()
+
+        def presets(key: str) -> list[str]:
+            hidden = hidden_presets(key)
+            return [value for value in preset_defaults[key] if value not in hidden]
+
         known_weather = set(_BATCH_WEATHER) | set(weather_history)
         known_sites = set(_BATCH_SITES) | set(site_history)
         names = []
@@ -6679,7 +7173,7 @@ class MainWindow(QMainWindow):
             names.append(parts)
         dlg = QDialog(self)
         dlg.setWindowTitle("批量取名")
-        dlg.resize(720, 460)
+        dlg.resize(800, min(520, max(250, 165 + len(self._jobs) * 32)))
         layout = QVBoxLayout(dlg)
         shared = QHBoxLayout()
         layout.addLayout(shared)
@@ -6689,42 +7183,129 @@ class MainWindow(QMainWindow):
             combo.setEditable(True)
             combo.addItems(list(dict.fromkeys(values)))
             combo.setEditText(initial)
+            combo.lineEdit().setToolTip("可直接输入；右键可删除历史项/预置项")
             return combo
 
-        first = names[rows[0]]
+        current = self.tbl_jobs.currentRow()
+        first = names[current if 0 <= current < len(names) else rows[0]]
+        default_site = (site_history[0] if site_history else
+                        (first[1] if len(first) == 3 else ""))
+        default_weather = (weather_history[0] if weather_history else
+                           (first[2] if len(first) == 3 else ""))
         scene = editable(
-            [*site_history, *_BATCH_SITES, *(n[1] for n in names if len(n) == 3)],
-            first[1] if len(first) == 3 else next(iter(site_history), ""))
+            [*site_history, *presets("site"), *(n[1] for n in names if len(n) == 3)],
+            default_site)
         weather = editable(
-            [*weather_history, *_BATCH_WEATHER, *(n[2] for n in names if len(n) == 3)],
-            first[2] if len(first) == 3 else next(iter(weather_history), ""))
+            [*weather_history, *presets("weather"), *(n[2] for n in names if len(n) == 3)],
+            default_weather)
         for text, combo in (("场地", scene), ("天气", weather)):
             shared.addWidget(QLabel(text))
             shared.addWidget(combo, 1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        body = QWidget()
-        grid = QGridLayout(body)
-        grid.setColumnStretch(2, 1)
-        grid.setColumnStretch(3, 2)
-        scroll.setWidget(body)
-        layout.addWidget(scroll, 1)
-        choices = [*_BATCH_ACTIONS, *recent("action"), *(n[0] for n in names if n[0])]
-        edits, previews, result = [], [], []
-        for col, label in enumerate(("编号", "时间段", "动作", "名称预览")):
-            grid.addWidget(QLabel(label), 0, col)
-        for i, row in enumerate(rows, 1):
-            job = self._jobs[row]
-            grid.addWidget(QLabel(f"{self._job_no(job, row + 1):02d}"), i, 0)
-            grid.addWidget(QLabel(str(job.get("label") or job.get("ranges") or "")), i, 1)
-            action = editable(choices, names[row][0])
-            preview = QLabel()
-            preview.setTextFormat(Qt.TextFormat.PlainText)
-            preview.setWordWrap(True)
-            grid.addWidget(action, i, 2)
-            grid.addWidget(preview, i, 3)
-            edits.append(action)
-            previews.append(preview)
+        table = QTableWidget(len(self._jobs), 6, dlg)
+        table.setHorizontalHeaderLabels(["编号", "名称", "时间段", "主镜头", "段数", "总进度"])
+        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(32)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setAlternatingRowColors(True)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(table, 1)
+
+        choices = [*presets("action"), *recent("action"), *(n[0] for n in names if n[0])]
+        edits, result = [], []
+        for row, job in enumerate(self._jobs):
+            values = (f"{self._job_no(job, row + 1):02d}", job.get("name") or "",
+                      job.get("label") or job.get("ranges") or "",
+                      camera_tag(job["master"]) if job.get("master") else "自动",
+                      str(job.get("count", 1)), self._task_progress_text(row))
+            for col, value in enumerate(values):
+                if col == 1 and row not in protected:
+                    action = editable(choices, names[row][0])
+                    action.lineEdit().setPlaceholderText("选择或输入动作")
+                    table.setCellWidget(row, col, action)
+                    edits.append(action)
+                else:
+                    item = QTableWidgetItem(str(value))
+                    if col in (0, 3, 4, 5):
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    table.setItem(row, col, item)
+        history_widgets = {"action": edits, "site": [scene], "weather": [weather]}
+
+        def remove_option(key: str, text: str) -> None:
+            history_now = self.settings.batch_name_history
+            history_now = history_now if isinstance(history_now, dict) else {}
+            values = history_now.get(key)
+            kept = ([value for value in values
+                     if isinstance(value, str) and value != text]
+                    if isinstance(values, list) else [])
+            self.settings.batch_name_history = {**history_now, key: kept}
+            if text in preset_defaults.get(key, ()):
+                hidden_now = self.settings.batch_name_hidden
+                hidden_now = hidden_now if isinstance(hidden_now, dict) else {}
+                old = hidden_now.get(key)
+                old = [value for value in old if isinstance(value, str)] if isinstance(old, list) else []
+                self.settings.batch_name_hidden = {
+                    **hidden_now, key: list(dict.fromkeys([*old, text]))}
+            save_settings(self.settings)
+            for widget in history_widgets.get(key, []):
+                for index in range(widget.count() - 1, -1, -1):
+                    if widget.itemText(index) == text:
+                        widget.removeItem(index)
+                if widget.currentText().strip() == text:
+                    widget.setEditText("")
+            refresh()
+
+        def restore_presets(key: str) -> None:
+            hidden_now = self.settings.batch_name_hidden
+            if isinstance(hidden_now, dict) and key in hidden_now:
+                hidden_now = {k: v for k, v in hidden_now.items() if k != key}
+                self.settings.batch_name_hidden = hidden_now
+                save_settings(self.settings)
+            for widget in history_widgets.get(key, []):
+                for value in preset_defaults.get(key, ()):
+                    if widget.findText(value) < 0:
+                        widget.addItem(value)
+            refresh()
+
+        def attach_history_menu(combo: QComboBox, key: str) -> None:
+            def show_for(text: str, global_pos) -> None:
+                text = (text or "").strip()
+                menu = QMenu(combo)
+                is_preset = text in preset_defaults.get(key, ())
+                label = ("删除预置项" if is_preset else "删除历史项") if text else "删除选项"
+                action = menu.addAction(f"{label}「{text}」" if text else label)
+                action.setEnabled(bool(text))
+                action.triggered.connect(lambda: remove_option(key, text))
+                menu.addSeparator()
+                reset = menu.addAction("恢复默认预置")
+                reset.setEnabled(bool(hidden_presets(key)))
+                reset.triggered.connect(lambda: restore_presets(key))
+                menu.exec(global_pos)
+
+            combo.lineEdit().setContextMenuPolicy(
+                Qt.ContextMenuPolicy.CustomContextMenu)
+
+            def show_line_menu(pos) -> None:
+                show_for(combo.currentText(), combo.lineEdit().mapToGlobal(pos))
+
+            combo.lineEdit().customContextMenuRequested.connect(show_line_menu)
+            # 下拉列表里的预置/历史项也要能右键删除，而不是只认输入框当前文字。
+            view = combo.view()
+            if view is not None:
+                view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+
+                def show_list_menu(pos) -> None:
+                    index = view.indexAt(pos)
+                    text = str(index.data() or "") if index.isValid() else combo.currentText()
+                    show_for(text, view.viewport().mapToGlobal(pos))
+
+                view.customContextMenuRequested.connect(show_list_menu)
+
+        for key, widgets in history_widgets.items():
+            for widget in widgets:
+                attach_history_menu(widget, key)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
         confirm.setText("确认取名")
@@ -6737,14 +7318,20 @@ class MainWindow(QMainWindow):
 
         def refresh():
             result.clear()
+            site_text, weather_text = scene.currentText().strip(), weather.currentText().strip()
             valid = True
-            for action, preview in zip(edits, previews):
-                parts = [widget.currentText().strip() for widget in (action, scene, weather)]
-                name, error = self._check_job_name("_".join(parts)) if all(parts) else ("", "请填写完整")
-                preview.setText(error or name)
+            for action in edits:
+                text = action.currentText().strip()
+                name, error = ("", "")
+                if text:
+                    if site_text and weather_text:
+                        name, error = self._check_job_name("_".join((text, site_text, weather_text)))
+                    else:
+                        error = "请填写场地和天气"
+                action.setToolTip(error or name or "选择或输入动作，留空可跳过")
                 valid = valid and not error
                 result.append(name)
-            confirm.setEnabled(valid)
+            confirm.setEnabled(valid and any(result))
 
         for combo in [weather, scene, *edits]:
             combo.editTextChanged.connect(refresh)
@@ -6755,7 +7342,7 @@ class MainWindow(QMainWindow):
             self._apply_picked_names(rows, result, "动作、场地、天气")
             selections = {"action": edits, "site": [scene], "weather": [weather]}
             self.settings.batch_name_history = {
-                key: list(dict.fromkeys([*(widget.currentText().strip() for widget in widgets),
+                key: list(dict.fromkeys([*(value for widget in widgets if (value := widget.currentText().strip())),
                                          *recent(key)]))[:30]
                 for key, widgets in selections.items()
             }
@@ -6953,6 +7540,7 @@ class MainWindow(QMainWindow):
             self._set_work.append(waiting)
         waiting.batch = waiting.batch or batch
         waiting.requested.extend(requested)
+        self._save_set_queue()
         self._refresh_source_set_header()
         self.log("info", f"「{os.path.basename(waiting.folder)}」{len(requested)} 条任务已排队")
         self._refresh_jobs()
@@ -7657,6 +8245,7 @@ class MainWindow(QMainWindow):
     def _start_next_set_work(self) -> bool:
         while self._set_work:
             work = self._set_work.popleft()
+            self._save_set_queue()
             self._scan_waiting = any(isinstance(item, _SetScan) for item in self._set_work)
             if isinstance(work, _SetScan):
                 self._active_set_scan = work
@@ -7697,6 +8286,49 @@ class MainWindow(QMainWindow):
             return True
         return False
 
+    def _reserve_preview(self) -> None:
+        was_idle = time.monotonic() >= self._preview_priority_until
+        self._preview_priority_until = time.monotonic() + 1.5
+        if was_idle:
+            self._sync_resource_budget()
+
+    def _sync_resource_budget(self) -> None:
+        if not hasattr(self, "vplayer"):
+            # 恢复会话可能在 _build_ui 完成前触发选中行。
+            return
+        preview = (self.vplayer.is_playing() or self.vplayer.slider.isSliderDown()
+                   or time.monotonic() < self._preview_priority_until)
+        interacting = (self.vplayer.slider.isSliderDown()
+                       or time.monotonic() < self._preview_priority_until)
+        available = available_memory_gb()
+        set_resource_policy(preview=preview, reserve=interacting,
+                            constrained=self._low_spec or 0 < available < 2.5)
+        self._refresh_budget_label()
+
+    def _refresh_budget_label(self) -> None:
+        """状态栏显示当前生效的并发额度、占用和排队情况。"""
+        if not hasattr(self, "lbl_budget"):
+            return
+        s = GATE.stats()
+        kinds = s["kinds"]
+        encode = sum(kinds.get(k, 0) for k in ("encode", "extract", "gpu", "heavy"))
+        scan = kinds.get("scan", 0)
+        probe = kinds.get("probe", 0)
+        busy = s["active"] + s["foreground"]
+        if busy == 0 and s["waiting"] == 0:
+            text = "并发 空闲"
+        else:
+            text = f"媒体 {busy}/{s['limit']}｜编 {encode}｜扫 {scan}｜排 {s['waiting']}"
+            if s["foreground"]:
+                text += f"｜前 {s['foreground']}"
+        self.lbl_budget.setText(text)
+        self.lbl_budget.setToolTip(
+            f"总预算 {s['limit']}｜后台 {s['background_cap']}｜重任务 {s['heavy_cap']}"
+            f"｜前台预留 {s['reserve']}\n"
+            f"运行：编码 {encode}、扫描 {scan}、探测 {probe}、前台 {s['foreground']}\n"
+            f"排队 {s['waiting']}（轻任务 {s['waiting_light']}）"
+            f"｜等待 P95 {s['wait_p95']}s｜最长 {s['wait_max']}s")
+
     def _release_idle_resources(self) -> None:
         """空闲几分钟后释放 OCR 和隐藏窗口的预览解码器。"""
         if (self._background_job_running() or self._scan_busy()
@@ -7729,7 +8361,7 @@ class MainWindow(QMainWindow):
         self.btn_frames_all.setEnabled(False)
         self.status_label.setText("复验待调整视频中")
         self.log("info", f"开始复验待调整：{target}")
-        QThreadPool.globalInstance().start(task)
+        self._maintenance_pool.start(task)
 
     def archive_pending_videos(self) -> None:
         """把人工修改后的 _待调整 整体归档，不删除任何文件。"""
@@ -7818,7 +8450,7 @@ class MainWindow(QMainWindow):
         self.worker = JobWorker(
             [], s, root, task="frames", batch_dir=root,
             job_dirs=roots, frames_output_root=frames_out, parent=self)
-        self.worker.log_signal.connect(self.log)
+        self.worker.log_signal.connect(self._worker_log)
         self.worker.file_started.connect(self._on_file_started)
         self.worker.plan_ready.connect(self._on_plan_ready)
         self.worker.seg_progress.connect(self._on_seg_progress)
@@ -7861,6 +8493,7 @@ class MainWindow(QMainWindow):
     def _start_task(self, task: str, only_row: int | None = None, *, replace_previous: bool = False) -> None:
         if self._task_is_running():
             return
+        self._cancel_preview_proxy()
         background = self._background_set_settings
         pending = list(self._active_paths if background else self.files)
         if not pending:
@@ -7964,7 +8597,7 @@ class MainWindow(QMainWindow):
 
         self.worker = JobWorker(pending, s, root, task=task, batch_dir=root,
                                 jobs=jobs, parent=self)
-        self.worker.log_signal.connect(self.log)
+        self.worker.log_signal.connect(self._worker_log)
         self.worker.file_started.connect(self._on_file_started)
         self.worker.task_started.connect(self._on_task_started)
         self.worker.task_finished.connect(self._on_task_finished)
@@ -8437,6 +9070,7 @@ class MainWindow(QMainWindow):
         self._queue_file_done.clear()
         self._task_profiles.clear()
         self._last_batch = self._current_segment_output() if self.files else ""
+        self._processing_files = list(self.files)
         self.last_job_dir = ""
         self._reload_job_results()
         self._refresh_jobs()
@@ -8523,7 +9157,7 @@ class MainWindow(QMainWindow):
         task = _VerifyTask(target)
         task.signals.done.connect(self._on_verify_done)
         task.signals.error.connect(lambda _p, e: self.log("error", f"校验失败：{e}"))
-        QThreadPool.globalInstance().start(task)
+        self._maintenance_pool.start(task)
 
     def _on_verify_done(self, job_dir: str, result: object) -> None:
         data = result or {}
@@ -8572,7 +9206,7 @@ class MainWindow(QMainWindow):
         self.btn_frames_all.setEnabled(False)
         self.status_label.setText("验收输出中")
         self.log("info", f"开始验收输出：{root}")
-        QThreadPool.globalInstance().start(task)
+        self._maintenance_pool.start(task)
 
     def _on_audit_done(self, report: str, payload: object) -> None:
         data = payload or {}
@@ -8639,6 +9273,13 @@ class MainWindow(QMainWindow):
         else:
             self._log_blank()
 
+    def _worker_log(self, level: str, message: str) -> None:
+        """后台套的日志加套名前缀，避免和当前可见套混在一起。"""
+        if self._jobs_running_in_other_set is not None:
+            name = os.path.basename(self._last_batch) or "后台套"
+            message = f"[后台 {name}] {message}"
+        self.log(level, message)
+
     def log(self, level: str, message: str, indent: int = 0, *, detail: bool = False) -> None:
         message = str(message)
         detail = level == "info" and (detail or message.startswith((
@@ -8693,8 +9334,63 @@ class MainWindow(QMainWindow):
         else:
             self.log("info", "退出未保存当前任务，下次启动不恢复")
 
+    def _shutdown_background(self) -> None:
+        """关闭窗口时尽量收掉后台线程，避免只关掉界面、进程还挂着。"""
+        pools = (
+            getattr(self, "_scan_pool", None),
+            getattr(self, "_track_pool", None),
+            getattr(self, "_probe_pool", None),
+            getattr(self, "_endpoint_warm_pool", None),
+            getattr(self, "_proxy_pool", None),
+            getattr(self, "_maintenance_pool", None),
+        )
+        for pool in pools:
+            if pool is None:
+                continue
+            try:
+                pool.clear()
+                pool.waitForDone(1200)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            global_pool = QThreadPool.globalInstance()
+            global_pool.clear()
+            global_pool.waitForDone(1200)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _arm_exit_watchdog(self) -> None:
+        """兜底：窗口关了但还有线程卡住时，10 秒后结束进程（单文件版连引导进程一起收掉）。"""
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            return
+
+        def force_exit() -> None:
+            try:
+                kill_all()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                onefile = (getattr(sys, "frozen", False)
+                           and os.path.basename(getattr(sys, "_MEIPASS", "")).startswith("_MEI"))
+                if onefile:
+                    parent = os.getppid()
+                    if parent and parent != os.getpid():
+                        os.kill(parent, 9)
+            except Exception:  # noqa: BLE001
+                pass
+            os._exit(0)
+
+        timer = threading.Timer(10.0, force_exit)
+        timer.daemon = True
+        timer.start()
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._closing = True
+        self._arm_exit_watchdog()
+        self._cancel_preview_proxy()
+        self._resource_timer.stop()
         self._stop_frame_hold()
+        self._idle_release_timer.stop()
         self._pending_job_rows.clear()
         self._pending_retry_jobs.clear()
         self._set_work.clear()
@@ -8704,9 +9400,23 @@ class MainWindow(QMainWindow):
         self._endpoint_warm_pool.clear()
         self._endpoint_warm_pool.waitForDone(1500)
         self._endpoint_warm_task = None
+        # 关闭还开着的弹窗（例如批量取名、更新说明），否则主窗口关了进程仍在。
+        try:
+            for widget in QApplication.topLevelWidgets():
+                if widget is not self and widget.isVisible():
+                    widget.close()
+        except Exception:  # noqa: BLE001
+            pass
         if self.worker is not None:
             self.worker.cancel()
-            self.worker.wait(4000)
+            if not self.worker.wait(4000):
+                self.worker.terminate()
+                self.worker.wait(1000)
+        self._shutdown_background()
+        try:
+            kill_all()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self.vplayer.stop()
         except Exception:
@@ -8715,3 +9425,4 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_closing_for_update", False):
             self._save_before_exit()
         super().closeEvent(event)
+        QTimer.singleShot(0, QApplication.instance().quit)
