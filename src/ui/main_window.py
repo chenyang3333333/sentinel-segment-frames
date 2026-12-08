@@ -4215,7 +4215,14 @@ class MainWindow(QMainWindow):
         dialog.setAutoClose(False)
         dialog.setAutoReset(False)
         cancel = threading.Event()
-        dialog.canceled.connect(cancel.set)
+        closing = {"done": False}
+
+        def _on_cancel():
+            # 成功后 dialog.close() 也会触发 canceled；只认用户真正点的取消。
+            if not closing["done"]:
+                cancel.set()
+
+        dialog.canceled.connect(_on_cancel)
         last = {"text": ""}
 
         def progress(current, total, name, state, elapsed):
@@ -4235,6 +4242,8 @@ class MainWindow(QMainWindow):
             profile = self._detect_profile(run_benchmark=True,
                                            progress=progress, cancel=cancel)
         finally:
+            closing["done"] = True
+            dialog.blockSignals(True)
             dialog.close()
         self._apply_auto_profile(profile)
         if cancel.is_set():

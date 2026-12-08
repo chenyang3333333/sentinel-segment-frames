@@ -1,5 +1,13 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-09 1.8.5 修复检测完成误报“已取消”
+
+- `dist` 已替换为 1.8.5：单文件 213399338 字节，SHA256 `c0b5ef21dbd2f75393acd102cfc48958a04a377a0e9703addf1d1891ec6ee416`；目录版 EXE 7025827 字节，SHA256 `02d6edebb6648e58a89f5209805fab46b7dd57f8e7fc5501dc94aba987c9d1f2`。
+- 自动检测成功后关闭进度框不再误触发 canceled；只有用户真正点取消才回退 CPU。
+- 相关回归通过；两个 EXE `--selftest` 为 1.8.5、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.5/verified.txt`。
+- 1.8.4 最终产物备份在 `build/local-release-1.8.5\previous-dist-1.8.4`。
+- 1.8.5 源码与发行包同步状态待本次 GitHub 推送后补记。
+
 ## 2026-12-08 1.8.4 手动补时间点
 
 - `dist` 已替换为 1.8.4：单文件 213401647 字节，SHA256 `af2fa8f9591dc78c3e0c30f5d0126e302fd7dbccb34b32ab9cf7ba22067a77f2`；目录版 EXE 7025654 字节，SHA256 `bb7e4b8f074c1dd70b3bf62357ded05bcaf8045db6ee335ebc180179f084011f`。
