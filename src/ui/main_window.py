@@ -3076,6 +3076,7 @@ class MainWindow(QMainWindow):
         for text, handler in (
                 ("添加文件", self.add_merge_files),
                 ("添加文件夹", self.add_merge_folder),
+                ("切换套", self.switch_merge_set),
                 ("移除素材", self.remove_merge_tasks),
                 ("清空素材", self.clear_merge_tasks)):
             btn = QPushButton(text)
@@ -3342,6 +3343,65 @@ class MainWindow(QMainWindow):
                 "output": "", "source_root": folder,
             })
         self.refresh_merge_tasks()
+
+    def switch_merge_set(self) -> None:
+        """合并页切换素材套：把新套的镜头文件夹排到当前队列后面。"""
+        if self.cmb_merge_mode.currentData() is None:
+            QMessageBox.information(self, "合并", "请先选择拼接方式。")
+            return
+        if not self.ed_merge_root.text().strip():
+            self.pick_merge_root()
+            if not self.ed_merge_root.text().strip():
+                return
+        folder = QFileDialog.getExistingDirectory(
+            self, "选择素材套（含各镜头子文件夹）",
+            self.settings.last_input_dir or "")
+        if not folder:
+            return
+        self.settings.last_input_dir = folder
+        children = []
+        try:
+            for name in sorted(os.listdir(folder)):
+                path = os.path.join(folder, name)
+                if os.path.isdir(path) and self._videos_in_folder(path):
+                    children.append(path)
+        except OSError as exc:
+            QMessageBox.warning(self, "合并", str(exc))
+            return
+        targets = children or ([folder] if self._videos_in_folder(folder) else [])
+        if not targets:
+            QMessageBox.information(
+                self, "合并", "该套目录中没有可合并的镜头文件夹。")
+            return
+        known = {os.path.normcase(os.path.abspath(t["folder"]))
+                 for t in self._merge_tasks}
+        queued = {os.path.normcase(os.path.abspath(path))
+                  for path in self._merge_queue}
+        added: list[str] = []
+        for path in targets:
+            key = os.path.normcase(os.path.abspath(path))
+            if key in known:
+                continue
+            known.add(key)
+            self._merge_tasks.append({
+                "folder": path, "status": "待处理", "progress": "0%",
+                "output": "", "source_root": folder,
+            })
+            if key not in queued:
+                added.append(path)
+        self.refresh_merge_tasks()
+        if not added:
+            self.log("info", f"「{os.path.basename(folder)}」的镜头已在队列里")
+            return
+        self._merge_queue.extend(added)
+        self._merge_paused = False
+        self._merge_stopped = False
+        self.log("info",
+                 f"已切换合并套：{os.path.basename(folder)}，"
+                 f"{len(added)} 个镜头排入队列"
+                 + ("（当前任务完成后继续）" if self._task_is_running() else ""))
+        if not self._task_is_running():
+            self._run_next_merge()
 
     def add_merge_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
@@ -8721,7 +8781,7 @@ class MainWindow(QMainWindow):
         else:
             self._refresh_performance_mode()
             self._active_paths = list(pending)
-            s = replace(self._low_spec_run_settings(self.collect_settings()))
+            s = self._low_spec_run_settings(self.collect_settings())
         clock = True
 
         source_jobs = self._processing_jobs()

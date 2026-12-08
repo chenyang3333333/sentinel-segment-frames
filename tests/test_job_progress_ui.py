@@ -592,6 +592,22 @@ class JobProgressUiTest(unittest.TestCase):
             loaded = load_settings()
         self.assertEqual(loaded.performance_mode, "custom")
 
+    def test_merge_switch_set_appends_tasks_to_queue(self):
+        """合并页切套：新套的镜头文件夹加进列表并排到队列后面。"""
+        w = self.w
+        w.cmb_merge_mode.setCurrentIndex(0)
+        w.ed_merge_root.setText(self.tmp)
+        os.makedirs(os.path.join(self.tmp, "062_前"), exist_ok=True)
+        os.makedirs(os.path.join(self.tmp, "062_后"), exist_ok=True)
+        with mock.patch.object(w, "_videos_in_folder", return_value=["x.mp4"]), \
+                mock.patch("src.ui.main_window.QFileDialog.getExistingDirectory",
+                           return_value=self.tmp), \
+                mock.patch.object(w, "_run_next_merge") as run:
+            w.switch_merge_set()
+        self.assertEqual(len(w._merge_tasks), 2)
+        self.assertEqual(len(w._merge_queue), 2)
+        run.assert_called_once()
+
     def test_marks_starts_background_endpoint_warmup(self):
         w = self.w
         w._endpoint_warm_enabled = True
