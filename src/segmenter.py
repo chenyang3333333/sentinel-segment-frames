@@ -54,24 +54,60 @@ def encoder_codec_args(encoder: str, settings: Settings) -> list[str]:
             "-crf", str(settings.crf)]
 
 
+_FAILED_ENCODERS: set[str] = set()
+
+
+def mark_encoder_failed(settings: Settings, encoder: str) -> None:
+    """硬件编码失败：本会话不再尝试它，并把自动档的可复用选择落到 CPU。
+
+    以前失败会清空 auto_encoder_choice，下一条任务又从头测速、再选回同一个
+    编码器、再失败一次。现在失败即记住，后续段/任务直接用 CPU，不再重复测试。
+    """
+    if encoder and encoder != "cpu":
+        _FAILED_ENCODERS.add(encoder)
+    if (settings.hardware_encoder == "auto"
+            and settings.auto_encoder_choice == encoder):
+        settings.auto_encoder_choice = "cpu"
+        save_settings(settings)
+
+
+def clear_encoder_failure(encoder: str) -> None:
+    _FAILED_ENCODERS.discard(encoder)
+
+
+def reset_encoder_failures() -> None:
+    """换机器/换驱动或测试隔离时清空失败记录。"""
+    _FAILED_ENCODERS.clear()
+
+
+def encoder_failed(encoder: str) -> bool:
+    return encoder in _FAILED_ENCODERS
+
+
 def encoder_candidates(settings: Settings, *, configured: str | None = None) -> list[str]:
     """按设置给出实际尝试顺序，硬件失败时最后回退 CPU。"""
     configured = configured or settings.hardware_encoder or "cpu"
     if configured == "auto":
         choice = settings.auto_encoder_choice
-        return [choice, "cpu"] if choice else [
-            "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "cpu"]
+        if choice == "cpu":
+            return ["cpu"]
+        if choice:
+            return ["cpu"] if choice in _FAILED_ENCODERS else [choice, "cpu"]
+        return [codec for codec in
+                ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf")
+                if codec not in _FAILED_ENCODERS] + ["cpu"]
     if configured == "cpu":
         return ["cpu"]
-    return [configured, "cpu"]
+    return ["cpu"] if configured in _FAILED_ENCODERS else [configured, "cpu"]
 
 
 def selected_encoder(settings: Settings) -> str:
     """当前设置最终会使用的首选编码器；自动模式取本机测速结果。"""
     configured = settings.hardware_encoder or "cpu"
     if configured == "auto":
-        return settings.auto_encoder_choice or "cpu"
-    return configured
+        choice = settings.auto_encoder_choice or "cpu"
+        return "cpu" if choice in _FAILED_ENCODERS else choice
+    return "cpu" if configured in _FAILED_ENCODERS else configured
 
 
 _encoder_codec_args = encoder_codec_args
@@ -104,16 +140,24 @@ def _quality_ssim(reference: str, candidate: str) -> float:
     return float(match.group(1)) if match else 0.0
 
 
-def benchmark_auto_encoder(settings: Settings, source: str = "") -> str:
-    """首次自动模式测速；结果持久化，后续启动直接复用。"""
+def benchmark_auto_encoder(settings: Settings, source: str = "", *,
+                           force: bool = False) -> str:
+    """首次自动模式测速；结果持久化，后续启动直接复用。
+
+    force=True 用于用户主动「重新检测」：忽略缓存，但本会话已失败的编码器
+    不再重测，避免在同一个不可用的硬件上反复循环。
+    """
     signature = _encoder_signature()
-    if (settings.auto_encoder_choice
+    if settings.auto_encoder_signature != signature:
+        _FAILED_ENCODERS.clear()
+    if (not force and settings.auto_encoder_choice
             and settings.auto_encoder_signature == signature):
         return settings.auto_encoder_choice
     timings: dict[str, float] = {}
     qualities: dict[str, float] = {}
     with tempfile.TemporaryDirectory(prefix="sentinel_encoder_probe_") as folder:
-        for encoder in ("cpu", *_HARDWARE_ENCODERS):
+        for encoder in ("cpu", *[item for item in _HARDWARE_ENCODERS
+                                 if item not in _FAILED_ENCODERS]):
             out = os.path.join(folder, f"{encoder}.mp4")
             if source and os.path.isfile(source):
                 args = [
@@ -296,13 +340,11 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
             io_paths=(info.path, out_path),
             tag=tag or os.path.basename(out_path))
         if rc == 0 and os.path.exists(part) and os.path.getsize(part) > 0:
+            clear_encoder_failure(candidate)
             break
         if candidate != "cpu" and mode == "encode":
-            err += f"\n硬件编码 {candidate} 失败，自动回退 CPU"
-            if (configured == "auto"
-                    and settings.auto_encoder_choice == candidate):
-                settings.auto_encoder_choice = ""
-                save_settings(settings)
+            err += f"\n硬件编码 {candidate} 失败，自动回退 CPU（本会话不再重复测试）"
+            mark_encoder_failed(settings, candidate)
     ok = rc == 0 and os.path.exists(part) and os.path.getsize(part) > 0
     if ok:
         os.replace(part, out_path)

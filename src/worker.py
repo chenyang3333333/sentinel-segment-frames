@@ -37,7 +37,7 @@ from .pending import descriptor_base, frame_retry_records, mark_frame_fixed, rea
 from .planner import (PlanStats, Segment, parse_ranges, plan, plan_ranges,
                       resolve_targets)
 from .preflight import PreflightError, check_writable, free_gb
-from .proc_guard import (GATE, STALLS, auto_limit, encode_threads, kill_all,
+from .proc_guard import (GATE, STALLS, compute_slots, encode_threads, kill_all,
                          disk_is_slow, live_pids, resolve_low_spec,
                          available_memory_gb as _available_memory_gb,
                          set_encode_thread_cap)
@@ -489,16 +489,16 @@ class JobWorker(QThread):
             # 抽帧再开 4 路，两层叠加后机械盘被打满，界面跟着一起卡。
             cpu = os.cpu_count() or 4
             io_bound = self.settings.precision_mode == "copy"
-            # 只压本批作业的重任务额度，不改全局策略：扫描和代理仍按原额度走。
-            GATE.set_job_limit(auto_limit(cpu, io_bound))
+            # 按编码方式算本批额度：CPU 编码看核数，硬件编码看 GPU 会话。
+            encoder = self.settings.hardware_encoder or "cpu"
+            GATE.set_job_limit(compute_slots(
+                cores=cpu, encoder=encoder,
+                gpu_sessions=self.settings.gpu_sessions or 0,
+                io_bound=io_bound))
             base_limit = GATE.heavy_capacity
             self._base_limit = base_limit
             self._cpu_count = cpu
             STALLS.take()                     # 清掉上轮的看门狗记录
-            if self._low_spec and self.settings.verify_after:
-                self.log_signal.emit(
-                    "info",
-                    "低配置档：跳过输出首末 OSD 复验，保留帧数、时长和清单校验")
             self.log_signal.emit(
                 "info", f"进程池 {GATE.heavy_capacity} 路并行（{cpu} 核，"
                         f"{'无损搬运' if io_bound else '重编码'}"
@@ -546,6 +546,12 @@ class JobWorker(QThread):
                 configured_gpu or (1 if encoder in ("h264_qsv", "h264_mf") else 2))
             if configured_gpu:
                 self.log_signal.emit("info", f"GPU 编码并发：手动 {configured_gpu} 路")
+            # 自动测速后按实际编码器重算本批额度：硬件按 GPU 会话，CPU 按核数。
+            GATE.set_job_limit(compute_slots(
+                cores=cpu, encoder=encoder,
+                gpu_sessions=GATE.gpu_sessions, io_bound=io_bound))
+            base_limit = GATE.heavy_capacity
+            self._base_limit = base_limit
             self._warm_batch_endpoints(jobs)
             total = max(1, len(jobs) * len(self.files))
             done = 0
@@ -2100,10 +2106,8 @@ class JobWorker(QThread):
         return failed
 
     def _should_verify_output_osd(self) -> bool:
-        """低配档只保留数值校验，跳过最耗时的输出首末 OCR 复验。"""
-        return bool(self.settings.verify_after
-                    and self.task != "frames"
-                    and not self._low_spec)
+        """输出段首末 OSD 全量校验；不按低配跳过，也不抽样。"""
+        return bool(self.settings.verify_after and self.task != "frames")
 
     def _write_frames_index_all(self, frames_dir: str, book_dir: str,
                                 rows: list[SegmentRow]) -> None:
@@ -2880,19 +2884,14 @@ class JobWorker(QThread):
             return
         s = self.settings
         source = getattr(info, "path", "")
-        constrained = self._low_spec or any(
-            disk_is_slow(path, unknown_is_slow=True) for path in (source, job_dir))
-        disk_limit = 1 if constrained else self._base_limit
+        # 只有机械盘继续按 1 路保护寻道；SSD/NVMe/未知盘按预算值并行。
+        disk_limit = (1 if any(disk_is_slow(path) for path in (source, job_dir))
+                      else self._base_limit)
         current_limit = GATE.heavy_capacity
-        if precision == "copy":
-            workers = max(1, min(s.concurrency, 4, disk_limit, current_limit))
-        else:
-            workers = (2 if (not constrained and self._cpu_count >= 8
-                             and min(s.concurrency, disk_limit, current_limit) >= 2)
-                       else 1)
-            if workers > 1:
-                self.log_signal.emit(
-                    "info", "输入和输出均为快盘，允许 2 个分段并行重编码")
+        workers = max(1, min(s.concurrency, 4, disk_limit, current_limit))
+        if workers > 1:
+            self.log_signal.emit(
+                "info", f"输入和输出均为快盘，允许 {workers} 个分段并行重编码")
         if precision == "copy" or workers == 1:
             thread_budget = None
         else:

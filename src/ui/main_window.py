@@ -33,6 +33,7 @@ from .. import sampling
 from ..config import (ENCODER_CHOICES, Settings, load_settings, sampling_arg,
                       save_settings, set_sampling_arg)
 from ..clock import (ClockAnchor, _Ocr, _frame_probe, clock_ranges_to_pts,
+                     clear_cache as clear_clock_cache,
                      find_pts_for_epoch, load_cached_clock,
                      read_clock)
 from ..integrity import describe_defect, scan_integrity
@@ -50,12 +51,15 @@ from ..set_relink import apply_file_map, match_missing, missing_files
 from ..planner import parse_ranges, plan, plan_ranges, resolve_targets
 from ..probe import keyframe_stats, list_keyframes, probe_media
 from ..preview_proxy import build as build_proxy, ready as proxy_ready
+from ..preview_proxy import clear_cache as clear_proxy_cache
 from ..ffmpeg_bin import preview_media_commands
-from ..proc_guard import (GATE, available_memory_gb, encode_threads, kill_all,
-                          resolve_low_spec, set_resource_policy)
+from ..proc_guard import (GATE, available_memory_gb, compute_slots, disk_kind, encode_threads,
+                          kill_all, resolve_low_spec, set_resource_policy, total_memory_gb)
 from ..quality import pct_to_qv
 from ..report import from_segments, write_report
-from ..session_backup import (discard_session_snapshot, has_batch_snapshot, load_session_snapshot,
+from ..segmenter import benchmark_auto_encoder
+from ..session_backup import (delete_session_snapshot, discard_session_snapshot,
+                              has_batch_snapshot, load_session_snapshot,
                               marks_are_compatible, save_session_snapshot)
 from ..task_outputs import collect_task_outputs, output_refs, read_task_output_status, task_output_ref
 from ..timecode import (format_clock, format_tc, format_tc_short, job_clock_ranges, marked_master_range, parse_clock_ranges,
@@ -710,6 +714,7 @@ class MainWindow(QMainWindow):
             disk_paths=[self.settings.output_root,
                         self.settings.frames_output_root])
         self._standard_preview_quality = self.settings.preview_quality
+        self._custom_snapshot: dict | None = None
         self.files: list[str] = []
         self.rows: dict[str, int] = {}
         self.cache: dict[str, dict] = {}
@@ -1593,12 +1598,58 @@ class MainWindow(QMainWindow):
             choices.addItem(item)
         if not choices.count():
             return QFileDialog.getExistingDirectory(self, "选择素材文件夹或已保存的输出套目录", root)
+        clear_box = QCheckBox("切换后清空该套任务和缓存（不恢复已保存的任务与扫描结果）")
+        clear_box.setChecked(bool(self.settings.switch_clear_tasks))
+        clear_box.setToolTip(
+            "勾选后，切到的套从空白任务开始：该套已保存的任务快照会被清空，"
+            "同时清理媒体/时钟/落点缓存和预览代理。\n素材和输出文件不会被删除。")
+        layout.addWidget(clear_box)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Open | QDialogButtonBox.StandardButton.Cancel)
         browse = buttons.addButton("选择素材文件夹…", QDialogButtonBox.ButtonRole.ActionRole)
         browse.clicked.connect(lambda: dlg.done(2))
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
         choices.itemDoubleClicked.connect(lambda _item: dlg.accept())
+
+        def _forget_set(item: QListWidgetItem) -> None:
+            folder = item.data(Qt.ItemDataRole.UserRole)
+            if not isinstance(folder, str) or not folder:
+                return
+            answer = QMessageBox.question(
+                dlg, "删除套记录",
+                f"删除「{os.path.basename(folder)}」的任务快照和扫描记录？\n\n"
+                "只删记录：素材、视频和图片都保留。删除后无法再从切换列表恢复该套任务。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            ok, message = delete_session_snapshot(batch_dir=folder)
+            if not ok:
+                QMessageBox.warning(dlg, "删除套记录", f"删除失败：{message}")
+                return
+            history = [
+                path for path in (self.settings.source_set_history or [])
+                if not isinstance(path, str)
+                or os.path.normcase(os.path.normpath(path))
+                != os.path.normcase(os.path.normpath(folder))]
+            self.settings.source_set_history = history
+            save_settings(self.settings)
+            choices.takeItem(choices.row(item))
+            filter_sets(query.text())
+            self.log("info",
+                     f"已删除套记录：{os.path.basename(folder)}（输出保留）")
+
+        def _set_menu(pos) -> None:
+            item = choices.itemAt(pos)
+            if item is None:
+                return
+            menu = QMenu(dlg)
+            action = menu.addAction("删除此套记录（保留输出）…")
+            action.triggered.connect(lambda: _forget_set(item))
+            menu.exec(choices.viewport().mapToGlobal(pos))
+
+        choices.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        choices.customContextMenuRequested.connect(_set_menu)
 
         def filter_sets(value: str) -> None:
             words = value.casefold().split()
@@ -1619,6 +1670,8 @@ class MainWindow(QMainWindow):
         query.setFocus()
         layout.addWidget(buttons)
         answer = dlg.exec()
+        self.settings.switch_clear_tasks = clear_box.isChecked()
+        save_settings(self.settings)
         if answer == 2:
             return QFileDialog.getExistingDirectory(self, "选择素材文件夹或已保存的输出套目录", root)
         chosen = choices.currentItem()
@@ -1638,8 +1691,20 @@ class MainWindow(QMainWindow):
             return
         root = os.path.abspath(self.ed_out.text().strip() or output_root())
         folder = self._pick_source_set_folder(root)
-        if folder:
-            self._switch_source_set(folder, root)
+        if not folder:
+            return
+        clear = bool(self.settings.switch_clear_tasks)
+        if clear:
+            answer = QMessageBox.question(
+                self, "切换套",
+                f"将清空「{os.path.basename(folder)}」已保存的任务和缓存。\n\n"
+                "该套的任务快照会被覆盖，之后无法恢复；素材和输出文件不受影响。\n"
+                "是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                clear = False
+        self._switch_source_set(folder, root, clear=clear)
 
     def _find_set_snapshot(self, parent: str, files: list[str]) -> tuple[str, dict] | None:
         """按素材路径集合找已保存的套，不依赖 size/mtime 标记。"""
@@ -1819,20 +1884,20 @@ class MainWindow(QMainWindow):
         self.log("ok", f"已重新定位 {len(mapping)} 路素材：{os.path.basename(folder)}")
         return load_session_snapshot(batch_dir=folder) or updated
 
-    def _switch_source_set(self, folder: str, root: str) -> None:
+    def _switch_source_set(self, folder: str, root: str, clear: bool = False) -> None:
         """切换入口：防重入，异常只报错不把界面卡死。"""
         if getattr(self, "_switching", False):
             return
         self._switching = True
         try:
-            self._switch_source_set_impl(folder, root)
+            self._switch_source_set_impl(folder, root, clear=clear)
         except Exception as exc:  # noqa: BLE001
             self.log("error", f"切换套失败：{exc}")
             QMessageBox.critical(self, "切换套", f"切换失败，当前套可能未完整恢复：\n{exc}")
         finally:
             self._switching = False
 
-    def _switch_source_set_impl(self, folder: str, root: str) -> None:
+    def _switch_source_set_impl(self, folder: str, root: str, clear: bool = False) -> None:
         folder = os.path.abspath(folder)
         data = load_session_snapshot(batch_dir=folder)
         parent = os.path.dirname(folder)
@@ -1883,6 +1948,12 @@ class MainWindow(QMainWindow):
         if not self.files and (self._jobs or self.mark_in is not None):
             QMessageBox.warning(self, "切换套", "当前套还有任务或标记，请先补回素材再切换。")
             return
+        if clear:
+            # 目标套按空白任务处理：快照里的任务、标记和扫描结果都不恢复。
+            data = dict(data)
+            data["jobs"] = []
+            data["marks"] = {}
+            data["scan_records"] = {}
         if self.files:
             try:
                 current = (self._last_batch if self._task_progress_active
@@ -1925,6 +1996,10 @@ class MainWindow(QMainWindow):
         self.add_paths(files)
         self._apply_set_settings(data.get("settings"))
         self._restore_scan_records(data, files)
+        if clear:
+            self._clear_switch_caches()
+            self._save_set_tasks(folder, [])
+            self.log("info", "已清空该套的任务和缓存")
         if self._viewing_set(self._active_set_scan):
             for path, record in self._set_scan_updates.items():
                 restored = self._track_data.get(path, {})
@@ -2199,16 +2274,15 @@ class MainWindow(QMainWindow):
         self.btn_join.setObjectName("primary")
         self.btn_perf = QPushButton("性能：自动")
         self.btn_perf.setToolTip(
-            "扫描、代理、合并、分段、抽帧及复验共用后台并发。"
-            "后台 CPU 上限平时 80%，预览、定位或切套时 70%。\n"
-            "自动：CPU≤4 核、内存≤8GB，或素材/输出位于机械盘、移动盘、网络盘时启用低配加速；\n"
-            "强制低配加速：所有机器使用 540p 预览、veryfast 和精简验收；\n"
-            "标准：保持完整预览与输出验收。")
+            "扫描、代理、合并、分段、抽帧及复验共用后台并发。\n"
+            "自动：切换时强制检测 CPU、内存、素材/输出磁盘类型和可用编码器，"
+            "按检测结果填入详情（编码器、并发、GPU 会话、预设），详情只读；\n"
+            "自定义：手动设置编码器、预设、CRF 和并发。\n"
+            "预览代理两种档位都默认 540p。")
         self.perf_menu = QMenu(self)
         for mode, title, tip in (
-                ("auto", "自动", "按 CPU、内存和素材/输出磁盘类型自动选择"),
-                ("low", "强制低配加速", "所有机器启用 540p、veryfast、精简验收"),
-                ("standard", "标准", "保持完整预览和输出 OSD 验收")):
+                ("auto", "自动", "强制检测机器配置，自动填入最佳详情选项（只读）"),
+                ("custom", "自定义", "手动设置编码器、预设、CRF 和并发")):
             action = QAction(title, self)
             action.setCheckable(True)
             action.setData(mode)
@@ -3636,9 +3710,6 @@ class MainWindow(QMainWindow):
         run_settings = self.collect_settings()
         run_settings = self._low_spec_run_settings(run_settings)
         preset = run_settings.preset
-        if self._low_spec:
-            self._pause_preview_for_low_spec()
-            self.log("info", "低配置保护：合并重编码切换到 veryfast，CRF 保持 20")
         self._join_task = _JoinTask(
             videos, output, preset=preset, crf=20, threads=encode_threads(),
             settings=run_settings, direct=merge_mode == "direct",
@@ -3901,9 +3972,12 @@ class MainWindow(QMainWindow):
         self.ck_scan.setChecked(s.scan_jumps)
         self._low_spec = resolve_low_spec(
             s.performance_mode, disk_paths=self._performance_disk_paths())
-        preview_quality = 540 if self._low_spec else s.preview_quality
-        self.vplayer.set_quality(preview_quality)
-        self._sync_performance_button()
+        if s.performance_mode == "auto":
+            self._apply_auto_profile(self._detect_profile(run_benchmark=False))
+        else:
+            self._set_detail_readonly(False)
+            self.vplayer.set_quality(s.preview_quality or 540)
+            self._sync_performance_button()
         self._restore_splitters(s.ui_split)
         self._schedule_replan()
 
@@ -3923,32 +3997,149 @@ class MainWindow(QMainWindow):
 
     def _sync_performance_button(self) -> None:
         mode = self.settings.performance_mode
-        title = {"low": "强制低配加速", "standard": "标准"}.get(mode)
-        if title is None:
-            title = f"自动·{'低配' if self._low_spec else '标准'}"
-        self.btn_perf.setText(f"性能：{title}")
+        self.btn_perf.setText("性能：自动" if mode == "auto" else "性能：自定义")
         for action in self.perf_menu.actions():
             action.setChecked(action.data() == mode)
 
+    def _perf_detail_widgets(self) -> list:
+        """自动档要锁死的详情控件。"""
+        names = ("cmb_encoder", "cmb_preset", "sp_crf", "sp_conc", "sp_gpu",
+                 "cmb_merge_encoder")
+        return [getattr(self, name) for name in names if hasattr(self, name)]
+
+    def _set_detail_readonly(self, readonly: bool) -> None:
+        for widget in self._perf_detail_widgets():
+            widget.setEnabled(not readonly)
+        if hasattr(self, "ck_verify"):
+            self.ck_verify.setEnabled(not readonly)
+        quality = getattr(self, "vplayer", None)
+        quality = getattr(quality, "cmb_quality", None) if quality is not None else None
+        if quality is not None:
+            quality.setEnabled(not readonly)
+
+    def _detect_profile(self, *, run_benchmark: bool = False) -> dict:
+        """读取本机配置并给出建议：编码器、并发、GPU 会话、磁盘类型。"""
+        cores = os.cpu_count() or 4
+        memory = total_memory_gb()
+        disks = sorted({disk_kind(path) for path in self._performance_disk_paths()})
+        choice = ""
+        if run_benchmark:
+            try:
+                choice = benchmark_auto_encoder(
+                    self.settings, self.files[0] if self.files else "", force=True)
+            except Exception:  # noqa: BLE001
+                choice = ""
+        choice = choice or self.settings.auto_encoder_choice or "auto"
+        gpu_sessions = max(1, min(4, int(self.settings.gpu_sessions or 0) or 2))
+        io_bound = self.settings.precision_mode == "copy"
+        slots = compute_slots(cores=cores, encoder=choice,
+                              gpu_sessions=gpu_sessions, io_bound=io_bound)
+        return {"cores": cores, "memory": memory, "disks": disks,
+                "encoder": choice, "slots": slots,
+                "gpu": gpu_sessions, "io_bound": io_bound}
+
+    def _apply_auto_profile(self, profile: dict, *, log: bool = True) -> None:
+        """把检测结果写进详情并锁定；自动档每次启动/切换都重新检测。"""
+        s = self.settings
+        s.performance_mode = "auto"
+        s.hardware_encoder = profile["encoder"]
+        s.merge_encoder = profile["encoder"]
+        s.preset = "veryfast"
+        s.concurrency = int(profile["slots"])
+        s.gpu_sessions = 0 if profile["encoder"] == "cpu" else int(profile["gpu"])
+        s.preview_quality = 540
+        s.verify_after = True
+        widgets = self._perf_detail_widgets()
+        for widget in widgets:
+            widget.blockSignals(True)
+        try:
+            self.cmb_encoder.setCurrentIndex(
+                max(0, self.cmb_encoder.findData(profile["encoder"])))
+            self.cmb_preset.setCurrentText("veryfast")
+            self.sp_conc.setValue(max(1, min(self.sp_conc.maximum(), profile["slots"])))
+            self.sp_gpu.setValue(0 if profile["encoder"] == "cpu" else profile["gpu"])
+            if hasattr(self, "cmb_merge_encoder"):
+                self.cmb_merge_encoder.setCurrentIndex(max(0, self.cmb_merge_encoder.findData(
+                    profile["encoder"] if profile["encoder"] != "auto"
+                    else (s.merge_encoder or "auto"))))
+            if hasattr(self, "ck_verify"):
+                self.ck_verify.setChecked(True)
+        finally:
+            for widget in widgets:
+                widget.blockSignals(False)
+        self._set_detail_readonly(True)
+        self._low_spec = resolve_low_spec(
+            "auto", disk_paths=self._performance_disk_paths())
+        self.vplayer.set_quality(540)
+        self._sync_performance_button()
+        if log:
+            disks = "/".join(profile["disks"]) or "未知"
+            memory = (f"{profile['memory']:.1f}GB"
+                      if profile["memory"] > 0 else "未知")
+            self.log("info",
+                     f"自动检测：{profile['cores']} 逻辑核 / {memory} / 盘 {disks} → "
+                     f"编码器 {profile['encoder']}，并发 {profile['slots']}，预览 540p")
+
+    def _capture_custom_settings(self) -> None:
+        """切到自动前记下手动参数，回到自定义时恢复。"""
+        s = self.settings
+        self._custom_snapshot = {
+            "hardware_encoder": s.hardware_encoder,
+            "merge_encoder": s.merge_encoder,
+            "preset": s.preset,
+            "crf": s.crf,
+            "concurrency": s.concurrency,
+            "gpu_sessions": s.gpu_sessions,
+            "preview_quality": s.preview_quality,
+            "verify_after": s.verify_after,
+        }
+
+    def _sync_detail_widgets(self) -> None:
+        s = self.settings
+        self.sp_crf.setValue(max(16, min(self.sp_crf.maximum(), s.crf)))
+        self.cmb_preset.setCurrentText(s.preset)
+        self.cmb_encoder.setCurrentIndex(
+            max(0, self.cmb_encoder.findData(s.hardware_encoder)))
+        self.cmb_merge_encoder.setCurrentIndex(max(0, self.cmb_merge_encoder.findData(
+            s.merge_encoder or s.hardware_encoder)))
+        self.sp_conc.setValue(max(1, min(self.sp_conc.maximum(), s.concurrency)))
+        self.sp_gpu.setValue(max(0, min(4, int(s.gpu_sessions or 0))))
+        if hasattr(self, "ck_verify"):
+            self.ck_verify.setChecked(bool(s.verify_after))
+        self._sync_encoder_combo_text()
+
     def _set_performance_mode(self, mode: str) -> None:
-        if mode not in ("auto", "low", "standard"):
+        if mode not in ("auto", "custom"):
             return
         if self._background_job_running():
             self.log("warn", "任务运行中不能切换性能模式，请在任务结束后再改。")
             self._sync_performance_button()
             return
-        old_low = self._low_spec
-        low = resolve_low_spec(
-            mode, disk_paths=self._performance_disk_paths())
-        if not old_low and low:
-            self._standard_preview_quality = self.vplayer.quality_height()
-        self.settings.performance_mode = mode
-        self._low_spec = low
-        desired = 540 if low else self._standard_preview_quality
-        self.vplayer.set_quality(desired)
-        self._sync_performance_button()
+        if mode == "auto":
+            if self.settings.performance_mode != "auto":
+                self._capture_custom_settings()
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            self.statusBar().showMessage("正在检测本机配置…", 0)
+            try:
+                profile = self._detect_profile(run_benchmark=True)
+            finally:
+                QApplication.restoreOverrideCursor()
+                self.statusBar().clearMessage()
+            self._apply_auto_profile(profile)
+        else:
+            self.settings.performance_mode = "custom"
+            if self._custom_snapshot:
+                for key, value in self._custom_snapshot.items():
+                    setattr(self.settings, key, value)
+            self._set_detail_readonly(False)
+            self._sync_detail_widgets()
+            self._sync_performance_button()
+            self._low_spec = resolve_low_spec(
+                "custom", disk_paths=self._performance_disk_paths())
+            self.vplayer.set_quality(self.settings.preview_quality or 540)
+            self.log("info", "性能模式：自定义（按详情设置执行）")
         save_settings(self.settings)
-        self.log("info", f"性能模式：{self.btn_perf.text().split('：', 1)[-1]}")
+        self._sync_resource_budget()
 
     def _performance_disk_paths(self) -> list[str]:
         paths = list(self.files)
@@ -3959,17 +4150,11 @@ class MainWindow(QMainWindow):
         return [path for path in paths if path]
 
     def _refresh_performance_mode(self) -> None:
-        """开跑前按实际素材/输出盘刷新自动判定；手动模式不受影响。"""
+        """开跑前按实际素材/输出盘刷新自动档；自定义不受影响。"""
         if self.settings.performance_mode != "auto":
             return
-        old_low = self._low_spec
-        self._low_spec = resolve_low_spec(
-            "auto", disk_paths=self._performance_disk_paths())
-        if self._low_spec != old_low:
-            self.vplayer.set_quality(
-                540 if self._low_spec else self._standard_preview_quality)
-            self._sync_performance_button()
-            self.log("info", f"性能自动判定：{'低配加速' if self._low_spec else '标准'}")
+        self._apply_auto_profile(self._detect_profile(run_benchmark=False), log=False)
+        self._sync_resource_budget()
 
     def collect_settings(self) -> Settings:
         s = self.settings
@@ -4213,6 +4398,25 @@ class MainWindow(QMainWindow):
         self._refresh_master_combo()
         self._refresh_source_set_header()
 
+    def _clear_switch_caches(self) -> None:
+        """切换套时清空可再生成的缓存：内存表、时钟锚点、媒体探测和预览代理。"""
+        self.cache.clear()
+        self._track_data.clear()
+        self._defect_cache.clear()
+        self._logged_jumps.clear()
+        self._logged_defects.clear()
+        self._forced_scans.clear()
+        self._job_geometry.clear()
+        self._clock_errors_by_path.clear()
+        try:
+            clear_clock_cache()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            clear_proxy_cache()
+        except Exception:  # noqa: BLE001
+            pass
+
     def _same_group(self, a: str, b: str) -> bool:
         """同目录同基底，或同一套合并成品中的镜头可一起切轨。"""
         if not a or not b:
@@ -4230,7 +4434,8 @@ class MainWindow(QMainWindow):
         """同一组换轨时，把当前 OSD 时间映射成目标轨道的 PTS。"""
         display = self.timeline.playhead if keep else 0.0
         local_from_display = getattr(self, "_local_from_display", None)
-        start = (local_from_display(self.cur_path, display)
+        # 目标轨道还没切过去，换算必须按目标路径做，不能借用当前轨道的 PTS。
+        start = (local_from_display(path, display)
                  if keep and local_from_display is not None else display)
         if not keep or self.cur_clock is None or not getattr(self.cur_clock, "ok", False):
             return start, None
@@ -8301,8 +8506,15 @@ class MainWindow(QMainWindow):
         interacting = (self.vplayer.slider.isSliderDown()
                        or time.monotonic() < self._preview_priority_until)
         available = available_memory_gb()
-        set_resource_policy(preview=preview, reserve=interacting,
-                            constrained=self._low_spec or 0 < available < 2.5)
+        encoder = (self.cmb_encoder.currentData()
+                   if hasattr(self, "cmb_encoder") else "cpu") or "cpu"
+        gpu = self.sp_gpu.value() if hasattr(self, "sp_gpu") else 0
+        set_resource_policy(
+            preview=preview, reserve=interacting,
+            constrained=0 < available < 2.5,
+            encoder="cpu" if encoder == "cpu" else encoder,
+            gpu_sessions=gpu,
+            io_bound=self.settings.precision_mode == "copy")
         self._refresh_budget_label()
 
     def _refresh_budget_label(self) -> None:
@@ -8315,14 +8527,19 @@ class MainWindow(QMainWindow):
         scan = kinds.get("scan", 0)
         probe = kinds.get("probe", 0)
         busy = s["active"] + s["foreground"]
+        mode_text = "自动" if self.settings.performance_mode == "auto" else "自定义"
         if busy == 0 and s["waiting"] == 0:
-            text = "并发 空闲"
+            text = f"并发 空闲｜{mode_text}"
         else:
             text = f"媒体 {busy}/{s['limit']}｜编 {encode}｜扫 {scan}｜排 {s['waiting']}"
             if s["foreground"]:
                 text += f"｜前 {s['foreground']}"
+            text += f"｜{mode_text}"
         self.lbl_budget.setText(text)
+        encoder_text = (self.cmb_encoder.currentText()
+                        if hasattr(self, "cmb_encoder") else "")
         self.lbl_budget.setToolTip(
+            f"模式 {mode_text}｜编码器 {encoder_text}\n"
             f"总预算 {s['limit']}｜后台 {s['background_cap']}｜重任务 {s['heavy_cap']}"
             f"｜前台预留 {s['reserve']}\n"
             f"运行：编码 {encode}、扫描 {scan}、探测 {probe}、前台 {s['foreground']}\n"
@@ -8505,8 +8722,6 @@ class MainWindow(QMainWindow):
             self._refresh_performance_mode()
             self._active_paths = list(pending)
             s = replace(self._low_spec_run_settings(self.collect_settings()))
-            if self._low_spec:
-                self._pause_preview_for_low_spec()
         clock = True
 
         source_jobs = self._processing_jobs()
@@ -8642,18 +8857,16 @@ class MainWindow(QMainWindow):
         self.status_label.setText("分段 + 抽帧中")
 
     def _pause_preview_for_low_spec(self) -> None:
-        """低配机后台编码时停掉实时解码，避免预览和 x264 争用 CPU/磁盘。"""
-        if self._low_spec and self.vplayer.is_playing():
-            self.vplayer.toggle()
+        """编码期间不再停预览：选段和播放保持可用，资源由并发预算让出。"""
 
     def _preferred_encode_preset(self) -> str:
-        return "veryfast" if self._low_spec else "medium"
+        if self.settings.performance_mode == "auto":
+            return "veryfast"
+        return self.settings.preset
 
     def _low_spec_run_settings(self, s: Settings) -> Settings:
-        if not self._low_spec or s.preset == "veryfast":
-            return s
-        self.log("info", "低配置保护：重编码切换到 veryfast，CRF 保持不变")
-        return replace(s, preset="veryfast")
+        """自动档的编码参数已在详情里写死，这里不再做运行时替换。"""
+        return s
 
     def toggle_pause(self) -> None:
         if not allow_run("pause_job"):

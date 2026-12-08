@@ -129,6 +129,15 @@ class MasterFollowTest(unittest.TestCase):
         self.w.deleteLater()
         self.app.processEvents()
 
+    def test_merged_camera_names_form_one_track_group(self):
+        """062右_merged / 062前_merged 要认成同一组，切轨才能停在当前位置。"""
+        folder = os.path.join(tempfile.gettempdir(), "哨兵合并")
+        files = [os.path.join(folder, f"062{cam}_merged.mp4")
+                 for cam in ("右", "前", "后", "左")]
+        self.w.files = files
+        self.assertTrue(self.w._same_group(files[0], files[1]))
+        self.assertEqual(len(self.w._sibling_tracks(files[0])), 4)
+
     def test_track_activated_switches_preview_only(self):
         """双击轨道只切预览，已有任务的主镜头和横轴不变。"""
         self.w.files = [self.left, self.right]

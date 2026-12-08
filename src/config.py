@@ -60,11 +60,12 @@ class Settings:
     base_wallclock: str = ""              # 视频 0 点对应的墙钟时间，可空
     verify_after: bool = True
     parallel_scan: bool = False           # 输出/合并运行时是否允许同时扫描
+    switch_clear_tasks: bool = False      # 切换套时清空目标套任务与缓存
     keep_pts: bool = False                # 段文件保留画面时间轴（start_time=当天秒）；
                                           # 默认关闭：时间轴从 0 开始，播放器兼容性最好
     # 界面
     dark: bool = True
-    performance_mode: str = "auto"       # auto | low | standard
+    performance_mode: str = "auto"       # auto（强制检测并自动填详情）| custom（手动）
     window_w: int = 1440
     window_h: int = 900
     preview_quality: int = 540           # 预览代理短边高度：0 原画 / 1080 / 720 / 540
@@ -119,7 +120,11 @@ def load_settings() -> Settings:
         s.sampling_mode = "time"
     if s.image_format not in ("jpg", "png"):
         s.image_format = "jpg"
-    if s.performance_mode not in ("auto", "low", "standard"):
+    if s.performance_mode in ("low", "standard"):
+        # 旧版「强制低配 / 标准」统一迁移到新的「自定义」，保留用户原有参数；
+        # 想回到自动检测时由界面重新选择「自动」。
+        s.performance_mode = "custom"
+    elif s.performance_mode not in ("auto", "custom"):
         s.performance_mode = "auto"
     encoders = tuple(key for _, key in ENCODER_CHOICES)
     if s.hardware_encoder not in encoders:

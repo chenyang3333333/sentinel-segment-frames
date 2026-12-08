@@ -66,6 +66,23 @@ class OutputIdentityTest(unittest.TestCase):
             source_set_dir(os.path.join(output, "062"), [source], create=True),
             os.path.join(output, "062"))
 
+    def test_numbered_prefix_merges_into_existing_number_folder(self) -> None:
+        """062_2_4路 这种带后缀的编号，也要并入已有的 062，不再新建 062_2。"""
+        source_dir = os.path.join(self.tmp, "062_2_4路")
+        os.makedirs(source_dir)
+        source = os.path.join(source_dir, "后_merged.mp4")
+        with open(source, "wb") as f:
+            f.write(b"video")
+        output = os.path.join(self.tmp, "舱外输出")
+        os.makedirs(os.path.join(output, "062"))
+        self.assertEqual(
+            source_set_dir(output, [source], create=True),
+            os.path.join(output, "062"))
+        self.assertEqual(
+            source_set_dir(output, [source], create=True),
+            os.path.join(output, "062"))
+        self.assertFalse(os.path.isdir(os.path.join(output, "062_2")))
+
     def test_legacy_numbered_directory_is_reused(self) -> None:
         old = os.path.join(self.tmp, "第一套")
         os.mkdir(old)

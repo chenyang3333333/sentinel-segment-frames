@@ -37,6 +37,11 @@ class _Anchor:
 
 
 class JoinPlanTest(unittest.TestCase):
+    def setUp(self):
+        from src.segmenter import reset_encoder_failures
+        reset_encoder_failures()
+        self.addCleanup(reset_encoder_failures)
+
     def test_file_time_order_skips_osd_and_reports_no_clock(self):
         with tempfile.TemporaryDirectory() as folder:
             names = ("镜头10.mp4", "镜头2.mp4", "镜头1.mp4")

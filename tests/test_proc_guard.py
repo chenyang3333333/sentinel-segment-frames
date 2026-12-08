@@ -142,16 +142,23 @@ class GateTest(unittest.TestCase):
         gate = _Gate()
         gate.set_limit(6)
         with mock.patch("src.proc_guard.GATE", gate), mock.patch("src.proc_guard._CPU_BUDGET") as cpu:
+            # CPU 编码：8 核约 2 路（每 3.5 核一路）；预览只降 CPU 上限，不改路数。
             set_resource_policy(preview=False, constrained=False, cpu=8)
-            self.assertEqual(gate.effective_limit, 3)
+            self.assertEqual(gate.effective_limit, 2)
             cpu.set_percent.assert_called_with(80)
             set_resource_policy(preview=True, constrained=False, cpu=8)
             self.assertEqual(gate.effective_limit, 2)
             cpu.set_percent.assert_called_with(70)
+            # 内存告急的紧急降载仍然锁 1 路。
             set_resource_policy(preview=True, constrained=True, cpu=16)
             self.assertEqual(gate.effective_limit, 1)
+            # CPU 编码封顶 4 路。
             set_resource_policy(preview=False, constrained=False, cpu=16)
-            self.assertEqual(gate.effective_limit, 6)
+            self.assertEqual(gate.effective_limit, 4)
+            # 硬件编码按 GPU 会话算，8 核以上再加 1 路 CPU 编码。
+            set_resource_policy(preview=False, constrained=False, cpu=8,
+                                encoder="h264_nvenc", gpu_sessions=2)
+            self.assertEqual(gate.effective_limit, 3)
 
     def test_media_timeout_releases_process_and_shared_slot(self):
         from unittest import mock

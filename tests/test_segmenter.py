@@ -15,7 +15,9 @@ from src.config import Settings                                  # noqa: E402
 from src.planner import Segment                                  # noqa: E402
 from src.probe import MediaInfo                                  # noqa: E402
 from src.segmenter import (benchmark_auto_encoder, build_copy_cmd,  # noqa: E402
-                           build_encode_cmd, run_segment)
+                           build_encode_cmd, clear_encoder_failure,
+                           encoder_candidates, mark_encoder_failed,
+                           run_segment, selected_encoder)
 from unittest import mock  # noqa: E402
 
 
@@ -142,6 +144,21 @@ class SegmentCommandTest(unittest.TestCase):
                 mock.patch("src.segmenter.run_ffmpeg") as ffmpeg:
             self.assertEqual(benchmark_auto_encoder(settings), "h264_mf")
         ffmpeg.assert_not_called()
+
+    def test_failed_hardware_is_remembered_and_not_retested(self):
+        """硬件失败后落到 CPU，并记住，不再下一条任务重新测速。"""
+        settings = replace(Settings(), hardware_encoder="auto",
+                           auto_encoder_choice="h264_mf")
+        self.addCleanup(clear_encoder_failure, "h264_mf")
+        with mock.patch("src.segmenter.save_settings") as save:
+            mark_encoder_failed(settings, "h264_mf")
+        save.assert_called()
+        self.assertEqual(settings.auto_encoder_choice, "cpu")
+        self.assertEqual(selected_encoder(settings), "cpu")
+        self.assertEqual(encoder_candidates(settings), ["cpu"])
+        clear_encoder_failure("h264_mf")
+        settings.auto_encoder_choice = "h264_mf"
+        self.assertEqual(encoder_candidates(settings), ["h264_mf", "cpu"])
 
 
 if __name__ == "__main__":

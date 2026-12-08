@@ -8,11 +8,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 APP_NAME = "哨兵分段抽帧"
-TOOL_VERSION = "1.6.10"
+TOOL_VERSION = "1.7.6"
 
 _ALLOWED: set[str] = set()
 
@@ -107,20 +108,43 @@ def source_set_dir(root: str, files: list[str], *, create: bool = False) -> str:
                 pass
         return str(folder)
 
-    if label.isdigit():
-        parent_real = os.path.realpath(parent)
-        if (parent.name == label and parent.is_dir()
-                and parent_real not in source_dirs):
-            return reuse(parent)
-        named = parent / label
-        if (named.is_dir() and not named.is_symlink()
-                and os.path.realpath(named) not in source_dirs):
-            try:
-                existing = (named / marker).read_text(encoding="ascii").strip()
-            except (OSError, UnicodeError):
-                existing = ""
-            if not existing or existing in identities:
-                return reuse(named)
+    def reusable(folder: Path) -> bool:
+        """现有目录能不能并进来：不能是素材目录本身，标记为空或属于同一组素材。"""
+        if not folder.is_dir() or folder.is_symlink():
+            return False
+        if os.path.realpath(folder) in source_dirs:
+            return False
+        try:
+            existing = (folder / marker).read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            existing = ""
+        return not existing or existing in identities
+
+    if (parent.name == label
+            and os.path.realpath(parent) not in source_dirs):
+        # 直接选中了套目录本身：它就是这一套的输出位置，不再往下套一层。
+        return reuse(parent)
+    if reusable(parent / label):
+        return reuse(parent / label)
+    # 名称带编号时（如 062_2_4路）并入已有的同编号目录（062、062_2 等），
+    # 不再生成 062_2_4路_2 或再套一层同名目录。
+    leading = re.match(r"(\d+)", label)
+    if leading:
+        prefix = leading.group(1)
+        candidates: list[Path] = []
+        try:
+            children = list(parent.iterdir())
+        except OSError:
+            children = []
+        for folder in children:
+            match = re.match(r"^(\d+)", folder.name)
+            if not match or match.group(1) != prefix or folder.name == label:
+                continue
+            if reusable(folder):
+                candidates.append(folder)
+        if candidates:
+            candidates.sort(key=lambda item: (len(item.name), item.name))
+            return reuse(candidates[0])
     if not create:
         return root
     number = 1

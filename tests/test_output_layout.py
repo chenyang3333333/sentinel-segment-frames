@@ -85,6 +85,8 @@ class CameraNameTest(unittest.TestCase):
         self.assertEqual(split_camera("E:/x/右_merged.mp4"), ("merged", "右"))
         self.assertEqual(split_camera("E:/x/前_merged.mp4"), ("merged", "前"))
         self.assertEqual(split_camera("E:/x/后_merged.mp4"), ("merged", "后"))
+        self.assertEqual(split_camera("E:/x/062右_merged.mp4"), ("062", "右"))
+        self.assertEqual(split_camera("E:/x/062前_merged.mp4"), ("062", "前"))
         self.assertEqual(camera_short("E:/x/左_merged.mp4"), "左")
 
     def test_prefix_needs_separator(self):

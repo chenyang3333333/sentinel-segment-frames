@@ -217,3 +217,17 @@ def discard_session_snapshot() -> tuple[bool, str]:
             "scan_records": {},
             "clock_errors": {},
         })
+
+
+def delete_session_snapshot(*, batch_dir: str = "") -> tuple[bool, str]:
+    """删除某个套（或当前会话）的任务快照记录，保留素材和输出。"""
+    removed = False
+    for bak in (False, True):
+        path = _path(bak, batch_dir=batch_dir)
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+                removed = True
+        except OSError as exc:
+            return False, str(exc)
+    return removed, ""

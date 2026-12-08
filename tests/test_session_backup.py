@@ -40,6 +40,17 @@ class SessionBackupTest(unittest.TestCase):
         self.assertFalse(sb.marks_are_compatible(
             {"version": 1, "jobs": JOBS, "marks": MARKS}))
 
+    def test_delete_snapshot_removes_batch_record(self):
+        batch = os.path.join(self._tmp.name, "第1套")
+        os.makedirs(os.path.join(batch, "_记录"))
+        ok, msg = sb.save_session_snapshot(JOBS, MARKS, FILES, batch_dir=batch)
+        self.assertTrue(ok, msg)
+        self.assertTrue(sb.has_batch_snapshot(batch))
+        removed, err = sb.delete_session_snapshot(batch_dir=batch)
+        self.assertTrue(removed, err)
+        self.assertFalse(sb.has_batch_snapshot(batch))
+        self.assertIsNone(sb.load_session_snapshot(batch_dir=batch))
+
     def test_snapshot_paths_follow_moved_directory_layout(self):
         from src.verify import expected_batch_outputs
 

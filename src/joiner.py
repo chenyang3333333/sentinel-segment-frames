@@ -17,7 +17,9 @@ from .config import Settings, save_settings
 from .ffmpeg_bin import run_ffmpeg
 from .paths import logs_dir
 from .probe import MediaInfo, probe_media
-from .segmenter import benchmark_auto_encoder, encoder_candidates, encoder_codec_args
+from .segmenter import (benchmark_auto_encoder, clear_encoder_failure,
+                        encoder_candidates, encoder_codec_args,
+                        mark_encoder_failed)
 
 
 @dataclass
@@ -572,17 +574,15 @@ def run_join(paths: list[str], out_path: str,
                     tag=os.path.basename(out_path),
                 )
             if rc == 0 and os.path.isfile(part) and os.path.getsize(part) > 0:
+                clear_encoder_failure(candidate)
                 encoder_used = candidate
                 break
             if rc == -2:
                 break
             if candidate != "cpu":
                 if on_progress:
-                    on_progress(f"{candidate} 失败，自动回退 CPU")
-                if (configured == "auto"
-                        and codec_settings.auto_encoder_choice == candidate):
-                    codec_settings.auto_encoder_choice = ""
-                    save_settings(codec_settings)
+                    on_progress(f"{candidate} 失败，自动回退 CPU（本会话不再重复测试）")
+                mark_encoder_failed(codec_settings, candidate)
     if list_path:
         try:
             os.remove(list_path)

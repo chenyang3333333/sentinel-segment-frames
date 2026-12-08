@@ -176,6 +176,10 @@ def camera_tag(source_path: str) -> str:
 _CAM_SUFFIX = re.compile(r"^(?P<base>.*?)[\s_\-]*(?P<cam>左|右|前|后|上|下)$"
                          r"|^(?P<base2>.*?)(?<![a-zA-Z])(?P<cam2>[FLRBTD])$",
                          re.IGNORECASE)
+# 合并成品：062右_merged.mp4 / 左_merged.mp4 这种机位在中间、结尾是 _merged 的命名。
+_CAM_MERGED = re.compile(
+    r"^(?P<base>.+?)[\s_\-]*(?P<cam>左|右|前|后|上|下|F|L|R|B|T|D)[\s_\-]*_merged$",
+    re.IGNORECASE)
 # 机位字写在开头的形式：左_merged.mp4 → ("merged", "左")。
 # 要求机位字后跟分隔符，避免误拆「前后对比」「左手」这类普通词。
 _CAM_PREFIX = re.compile(r"^(?P<cam>左|右|前|后|上|下|F|L|R|B|T|D)[\s_\-]+(?P<base>.+)$",
@@ -185,7 +189,8 @@ _CAM_PREFIX = re.compile(r"^(?P<cam>左|右|前|后|上|下|F|L|R|B|T|D)[\s_\-]+
 def split_camera(source_path: str) -> tuple[str, str]:
     """文件名拆成（基底, 镜头标识）：008左.mp4 → ("008", "左")。
 
-    尾部机位字优先；没有时再认开头的（左_merged.mp4 → ("merged", "左")）。
+    尾部机位字优先；其次合并成品（062右_merged → ("062", "右")、
+    左_merged → ("merged", "左")）；都没有时再认开头的机位字。
     认不出时第二项为空串。
     """
     stem = os.path.splitext(os.path.basename(source_path))[0]
@@ -195,6 +200,11 @@ def split_camera(source_path: str) -> tuple[str, str]:
         cam = m.group("cam") or m.group("cam2")
         if base:
             return base, cam.upper()
+    m = _CAM_MERGED.match(stem)
+    if m:
+        base = m.group("base").strip(" _-")
+        if base:
+            return base, m.group("cam").upper()
     m = _CAM_PREFIX.match(stem)
     if m:
         base = m.group("base").strip(" _-")

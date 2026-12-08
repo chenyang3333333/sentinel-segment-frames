@@ -361,12 +361,55 @@ def _volume_key(path: str) -> str:
     return drive.upper()
 
 
+_VOLUME_KIND_CACHE: dict[str, str] = {}
+_VOLUME_CAP_BY_KIND = {
+    "nvme": 4, "sata_ssd": 3, "hdd": 1,
+    "usb": 1, "network": 2, "unknown": 2,
+}
+
+
+def disk_kind(path: str) -> str:
+    """返回 nvme / sata_ssd / hdd / usb / network / unknown，供并发分档。"""
+    if os.name != "nt" or not path:
+        return "unknown"
+    key = _volume_key(path)
+    if not key:
+        return "unknown"
+    with _VOLUME_LOCK:
+        cached = _VOLUME_KIND_CACHE.get(key)
+    if cached:
+        return cached
+    kind = "unknown"
+    try:
+        k32 = ctypes.windll.kernel32
+        drive_type = int(k32.GetDriveTypeW(ctypes.c_wchar_p(_volume_root(path))))
+        if drive_type == 4:
+            kind = "network"
+        elif drive_type == 2:
+            kind = "usb"
+        elif drive_type == 3:
+            bus = _storage_bus_type(_volume_root(path))
+            if bus == 17:                     # BusTypeNvme
+                kind = "nvme"
+            elif bus in (7, 12, 13):          # USB / SD / MMC
+                kind = "usb"
+            else:
+                slow = disk_is_slow(path)
+                if slow is not None:
+                    kind = "hdd" if slow else "sata_ssd"
+    except Exception:  # noqa: BLE001
+        kind = "unknown"
+    with _VOLUME_LOCK:
+        _VOLUME_KIND_CACHE[key] = kind
+    return kind
+
+
 def volume_cap(path: str) -> int:
     """同一卷允许几个后台媒体进程同时读写。
 
-    机械盘、移动盘、网络盘和无法识别的卷只放 1 个；固定 SSD 放 3 个
-    （不区分 SATA/NVMe，取中间值，兼顾吞吐和寻道压力）。
-    前台预览不走这个配额，避免机械盘上点一下帧要等编码跑完。
+    按盘型分档：NVMe 4、SATA SSD 3、机械盘 1（素材和输出分在不同机械盘时
+    各占 1，合计自然到 2）、USB/移动盘 1、网络盘 2、无法识别 2。
+    前台预览不走这个配额。
     """
     key = _volume_key(path)
     if not key:
@@ -375,18 +418,7 @@ def volume_cap(path: str) -> int:
         cached = _VOLUME_CAPS.get(key)
     if cached is not None:
         return cached
-    cap = 3
-    if os.name == "nt":
-        drive_type = 1
-        try:
-            drive_type = int(ctypes.windll.kernel32.GetDriveTypeW(
-                ctypes.c_wchar_p(_volume_root(path))))
-        except Exception:  # noqa: BLE001
-            drive_type = 1
-        if drive_type in (0, 1, 2, 4):       # 未知 / 无根 / 可移动 / 网络
-            cap = 1
-        elif disk_is_slow(path, unknown_is_slow=True):   # 机械盘或查询不到的固定盘
-            cap = 1
+    cap = _VOLUME_CAP_BY_KIND.get(disk_kind(path), 2)
     with _VOLUME_LOCK:
         _VOLUME_CAPS[key] = cap
     return cap
@@ -536,17 +568,37 @@ class _WindowsCpuBudget:
 _CPU_BUDGET = _WindowsCpuBudget()
 
 
+def compute_slots(*, cores: int | None = None, encoder: str = "cpu",
+                  gpu_sessions: int = 0, io_bound: bool = False) -> int:
+    """按编码方式算并发上限。
+
+    CPU 编码受核数限制（约每 3.5 核一路，最多 4 路）；硬件编码几乎不吃 CPU，
+    改按 GPU 会话算，8 核以上再允许 1 路 CPU 编码并行。
+    无损复制是纯 IO，交给按卷配额管，进程数按核数一半给。
+    """
+    cores = cores or os.cpu_count() or 4
+    if io_bound:
+        return max(2, min(6, cores // 2 or 2))
+    if encoder == "cpu":
+        return max(1, min(4, int(round(cores / 3.5))))
+    sessions = max(1, min(4, int(gpu_sessions or GPU_SESSIONS)))
+    extra = 1 if cores >= 8 else 0
+    return max(1, min(6, sessions + extra))
+
+
 def set_resource_policy(*, preview: bool, constrained: bool, cpu: int | None = None,
-                        reserve: bool | None = None) -> None:
-    """空闲给系统和界面共留 20%，预览和交互时共留 30%。
+                        reserve: bool | None = None, encoder: str = "cpu",
+                        gpu_sessions: int = 0, io_bound: bool = False) -> None:
+    """空闲给系统留 20%，预览/交互时留 30%，后台并发按编码方式分配。
 
     reserve 只在真正需要前台媒体槽位时（拖动/逐帧/探测）为 True；
-    单纯播放预览由 Qt 解码，不必占掉后台额度，否则后台只剩 1 路，
-    预览代理会把切段任务挡在闸门外。
+    单纯播放预览由 Qt 解码，不占后台额度。
+    constrained 只用于内存告急等紧急降载，不再因为"自动判定低配"就把并发锁成 1。
     """
     cpu = cpu or os.cpu_count() or 4
     percent = 70 if preview else 80
-    slots = 1 if constrained else max(1, min(6, cpu * percent // 200))
+    slots = 1 if constrained else compute_slots(
+        cores=cpu, encoder=encoder, gpu_sessions=gpu_sessions, io_bound=io_bound)
     GATE.set_policy_limit(slots)
     GATE.set_foreground_reserve(preview if reserve is None else reserve)
     _CPU_BUDGET.set_percent(percent)
@@ -810,7 +862,13 @@ def resolve_low_spec(mode: str = "auto", cpu: int | None = None,
                      memory_gb: float | None = None,
                      disk_slow: bool | None = None,
                      disk_paths: list[str] | tuple[str, ...] | None = None) -> bool:
-    """自动按 CPU、内存和磁盘类型判定；手动模式直接覆盖自动结果。"""
+    """自动按 CPU、内存和磁盘类型判定；自定义模式不强制低配。
+
+    低配现在只影响预览降载和缓存上限，不再锁并发；
+    「自定义」完全按用户设置跑，判定结果只用于统计。
+    """
+    if mode == "custom":
+        return False
     if mode == "low":
         return True
     if mode == "standard":

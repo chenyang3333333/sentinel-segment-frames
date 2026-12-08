@@ -52,6 +52,11 @@ class PipelineTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="pipe_")
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # 其他测试可能改过全局并发策略，这里先恢复，避免相互影响。
+        self.addCleanup(GATE.set_policy_limit, None)
+        self.addCleanup(GATE.set_foreground_reserve, False)
+        GATE.set_policy_limit(None)
+        GATE.set_foreground_reserve(False)
         self.settings = Settings()
         self.settings.concurrency = 2
         self.settings.verify_after = False

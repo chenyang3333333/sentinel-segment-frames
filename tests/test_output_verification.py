@@ -72,7 +72,7 @@ class OutputOsdVerificationTest(unittest.TestCase):
         self.assertEqual(row.status, "failed")
         self.assertIn("OSD验收失败", row.error)
 
-    def test_low_spec_skips_output_osd_but_keeps_segment_validation(self) -> None:
+    def test_low_spec_keeps_output_osd_verification(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             settings = Settings()
             settings.verify_after = True
@@ -80,7 +80,7 @@ class OutputOsdVerificationTest(unittest.TestCase):
             self.addCleanup(worker.deleteLater)
 
             worker._low_spec = True
-            self.assertFalse(worker._should_verify_output_osd())
+            self.assertTrue(worker._should_verify_output_osd())
 
             worker._low_spec = False
             self.assertTrue(worker._should_verify_output_osd())

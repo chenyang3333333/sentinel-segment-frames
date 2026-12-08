@@ -541,7 +541,8 @@ class JobProgressUiTest(unittest.TestCase):
 
     def test_preview_proxy_transcodes_are_serialized(self):
         self.assertEqual(self.w._proxy_pool.maxThreadCount(), 1)
-        self.assertEqual(self.w.cmb_encoder.currentData(), "cpu")
+        # 默认自动档：未测速前编码器停在「硬件自动」，由批次启动时决定。
+        self.assertEqual(self.w.cmb_encoder.currentData(), "auto")
 
     def test_low_spec_pauses_sibling_prefetch_during_background_join(self):
         w = self.w
@@ -552,32 +553,44 @@ class JobProgressUiTest(unittest.TestCase):
         start.assert_not_called()
         w._join_task = None
 
-    def test_aggressive_low_spec_uses_540_preview_veryfast_and_pauses_preview(self):
+    def test_auto_mode_uses_540_preview_veryfast_and_keeps_preview_alive(self):
         w = self.w
-        w.settings.performance_mode = "low"
+        w.settings.performance_mode = "auto"
         w.settings.preset = "medium"
         w._apply_settings()
         self.assertEqual(w.vplayer.quality_height(), 540)
         self.assertEqual(w._preferred_encode_preset(), "veryfast")
-        self.assertEqual(w._low_spec_run_settings(w.settings).preset, "veryfast")
+        self.assertEqual(w.cmb_preset.currentText(), "veryfast")
+        # 编码期间不再暂停预览：选段和播放保持可用。
+        self.assertFalse(w.cmb_encoder.isEnabled())
         with mock.patch.object(w.vplayer, "is_playing", return_value=True), \
                 mock.patch.object(w.vplayer, "toggle") as toggle:
             w._pause_preview_for_low_spec()
-        toggle.assert_called_once_with()
+        toggle.assert_not_called()
 
-    def test_performance_mode_button_persists_manual_low_and_standard(self):
+    def test_performance_mode_switches_between_auto_and_custom(self):
         w = self.w
-        w.vplayer.set_quality(720)
-        w._set_performance_mode("low")
-        self.assertTrue(w._low_spec)
-        self.assertEqual(w.settings.performance_mode, "low")
-        self.assertEqual(w.btn_perf.text(), "性能：强制低配加速")
-        self.assertEqual(w.vplayer.quality_height(), 540)
-        w._set_performance_mode("standard")
-        self.assertFalse(w._low_spec)
-        self.assertEqual(w.settings.performance_mode, "standard")
-        self.assertEqual(w.btn_perf.text(), "性能：标准")
+        w.settings.preview_quality = 720
+        w._set_performance_mode("custom")
+        self.assertEqual(w.settings.performance_mode, "custom")
+        self.assertEqual(w.btn_perf.text(), "性能：自定义")
+        self.assertTrue(w.cmb_encoder.isEnabled())
         self.assertEqual(w.vplayer.quality_height(), 720)
+        with mock.patch("src.ui.main_window.benchmark_auto_encoder",
+                        return_value="cpu"):
+            w._set_performance_mode("auto")
+        self.assertEqual(w.settings.performance_mode, "auto")
+        self.assertEqual(w.btn_perf.text(), "性能：自动")
+        self.assertFalse(w.cmb_encoder.isEnabled())
+        self.assertEqual(w.vplayer.quality_height(), 540)
+
+    def test_old_low_mode_migrates_to_custom(self):
+        path = os.path.join(self.tmp, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"performance_mode": "low"}, f)
+        with mock.patch("src.config.config_path", return_value=path):
+            loaded = load_settings()
+        self.assertEqual(loaded.performance_mode, "custom")
 
     def test_marks_starts_background_endpoint_warmup(self):
         w = self.w

@@ -290,6 +290,36 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual(self.w._jobs[0]["name"], "靠近")
         self.assertIn(os.path.basename(batch), self.w.lbl_source_set.text())
 
+    def test_switch_can_clear_target_tasks_and_caches(self):
+        """勾了「切换后清空」：目标套任务不恢复，运行缓存一起清掉。"""
+        from src.session_backup import load_session_snapshot
+        source = os.path.join(self.tmp, "前.mp4")
+        with open(source, "wb") as f:
+            f.write(b"fixture")
+        output = os.path.join(self.tmp, "输出")
+        os.makedirs(output, exist_ok=True)
+        self.w.ed_out.setText(output)
+        self.w.files = [source]
+        self.w._jobs = [{"no": 1, "name": "靠近", "master": source,
+                         "ranges": "00:00:01-00:00:02"}]
+        self.assertTrue(self.w.save_current_tasks())
+        batch = source_set_dir(output, [source])
+        self.w.clear_queue()
+        self.w._jobs = []
+        self.w._defect_cache[source] = object()
+        with mock.patch.object(self.w, "_start_probe"), \
+                mock.patch.object(self.w, "_prefetch_siblings"), \
+                mock.patch("src.ui.main_window.clear_clock_cache") as clock_clear, \
+                mock.patch("src.ui.main_window.clear_proxy_cache") as proxy_clear:
+            self.w._switch_source_set(batch, output, clear=True)
+        self.assertEqual(self.w.files, [source])
+        self.assertEqual(self.w._jobs, [])
+        self.assertEqual(self.w._defect_cache, {})
+        clock_clear.assert_called_once()
+        proxy_clear.assert_called_once()
+        data = load_session_snapshot(batch_dir=batch) or {}
+        self.assertEqual(data.get("jobs") or [], [])
+
     def test_switch_raw_folder_reuses_snapshot_after_mtime_changes(self):
         """直接选素材文件夹时，也要找回旧的套，而不是新建 _2 目录。"""
         source = os.path.join(self.tmp, "前.mp4")
