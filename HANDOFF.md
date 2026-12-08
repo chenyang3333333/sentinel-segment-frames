@@ -7,7 +7,7 @@
 - 100 项相关回归通过；两个 EXE `--selftest` 为 1.8.4、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.4/verified.txt`。
 - 1.8.3 最终产物备份在 `build/local-release-1.8.4\previous-dist-1.8.3`。
 - 1.8.4 源码已提交并推送 GitHub `main`（`88baace`）；Release `v1.8.4` 已发布，附件 `SentinelSegmentFrames-1.8.4.exe`（213400703 字节，SHA256 `887d1552649996acbc6ff8c476189e682ca9af0c8c9de9551b77cfb039f4dc0b`）。
-- 本版未单独跑更新按钮流程。
+- 更新按钮实测：1.8.3 启动后检测到“1.8.3 → 1.8.4”，弹窗显示 203.5 MiB 和“下载更新”；1.8.4 启动后无新版本提示。
 
 ## 2026-12-08 1.8.3 扫描指纹与 ETA
 
