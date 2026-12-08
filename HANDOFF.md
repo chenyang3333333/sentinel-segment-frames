@@ -7,7 +7,8 @@
 - 合并前轻量探测编码器可用性，不可用直接跳过，避免每次合并先试 h264_nvenc 再回退 CPU。
 - 87 项相关回归通过；两个 EXE `--selftest` 为 1.7.9、`selftest=OK`；已启动新版。记录见 `build/local-release-1.7.9/verified.txt`。
 - 1.7.8 最终产物备份在 `build/local-release-1.7.9\previous-dist-1.7.8`。
-- 1.7.9 源码与发行包同步状态待本次 GitHub 推送后补记。
+- 1.7.9 源码已提交并推送到 GitHub `main`（`4c3fae0`）；Release `v1.7.9` 已发布，附件 `SentinelSegmentFrames-1.7.9.exe`（213394991 字节，SHA256 `d3f18fc689fc0d55ff6df034948e9b4338454f988d7f71e09004e331e00b3393`）。
+- 更新按钮实测：1.7.8 启动后检测到“1.7.8 → 1.7.9”，弹窗显示 203.5 MiB 和“下载更新”；1.7.9 启动后无新版本提示。
 
 ## 2026-12-08 1.7.8 合并跨套排队
 
