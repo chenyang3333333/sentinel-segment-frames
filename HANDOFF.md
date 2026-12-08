@@ -7,7 +7,8 @@
 - 逆光时 ROI 识别追加 CLAHE/gamma/Otsu/反色增强，仍失败补抽 ±3/5 秒；保持采样点与完整解码。
 - 99 项相关回归通过；两个 EXE `--selftest` 为 1.8.1、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.1/verified.txt`。
 - 1.8.0 最终产物备份在 `build/local-release-1.8.1\previous-dist-1.8.0`。
-- 1.8.1 源码与发行包同步状态待本次 GitHub 推送后补记。
+- 1.8.1 源码已提交并推送 GitHub `main`（`3959d8a`）；Release `v1.8.1` 已发布，附件 `SentinelSegmentFrames-1.8.1.exe`（213399079 字节，SHA256 `b6f4c8ba3e67709d61650e5956d34e0405ac1c0de7a4ac853a18b16e1f23cab8`）。
+- 更新按钮实测：1.8.0 启动后检测到“1.8.0 → 1.8.1”，弹窗显示 203.5 MiB 和“下载更新”；1.8.1 启动后无新版本提示。
 
 ## 2026-12-08 1.8.0 版本进位
 
