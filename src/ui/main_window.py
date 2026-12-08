@@ -124,6 +124,7 @@ class _SetScan:
     files: tuple[str, ...]
     folder: str
     media: dict
+    force: bool = False
 
 
 @dataclass
@@ -774,6 +775,7 @@ class MainWindow(QMainWindow):
         self._rescan_failures: set[str] = set()
         self._rescan_at: dict[str, float] = {}           # 路径 → 本次会话上次强制重扫时刻
         self._rescan_mtime: dict[str, float] = {}        # 路径 → 重扫时的文件 mtime
+        self._rescan_size: dict[str, int] = {}            # 路径 → 重扫时的文件大小
         self._clock_progress_text = "时钟 0%"
         # 后台池按 CPU 留出界面余量：低配机不做四路扫描，避免鼠标和播放卡顿。
         cpu = os.cpu_count() or 4
@@ -781,6 +783,8 @@ class MainWindow(QMainWindow):
         scan_workers = max(1, min(RESCAN_LIMIT, max(1, cpu // 2)))
         self._scan_pool = QThreadPool(self)
         self._scan_pool.setMaxThreadCount(scan_workers)
+        self._clock_pool = QThreadPool(self)
+        self._clock_pool.setMaxThreadCount(max(1, min(2, scan_workers)))
         self._track_pool = QThreadPool(self)                 # 预读最多两路并行，免把 CPU 吃满
         self._track_pool.setMaxThreadCount(background)
         self._probe_pool = QThreadPool(self)
@@ -792,7 +796,7 @@ class MainWindow(QMainWindow):
         self._maintenance_pool = QThreadPool(self)          # 校验/验收/合并/修复逐个跑
         self._maintenance_pool.setMaxThreadCount(1)
         configure_thread_pools(
-            (self._scan_pool, self._track_pool, self._probe_pool,
+            (self._scan_pool, self._clock_pool, self._track_pool, self._probe_pool,
              self._endpoint_warm_pool, self._proxy_pool, self._maintenance_pool))
         self._endpoint_warm_enabled = (
             os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen")
@@ -1774,7 +1778,8 @@ class MainWindow(QMainWindow):
 
     def _serialize_set_work(self, work) -> dict:
         if isinstance(work, _SetScan):
-            return {"type": "scan", "files": list(work.files), "folder": work.folder}
+            return {"type": "scan", "files": list(work.files), "folder": work.folder,
+                    "force": bool(work.force)}
         settings = {field.name: getattr(work.settings, field.name)
                     for field in fields(Settings)}
         if isinstance(work, _SetMerge):
@@ -1811,7 +1816,8 @@ class MainWindow(QMainWindow):
                 continue
             folder = str(item.get("folder") or "")
             if item.get("type") == "scan":
-                restored.append(_SetScan(tuple(files), folder, {}))
+                restored.append(_SetScan(tuple(files), folder, {},
+                                         bool(item.get("force"))))
                 continue
             if item.get("type") == "merge":
                 tasks = [task for task in (item.get("tasks") or [])
@@ -2307,8 +2313,9 @@ class MainWindow(QMainWindow):
         self.btn_start.setToolTip("一次跑完：按时间段切分 + 按段抽帧（抽帧页可关掉抽帧）")
         self.btn_scan = QPushButton("扫描全队列")
         self.btn_scan.setToolTip(
-            "强制重扫输入队列中的全部原视频：\n"
-            "先检查画面时钟跳变，再检查码流完整性。")
+            "扫描输入队列中的原视频：默认跳过已扫且文件未变化的视频；\n"
+            "按住 Shift 点击可强制全部重扫。\n"
+            "先检查码流完整性，再检查画面时钟跳变。")
         self.btn_open = QPushButton("打开输出")
         self.btn_join = QPushButton("开始处理")
         self.btn_join.setObjectName("primary")
@@ -5559,8 +5566,9 @@ class MainWindow(QMainWindow):
     def _begin_set_scan(self, work: _SetScan) -> None:
         self._active_set_scan = work
         self._set_scan_updates.clear()
-        self.log("info", f"开始扫描「{os.path.basename(work.folder)}」")
-        self._start_batch(list(work.files), "both", force=True)
+        self.log("info", f"开始扫描「{os.path.basename(work.folder)}」"
+                         + ("（强制重扫）" if work.force else ""))
+        self._start_batch(list(work.files), "both", force=work.force)
         self._refresh_scan_cells()
         self._refresh_source_set_header()
 
@@ -5581,7 +5589,9 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.log("warn", f"未能准备扫描快照目录：{exc}")
             folder = ""
-        work = _SetScan(tuple(self.files), folder, dict(self.cache))
+        work = _SetScan(tuple(self.files), folder, dict(self.cache),
+                        force=bool(QApplication.keyboardModifiers()
+                                   & Qt.KeyboardModifier.ShiftModifier))
         output_running = self.worker is not None or self._join_task is not None
         if (self.settings.parallel_scan and output_running
                 and self._active_set_scan is None):
@@ -5663,7 +5673,16 @@ class MainWindow(QMainWindow):
             return None
         if self._file_mtime(path) != self._rescan_mtime.get(path):
             return None
+        if self._file_size(path) != self._rescan_size.get(path):
+            return None
         return max(0.0, time.monotonic() - t)
+
+    @staticmethod
+    def _file_size(path: str) -> int:
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return -1
 
     @staticmethod
     def _file_mtime(path: str) -> float:
@@ -5682,9 +5701,13 @@ class MainWindow(QMainWindow):
             return
         # 码流索引通常几毫秒完成，先清空它，时钟长扫描随后执行。
         kinds = ("defects", "clock") if kind == "both" else (kind,)
+        ordered = list(paths)
+        if self.cur_path in ordered:
+            ordered.remove(self.cur_path)
+            ordered.insert(0, self.cur_path)
         tasks: list[tuple[str, str]] = []
         for scan_kind in kinds:
-            for path in paths:
+            for path in ordered:
                 if not force:
                     age = self._recently_rescanned(path)
                     if age is not None:
@@ -5694,6 +5717,10 @@ class MainWindow(QMainWindow):
                 tasks.append((path, scan_kind))
         if not tasks:
             self.log("info", "没有需要重扫的视频（都刚扫过或正在扫描）")
+            self._active_set_scan = None
+            self._refresh_scan_buttons()
+            self._refresh_scan_cells()
+            QTimer.singleShot(0, self._continue_work_queue)
             return
         self._rescan_queue = tasks
         self._rescan_total = len(tasks)
@@ -5750,7 +5777,7 @@ class MainWindow(QMainWindow):
             task.signals.done.connect(self._on_rescan_defects)
             task.signals.error.connect(self._on_rescan_error)
             task.signals.progress.connect(self._on_defect_progress)
-        self._scan_pool.start(task)
+        (self._clock_pool if kind == "clock" else self._scan_pool).start(task)
 
     def _scan_text(self, verb: str, paths: list[str]) -> str:
         """进度标签：只显示总进度，不占一整行放文件名。"""
@@ -5879,6 +5906,7 @@ class MainWindow(QMainWindow):
     def _on_rescan_clock(self, path: str, anchor) -> None:
         self._rescan_at[path] = time.monotonic()
         self._rescan_mtime[path] = self._file_mtime(path)
+        self._rescan_size[path] = self._file_size(path)
         self._track_pending.discard(path)
         record = self._scan_result_data(path)
         self._record_clock_result(path, anchor, record=record)
@@ -5913,6 +5941,7 @@ class MainWindow(QMainWindow):
     def _on_rescan_defects(self, path: str, report) -> None:
         self._rescan_at[path] = time.monotonic()
         self._rescan_mtime[path] = self._file_mtime(path)
+        self._rescan_size[path] = self._file_size(path)
         self._track_pending.discard(path)
         self._defect_cache[path] = report
         data = self._scan_result_data(path)
@@ -8655,8 +8684,9 @@ class MainWindow(QMainWindow):
             if isinstance(work, _SetScan):
                 self._active_set_scan = work
                 self._set_scan_updates.clear()
-                self.log("info", f"开始扫描「{os.path.basename(work.folder)}」")
-                self._start_batch(list(work.files), "both", force=True)
+                self.log("info", f"开始扫描「{os.path.basename(work.folder)}」"
+                                 + ("（强制重扫）" if work.force else ""))
+                self._start_batch(list(work.files), "both", force=work.force)
                 self._refresh_scan_cells()
                 return True
             if isinstance(work, _SetMerge):

@@ -493,6 +493,7 @@ class _Ocr:
 
     def _rec_in_roi_scored(self, img) -> tuple[str, float | None]:
         import cv2
+        import numpy as np
         x0, y0, x1, y1 = self.roi  # type: ignore[misc]
         sub = img[y0:y1, x0:x1]
         if sub.size == 0:
@@ -504,13 +505,36 @@ class _Ocr:
             return cached
         scale = 48.0 / max(1, sub.shape[0])
         sub = cv2.resize(sub, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        try:
-            with _infer_lock:
-                result, _ = self.engine(sub, use_det=False, use_cls=False, use_rec=True)
-        except Exception:  # noqa: BLE001
-            return "", None
-        text, score = self._first_text_score(result)
-        self._roi_cache[digest] = (text, score)
+        candidates = [sub]
+        # 逆光/太阳直射会让时码局部过曝；只在原图识别失败时尝试增强，
+        # 正常帧仍然只跑一次，不拖慢常规扫描。
+        gray = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+        candidates.append(cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR))
+        for gamma in (0.65, 1.6):
+            lut = np.array([((i / 255.0) ** gamma) * 255 for i in range(256)],
+                           dtype=np.uint8)
+            candidates.append(cv2.cvtColor(cv2.LUT(gray, lut), cv2.COLOR_GRAY2BGR))
+        _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        candidates.append(cv2.cvtColor(otsu, cv2.COLOR_GRAY2BGR))
+        candidates.append(cv2.cvtColor(255 - otsu, cv2.COLOR_GRAY2BGR))
+        best_text, best_score = "", None
+        for image in candidates:
+            try:
+                with _infer_lock:
+                    result, _ = self.engine(image, use_det=False, use_cls=False,
+                                            use_rec=True)
+            except Exception:  # noqa: BLE001
+                continue
+            text, score = self._first_text_score(result)
+            if parse_osd_text(text) is not None:
+                if best_score is None or (score is not None and score > best_score):
+                    best_text, best_score = text, score
+                if score is None or score >= 0.80:
+                    break
+            elif not best_text:
+                best_text, best_score = text, score
+        self._roi_cache[digest] = (best_text, best_score)
         self._roi_cache.move_to_end(digest)
         while len(self._roi_cache) > 512:
             self._roi_cache.popitem(last=False)
@@ -1048,7 +1072,7 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
                             return sample_pts[idx], value.timestamp()
         # OCR 偶尔认空一帧（运动模糊/遮挡），±0.5s、±1.5s 补抽，避免直接跳过采样点
         tried: list[float] = []
-        for delta_t in (0.0, -0.5, 0.5, -1.5, 1.5):
+        for delta_t in (0.0, -0.5, 0.5, -1.5, 1.5, -3.0, 3.0, -5.0, 5.0):
             tt = min(max(0.0, t + delta_t), max(0.0, duration - 0.05))
             if any(abs(tt - prev) < 0.05 for prev in tried):
                 continue

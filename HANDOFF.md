@@ -1,5 +1,14 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-08 1.8.1 扫描增量与逆光识别
+
+- `dist` 已替换为 1.8.1：单文件 213399079 字节，SHA256 `b6f4c8ba3e67709d61650e5956d34e0405ac1c0de7a4ac853a18b16e1f23cab8`；目录版 EXE 7022790 字节，SHA256 `63aad7074b7952f1107604974d4c8f33ceb4f5f8eaf1e8ac2a0f9f1700cdf61e`。
+- 扫描默认增量（mtime + 大小），Shift+点击强制重扫；当前视频优先；码流 4 路、时钟 OCR 2 路。
+- 逆光时 ROI 识别追加 CLAHE/gamma/Otsu/反色增强，仍失败补抽 ±3/5 秒；保持采样点与完整解码。
+- 99 项相关回归通过；两个 EXE `--selftest` 为 1.8.1、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.1/verified.txt`。
+- 1.8.0 最终产物备份在 `build/local-release-1.8.1\previous-dist-1.8.0`。
+- 1.8.1 源码与发行包同步状态待本次 GitHub 推送后补记。
+
 ## 2026-12-08 1.8.0 版本进位
 
 - `dist` 已替换为 1.8.0：单文件 213397027 字节，SHA256 `a9ba7c22262cb71f6d56a13a23ba55462627c8098ec5fc769ff6f2736f8885b9`；目录版 EXE 7021032 字节，SHA256 `8ec7c11b52b3b2f9f9bd9f6ac4818b05216a4d718a12d88ae164b52a3aaab03f`。

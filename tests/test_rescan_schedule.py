@@ -237,6 +237,7 @@ class RescanScheduleTest(unittest.TestCase):
         for p in paths:
             self.win._rescan_at[p] = time.monotonic()
             self.win._rescan_mtime[p] = self.win._file_mtime(p)
+            self.win._rescan_size[p] = self.win._file_size(p)
         self._queue_all(paths)
         self.assertEqual(self.launched, [])
 
