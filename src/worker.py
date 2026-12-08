@@ -677,8 +677,18 @@ class JobWorker(QThread):
                     issues = self._task_consistency_issues(
                         self._task_segment_rows, len(order),
                         self.task != "segment" and self.settings.extract_frames)
-                    for issue in issues:
+                    for seg_index, issue in issues:
                         self.log_signal.emit("error", f"四路一致性：{issue}")
+                        row = next((r for r in self._task_segment_rows
+                                    if r.seg_index == seg_index), None)
+                        source = next((path for path in self.files
+                                       if row is not None
+                                       and os.path.basename(path) == row.source_file),
+                                      "")
+                        # 文件已经产出，只是需要人工调整，标成待调整而不是直接失败。
+                        self.segment_issue.emit(
+                            source, seg_index, f"四路一致性：{issue}",
+                            self._job_dir, True, 0.0)
                     if issues:
                         task_ok = False
                 outcome = "completed" if task_ok else ("stopped" if self.cancelled else "failed")
@@ -3069,7 +3079,7 @@ class JobWorker(QThread):
 
     @staticmethod
     def _task_consistency_issues(rows: list[SegmentRow], expected_files: int,
-                                 check_frames: bool) -> list[str]:
+                                 check_frames: bool) -> list[tuple[int, str]]:
         """整批完成后校验四路：帧数、时长、首帧 OSD、抽帧张数必须一致。"""
         if expected_files <= 0:
             return []
@@ -3077,30 +3087,35 @@ class JobWorker(QThread):
         for row in rows:
             if row.status in ("done", "skipped"):
                 groups.setdefault(int(row.seg_index), []).append(row)
-        issues: list[str] = []
+        issues: list[tuple[int, str]] = []
         for seg_index in sorted(groups):
             group = groups[seg_index]
             if len(group) != expected_files:
-                issues.append(
-                    f"段 {seg_index:04d} 只有 {len(group)}/{expected_files} 路有输出")
+                issues.append((
+                    seg_index,
+                    f"段 {seg_index:04d} 只有 {len(group)}/{expected_files} 路有输出"))
                 continue
             frames = {int(row.frames) for row in group}
             if len(frames) != 1:
-                issues.append(f"段 {seg_index:04d} 四路帧数不一致：{sorted(frames)}")
+                issues.append((
+                    seg_index, f"段 {seg_index:04d} 四路帧数不一致：{sorted(frames)}"))
             durations = [float(row.duration) for row in group]
             if max(durations) - min(durations) > 0.08:
-                issues.append(
+                issues.append((
+                    seg_index,
                     f"段 {seg_index:04d} 四路时长不一致："
-                    f"{min(durations):.3f}～{max(durations):.3f}s")
+                    f"{min(durations):.3f}～{max(durations):.3f}s"))
             starts = {row.clock_start for row in group if row.clock_start}
             if len(starts) > 1:
-                issues.append(
-                    f"段 {seg_index:04d} 四路首帧 OSD 不一致：{sorted(starts)}")
+                issues.append((
+                    seg_index,
+                    f"段 {seg_index:04d} 四路首帧 OSD 不一致：{sorted(starts)}"))
             if check_frames:
                 counts = {int(row.frames_extracted) for row in group}
                 if len(counts) != 1:
-                    issues.append(
-                        f"段 {seg_index:04d} 四路抽帧张数不一致：{sorted(counts)}")
+                    issues.append((
+                        seg_index,
+                        f"段 {seg_index:04d} 四路抽帧张数不一致：{sorted(counts)}"))
         return issues
 
     def _after_segment(self, row: int, r: SegmentRow) -> None:

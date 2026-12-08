@@ -279,7 +279,9 @@ class PipelineTest(unittest.TestCase):
         rows[1].duration = 1.12
         rows[1].clock_start = "08:00:01"
         rows[1].frames_extracted = 9
-        issues = "；".join(self.w._task_consistency_issues(rows, 2, True))
+        issues = "；".join(
+            message for _index, message
+            in self.w._task_consistency_issues(rows, 2, True))
         self.assertIn("帧数不一致", issues)
         self.assertIn("时长不一致", issues)
         self.assertIn("首帧 OSD 不一致", issues)
