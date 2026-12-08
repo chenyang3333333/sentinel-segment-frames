@@ -6,7 +6,8 @@
 - 时钟扫描两线程各用独立 OCR 引擎和推理锁，保持完整采样与原分辨率。
 - 相关回归通过；两个 EXE `--selftest` 为 1.8.2、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.2/verified.txt`。
 - 1.8.1 最终产物备份在 `build/local-release-1.8.2\previous-dist-1.8.1`。
-- 1.8.2 源码与发行包同步状态待本次 GitHub 推送后补记。
+- 1.8.2 源码已提交并推送 GitHub `main`（`a729cd6`）；Release `v1.8.2` 已发布，附件 `SentinelSegmentFrames-1.8.2.exe`（213398730 字节，SHA256 `0cfe17a011c17a0b7da4e7f145958f9f1e0ac516d03654fdb64a12ee769d7c39`）。
+- 本版未单独跑更新按钮流程。
 
 ## 2026-12-08 1.8.1 扫描增量与逆光识别
 
