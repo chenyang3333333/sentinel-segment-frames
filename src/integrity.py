@@ -15,13 +15,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 
-from .ffmpeg_bin import ffprobe_path, media_process, run_ffprobe
+from .ffmpeg_bin import ffprobe_path, media_process, run_ffmpeg, run_ffprobe
 from .mp4index import read_track_index
 from .paths import config_dir, long_path
 
@@ -30,7 +31,7 @@ MILD_DROP_RATIO = 1.20    # 连续偏慢超过 1.20 倍且持续 >=1s 判定为�
 _MAX_DEFECTS = 4000       # 事件上限，坏得离谱的文件不至于把界面拖死
 _CACHE_NAME = "defect_cache.json"
 _CACHE_VERSION = 1
-_CACHE_ALGO_VERSION = "integrity-3"
+_CACHE_ALGO_VERSION = "integrity-4"
 _PACKET_SCAN_TIMEOUT = 900.0
 _cache_lock = threading.Lock()
 
@@ -48,6 +49,8 @@ class Defect:
     def label(self) -> str:
         if self.kind == "dup":
             return "时间戳重复"
+        if self.kind == "freeze":
+            return f"画面冻结 {self.span:.1f} 秒"
         return f"缺 {self.missing} 帧"
 
     def to_dict(self) -> dict:
@@ -67,6 +70,7 @@ class IntegrityReport:
     missing: int = 0
     max_gap: float = 0.0
     defects: list[Defect] = field(default_factory=list)
+    freezes: list[Defect] = field(default_factory=list)
     elapsed: float = 0.0
     truncated: bool = False
 
@@ -78,6 +82,7 @@ class IntegrityReport:
             "missing": self.missing, "max_gap": round(self.max_gap, 3),
             "elapsed": round(self.elapsed, 2), "truncated": self.truncated,
             "defects": [d.to_dict() for d in self.defects],
+            "freezes": [d.to_dict() for d in self.freezes],
         }
 
 
@@ -100,6 +105,9 @@ def _summarize(report: IntegrityReport) -> str:
         head += (f"（按时长应有 {report.expect} 帧，"
                  f"{'少' if diff < 0 else '多'} {abs(diff)} 帧）")
     if not report.defects:
+        if report.freezes:
+            return (f"{head}，码流完整，未发现丢帧；"
+                    f"画面疑似冻结 {len(report.freezes)} 处")
         return f"{head}，码流完整，未发现丢帧"
     kinds = {}
     for d in report.defects:
@@ -111,8 +119,11 @@ def _summarize(report: IntegrityReport) -> str:
         parts.append(f"帧率骤降 {kinds['sparse']} 段")
     if kinds.get("dup"):
         parts.append(f"时间戳重复 {kinds['dup']} 处")
-    return (f"{head}，共缺 {report.missing} 帧："
+    text = (f"{head}，共缺 {report.missing} 帧："
             + "、".join(parts))
+    if report.freezes:
+        text += f"；画面疑似冻结 {len(report.freezes)} 处"
+    return text
 
 
 def _nominal_delta(idx, fps_hint: float = 0.0) -> int:
@@ -403,10 +414,10 @@ def _file_signature(path: str) -> tuple[str, int, int] | None:
 
 
 def _cache_key(signature: tuple[str, int, int],
-               duration: float, fps: float) -> str:
+               duration: float, fps: float, suffix: str = "") -> str:
     path, size, mtime_ns = signature
     return "|".join((_CACHE_ALGO_VERSION, path, str(size), str(mtime_ns),
-                     f"{float(duration):.6f}", f"{float(fps):.6f}"))
+                     f"{float(duration):.6f}", f"{float(fps):.6f}", suffix))
 
 
 def _load_cache(path: str) -> dict:
@@ -429,6 +440,12 @@ def _report_from_dict(data: dict) -> IntegrityReport:
         Defect(**{key: value for key, value in item.items()
                   if key in Defect.__dataclass_fields__})
         for item in data.get("defects", [])
+        if isinstance(item, dict)
+    ]
+    values["freezes"] = [
+        Defect(**{key: value for key, value in item.items()
+                  if key in Defect.__dataclass_fields__})
+        for item in data.get("freezes", [])
         if isinstance(item, dict)
     ]
     return IntegrityReport(**values)
@@ -464,16 +481,94 @@ def _cache_put(path: str, key: str, report: IntegrityReport) -> None:
                 os.remove(temporary)
 
 
+_FREEZE_RE = re.compile(
+    r"lavfi\.freezedetect\.freeze_(start|duration|end):\s*([0-9]+(?:\.[0-9]+)?)")
+
+
+def _parse_freeze_events(text: str, total_duration: float = 0.0) -> list[Defect]:
+    """把 freezedetect 的 stderr 元数据转成冻结区间。"""
+    events: list[Defect] = []
+    start: float | None = None
+    duration: float | None = None
+    for line in (text or "").splitlines():
+        match = _FREEZE_RE.search(line)
+        if match is None:
+            continue
+        key, raw = match.group(1), match.group(2)
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        if key == "start":
+            if start is not None and duration is not None:
+                events.append(Defect(start, 0, duration, "freeze"))
+            start, duration = value, None
+        elif key == "duration":
+            if start is not None:
+                duration = value
+                events.append(Defect(start, 0, duration, "freeze"))
+                start = None
+        elif key == "end" and start is not None:
+            events.append(Defect(start, 0, max(0.0, value - start), "freeze"))
+            start, duration = None, None
+    if start is not None and duration is not None:
+        events.append(Defect(start, 0, duration, "freeze"))
+    elif start is not None and total_duration > start:
+        # 视频在冻结中结束：freezedetect 只输出 start，没有 duration/end。
+        events.append(Defect(start, 0, total_duration - start, "freeze"))
+    return sorted(events, key=lambda item: item.pts)
+
+
+def scan_freeze(path: str, duration: float = 0.0, *,
+                noise: float = 0.001, min_duration: float = 0.5,
+                on_progress=None,
+                cancel: threading.Event | None = None) -> tuple[list[Defect], str]:
+    """用 freezedetect 检测画面重复造成的冻结；不重编码。"""
+    if not os.path.isfile(path):
+        return [], "文件不存在"
+    vf = (f"scale=320:-2:flags=fast_bilinear,"
+          f"freezedetect=n={max(0.0, float(noise)):.6f}:"
+          f"d={max(0.1, float(min_duration)):.3f}")
+    args = [
+        "-v", "info", "-i", long_path(path), "-an", "-sn", "-vf", vf,
+        "-f", "null", "-",
+    ]
+    timeout = max(300.0, min(6 * 3600.0, max(0.0, duration) * 3.0 + 600.0))
+    try:
+        rc, err = run_ffmpeg(
+            args, on_progress=on_progress, cancel=cancel,
+            hard_timeout=timeout, tag="freeze-scan", kind="scan",
+            io_paths=(path,))
+    except Exception as exc:  # noqa: BLE001
+        return [], str(exc)
+    events = _parse_freeze_events(err, duration or 0.0)
+    if rc == -2:
+        return events, "已取消"
+    if rc != 0 and not events:
+        tail = next((line for line in reversed((err or "").splitlines())
+                     if line.strip()), "冻结检测失败")
+        return [], tail
+    return events, ""
+
+
 def scan_integrity(path: str, duration: float = 0.0,
                    fps: float = 0.0,
                    cache_path: str | os.PathLike | None = None,
-                   on_progress=None) -> IntegrityReport:
-    """检测一个素材的码流完整性。不抛异常，失败写进 report.message。"""
+                   on_progress=None, *, deep: bool = False,
+                   freeze_min_duration: float = 0.5,
+                   freeze_noise: float = 0.001,
+                   cancel: threading.Event | None = None) -> IntegrityReport:
+    """检测一个素材的码流完整性。不抛异常，失败写进 report.message。
+
+    deep=True 时额外做全片 freezedetect，检测“PTS 正常但画面重复”的冻结。
+    """
     t0 = time.perf_counter()
     signature = _file_signature(path)
     memory_path = (os.fspath(cache_path) if cache_path is not None
                    else os.path.join(config_dir(), _CACHE_NAME))
-    key = _cache_key(signature, duration, fps) if signature is not None else ""
+    suffix = (f"deep=1:{float(freeze_noise):.6f}:"
+              f"{float(freeze_min_duration):.3f}" if deep else "shallow")
+    key = _cache_key(signature, duration, fps, suffix) if signature is not None else ""
     if key:
         try:
             cached = _cache_get(memory_path, key)
@@ -491,6 +586,18 @@ def scan_integrity(path: str, duration: float = 0.0,
         report = IntegrityReport(
             message=f"检测失败：{exc}", elapsed=time.perf_counter() - t0)
 
+    if deep and report.frames > 0:
+        freezes, freeze_error = scan_freeze(
+            path, duration or report.duration,
+            noise=freeze_noise, min_duration=freeze_min_duration,
+            on_progress=on_progress, cancel=cancel)
+        report.freezes = freezes
+        if freezes:
+            report.message += f"；画面疑似冻结 {len(freezes)} 处"
+        elif freeze_error and freeze_error != "已取消":
+            report.message += f"；冻结检测未完成：{freeze_error}"
+        report.elapsed = time.perf_counter() - t0
+
     if (key and report.source and report.frames > 0
             and _file_signature(path) == signature):
         try:
@@ -507,6 +614,8 @@ def describe_defect(d: Defect, fps: float = 0.0) -> str:
     where = format_tc(d.pts)
     if d.kind == "dup":
         return f"码流 {where} 处时间戳重复（该帧时长为 0）"
+    if d.kind == "freeze":
+        return f"画面 {where} 起疑似冻结 {d.span:.1f} 秒"
     if d.kind == "sparse":
         return f"码流 {where} 起 {d.span:.1f} 秒内帧率不足，共缺 {d.missing} 帧"
     gap = d.span or (d.missing / fps if fps > 0 else 0.0)

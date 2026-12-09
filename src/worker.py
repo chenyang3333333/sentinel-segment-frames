@@ -3227,8 +3227,8 @@ class JobWorker(QThread):
                               self._next_seq(frames_dir, self._cam_name, ext)
                               if self._cam_name else 0),
                 on_note=lambda msg: self.log_signal.emit("info", msg),
-                dense_source=seg_path,
-                dense_start=0.0,
+                dense_source=info.path,
+                dense_start=seg.start,
             )
             self._last_extract_timings = dict(res.timings or {})
             if res.timings:

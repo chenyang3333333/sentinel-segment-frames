@@ -576,11 +576,16 @@ class _DefectTask(QRunnable):
     时长/帧率未知时（批量重扫里还没 probe 过的视频）先探一下再用。
     """
 
-    def __init__(self, path: str, duration: float, fps: float):
+    def __init__(self, path: str, duration: float, fps: float, *,
+                 deep: bool = False, freeze_min: float = 0.5,
+                 cancel: threading.Event | None = None):
         super().__init__()
         self.path = path
         self.duration = duration
         self.fps = fps
+        self.deep = deep
+        self.freeze_min = freeze_min
+        self.cancel = cancel
         self.signals = _TaskSignals()
 
     def run(self) -> None:
@@ -593,13 +598,16 @@ class _DefectTask(QRunnable):
             except Exception:  # noqa: BLE001
                 pass
         try:
+            label = "深度扫描" if self.deep else "码流"
             self.signals.done.emit(
                 self.path,
                 scan_integrity(
                     self.path, duration, fps,
                     on_progress=lambda ratio: self.signals.progress.emit(
                         self.path,
-                        f"码流 {int(max(0.0, min(0.99, ratio)) * 100)}%")))
+                        f"{label} {int(max(0.0, min(0.99, ratio)) * 100)}%"),
+                    deep=self.deep, freeze_min_duration=self.freeze_min,
+                    cancel=self.cancel))
         except Exception as exc:  # noqa: BLE001
             self.signals.error.emit(self.path, str(exc))
 
@@ -2705,6 +2713,12 @@ class MainWindow(QMainWindow):
             "输出结构和输出目录都走本页“切段输出”，不受独立抽帧模块影响。\n"
             "取消：只切段。")
         run.addWidget(self.ck_extract)
+        self.ck_deep_scan = QCheckBox("深度扫描（卡顿）")
+        self.ck_deep_scan.setToolTip(
+            "勾选：码流检查后额外全片解码，用 freezedetect 检测画面冻结/卡顿。\n"
+            "更慢；静态场景可能报“疑似冻结”，不会直接判定码流损坏。")
+        self.ck_deep_scan.setChecked(False)
+        run.addWidget(self.ck_deep_scan)
         self.ck_parallel_scan = QCheckBox("输出时也可扫描")
         self.ck_parallel_scan.setToolTip(
             "勾选：输出或合并运行时，仍可直接开始扫描，扫描按低优先级排队。\n"
@@ -4099,6 +4113,8 @@ class MainWindow(QMainWindow):
         self.ed_mark_in.setPlaceholderText("起点")
         self.ed_mark_out.setPlaceholderText("终点")
         self.ck_extract.setChecked(s.extract_frames)
+        if hasattr(self, "ck_deep_scan"):
+            self.ck_deep_scan.setChecked(bool(s.detect_freezes))
         if hasattr(self, "ck_parallel_scan"):
             self.ck_parallel_scan.blockSignals(True)
             self.ck_parallel_scan.setChecked(bool(s.parallel_scan))
@@ -4394,6 +4410,8 @@ class MainWindow(QMainWindow):
         s.job_nos = [self._job_no(j, i) for i, j in enumerate(keep, 1)]
         s.job_names = [j.get("name", "") or "" for j in keep]
         s.extract_frames = self.ck_extract.isChecked()
+        if hasattr(self, "ck_deep_scan"):
+            s.detect_freezes = self.ck_deep_scan.isChecked()
         s.parallel_scan = (self.ck_parallel_scan.isChecked()
                            if hasattr(self, "ck_parallel_scan") else False)
         s.sampling_mode = self.cmb_sampling.currentData() or "time"
@@ -5809,8 +5827,12 @@ class MainWindow(QMainWindow):
             task.signals.progress.connect(self._on_clock_progress)
         else:
             self._scan_file_progress[(path, kind)] = 0.0
-            task = _DefectTask(path, info.duration if info else 0.0,
-                               info.fps_float if info else 0.0)
+            task = _DefectTask(
+                path, info.duration if info else 0.0,
+                info.fps_float if info else 0.0,
+                deep=bool(getattr(self, "ck_deep_scan", None)
+                          and self.ck_deep_scan.isChecked()),
+                freeze_min=float(self.settings.freeze_min_duration or 0.5))
             task.signals.done.connect(self._on_rescan_defects)
             task.signals.error.connect(self._on_rescan_error)
             task.signals.progress.connect(self._on_defect_progress)
@@ -5896,7 +5918,8 @@ class MainWindow(QMainWindow):
             elif data.get("defect_failed"):
                 codec = "码流 失败"
             elif data.get("integrity") or data.get("defect_done"):
-                codec = "码流 ✓"
+                freezes = len(data.get("freezes") or [])
+                codec = "码流 ✓" + (f"｜卡顿 {freezes}" if freezes else "")
             else:
                 codec = "码流 --"
             item.setText(f"{clock}｜{codec}")
@@ -5990,6 +6013,7 @@ class MainWindow(QMainWindow):
         self._defect_cache[path] = report
         data = self._scan_result_data(path)
         data["defects"] = [d.to_dict() for d in report.defects]
+        data["freezes"] = [d.to_dict() for d in report.freezes]
         data["integrity"] = report.message
         data["done"] = True
         data["defect_done"] = True
@@ -5998,6 +6022,8 @@ class MainWindow(QMainWindow):
             self._rescan_failures.add("defects")
         self._rescan_stats[1] += len(report.defects)
         self.log("info", f"{os.path.basename(path)}：{report.message}")
+        for freeze in report.freezes[:20]:
+            self.log("warn", describe_defect(freeze, report.fps))
         if path == self.cur_path and self._scan_visible():
             self._apply_defects(path, report)
         elif self._scan_visible():
@@ -6288,8 +6314,12 @@ class MainWindow(QMainWindow):
         info = (self.cache.get(path) or {}).get("info") or self.cur_info
         self.lbl_defects.setText("码流 0%")
         # 帧率未知时传 0，免得拿 25 去比 30 得出「探测值 25.00fps」这种误导提示
-        task = _DefectTask(path, info.duration if info else 0.0,
-                           info.fps_float if info else 0.0)
+        task = _DefectTask(
+            path, info.duration if info else 0.0,
+            info.fps_float if info else 0.0,
+            deep=bool(getattr(self, "ck_deep_scan", None)
+                      and self.ck_deep_scan.isChecked()),
+            freeze_min=float(self.settings.freeze_min_duration or 0.5))
         task.signals.done.connect(self._on_defect_done)
         task.signals.error.connect(self._on_defect_error)
         task.signals.progress.connect(self._on_defect_progress)
@@ -6341,8 +6371,10 @@ class MainWindow(QMainWindow):
         """丢帧事件画到时间轴 + 一行摘要 + 明细写日志（同一处只记一次）。"""
         data = self._track_data.setdefault(path, {})
         data["defects"] = [d.to_dict() for d in report.defects]
+        data["freezes"] = [d.to_dict() for d in report.freezes]
         data["done"] = True
-        self.timeline.set_defects([d.to_dict() for d in report.defects])
+        self.timeline.set_defects(
+            [d.to_dict() for d in (*report.defects, *report.freezes)])
         self._sync_tracks()
 
         if report.frames <= 0:
@@ -6351,17 +6383,28 @@ class MainWindow(QMainWindow):
             return
 
         if not report.defects:
-            self.lbl_defects.setText("码流 100%")
-            self.lbl_defects.setToolTip(report.message)
+            if report.freezes:
+                self.lbl_defects.setText(f"码流 100% · 卡顿 {len(report.freezes)}")
+                self.lbl_defects.setToolTip(report.message)
+                self.log("warn", f"码流检测：{report.message}"
+                                 f"（{_elapsed_text(report.elapsed)}）")
+            else:
+                self.lbl_defects.setText("码流 100%")
+                self.lbl_defects.setToolTip(report.message)
             key = (path, 0.0, 0)
             if key not in self._logged_defects:
                 self._logged_defects.add(key)
-                self.log("ok", f"码流检测：{report.message}"
-                               f"（{_elapsed_text(report.elapsed)}）")
+                self.log("ok" if not report.freezes else "warn",
+                         f"码流检测：{report.message}"
+                         f"（{_elapsed_text(report.elapsed)}）")
+            for freeze in report.freezes[:20]:
+                self.log("warn", describe_defect(freeze, report.fps))
             return
 
         worst = max(report.defects, key=lambda d: d.missing)
-        self.lbl_defects.setText(f"码流 100% · {len(report.defects)} 处")
+        self.lbl_defects.setText(
+            f"码流 100% · {len(report.defects)} 处"
+            + (f" · 卡顿 {len(report.freezes)}" if report.freezes else ""))
         self.lbl_defects.setToolTip(
             self._defect_head(len(report.defects), worst, report))
         self.log("warn", f"码流检测：{report.message}"
@@ -6380,6 +6423,8 @@ class MainWindow(QMainWindow):
         if len(report.defects) > shown:
             self.log("warn", f"　└ 其余 {len(report.defects) - shown} 处略"
                              f"（都已在时间轴上标出）")
+        for freeze in report.freezes[:20]:
+            self.log("warn", describe_defect(freeze, report.fps))
         if report.truncated:
             self.log("warn", f"　└ 异常点过多，只保留了最严重的 {len(report.defects)} 处")
 

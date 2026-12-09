@@ -67,7 +67,7 @@ class DenseExtractionTest(unittest.TestCase):
                     f.write(b"dense")
                 files.append(path)
 
-            def make_ref(_source, _sec, path, *_args):
+            def make_ref(_source, _sec, path, *_args, **_kwargs):
                 with open(path, "wb") as f:
                     f.write(b"ref")
                 return True, ""

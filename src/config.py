@@ -60,6 +60,8 @@ class Settings:
     base_wallclock: str = ""              # 视频 0 点对应的墙钟时间，可空
     verify_after: bool = True
     parallel_scan: bool = False           # 输出/合并运行时是否允许同时扫描
+    detect_freezes: bool = False          # 深度扫描：检测画面冻结/卡顿
+    freeze_min_duration: float = 0.5      # 冻结最短持续秒数
     switch_clear_tasks: bool = False      # 切换套时清空目标套任务与缓存
     keep_pts: bool = False                # 段文件保留画面时间轴（start_time=当天秒）；
                                           # 默认关闭：时间轴从 0 开始，播放器兼容性最好
