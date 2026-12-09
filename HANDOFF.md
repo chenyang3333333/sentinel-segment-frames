@@ -7,7 +7,7 @@
 - 密集抽帧改为四路都从原视频按绝对时间取帧；普通抽帧原本就用原视频，失败兜底仍可能用段文件。
 - 相关回归通过；两个 EXE `--selftest` 为 1.8.7、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.7b/verified.txt`。
 - 1.8.6 最终产物备份在 `build/local-release-1.8.7\previous-dist-1.8.6`。
-- 1.8.7 源码与发行包同步状态待本次 GitHub 推送后补记。
+- 1.8.7 源码已提交并推送 GitHub `main`（`db74977`）；Release `v1.8.7` 已发布，附件 `SentinelSegmentFrames-1.8.7.exe`（213406051 字节，SHA256 `39318ec5c2182359321d14d03e6648a489a938299e13ecdf173114f7464fe76c`）。
 
 ## 2026-12-09 1.8.6 四路末帧 OSD 偏移统一
 
