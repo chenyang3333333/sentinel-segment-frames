@@ -1,7 +1,8 @@
-"""轨道切换改成双击：单点不换片，双击只切预览。
+"""轨道切换改成双击：单点不换片，双击与数字键一样联动主镜头。
 
 背景：四条轨道上下只隔 7px，以前随便点一下就换播放器，标注途中手一抖就把正在看的
-那一路换掉了。现在单点只给一句提示，双击才切预览；已有任务的主镜头和横轴保持不变。
+那一路换掉了。现在单点只给一句提示，双击才切预览并同步主镜头；已有任务保存的
+主镜头不改写。
 """
 from __future__ import annotations
 
@@ -97,7 +98,7 @@ class TrackSwitchTest(unittest.TestCase):
 
 
 class MasterFollowTest(unittest.TestCase):
-    """双击切轨只切预览，已有任务继续使用自己的主镜头。"""
+    """双击切轨和数字键一样更新主镜头下拉，已有任务不改写。"""
 
     @classmethod
     def setUpClass(cls):
@@ -138,8 +139,8 @@ class MasterFollowTest(unittest.TestCase):
         self.assertTrue(self.w._same_group(files[0], files[1]))
         self.assertEqual(len(self.w._sibling_tracks(files[0])), 4)
 
-    def test_track_activated_switches_preview_only(self):
-        """双击轨道只切预览，已有任务的主镜头和横轴不变。"""
+    def test_track_activated_switches_preview_and_master(self):
+        """双击轨道同时切预览与主镜头下拉。"""
         self.w.files = [self.left, self.right]
         self.w.table.blockSignals(True)
         self.w.table.setRowCount(2)
@@ -153,10 +154,10 @@ class MasterFollowTest(unittest.TestCase):
 
         self.w._on_track_clicked(self.right)
         self.assertEqual(self.w.table.currentRow(), 1)
-        self.assertEqual(self.w.cmb_master.currentData(), self.left)
+        self.assertEqual(self.w.cmb_master.currentData(), self.right)
 
-    def test_track_activated_keeps_selected_job_master(self):
-        """切预览不修改已有任务的主镜头，任务选区留在原轨道。"""
+    def test_track_activated_keeps_selected_job_saved_master(self):
+        """切换下拉不偷偷改写已有任务已保存的主镜头。"""
         self.w._jobs = [{
             "ranges": "00:00:10-00:00:20", "master": self.left,
             "no": 1, "name": "测试任务", "label": "", "count": 1,
@@ -176,6 +177,36 @@ class MasterFollowTest(unittest.TestCase):
         self.w._on_track_clicked(self.right)
         self.assertEqual(self.w._jobs[0]["master"], self.left)
         self.assertEqual(self.w.tbl_jobs.item(0, 3).text(), "左")
+        self.assertEqual(self.w.cmb_master.currentData(), self.right)
+
+    def test_input_item_click_updates_master_like_digit_key(self):
+        self.w.table.blockSignals(True)
+        self.w.table.setRowCount(2)
+        self.w.rows = {self.left: 0, self.right: 1}
+        for i, path in enumerate((self.left, self.right)):
+            item = QTableWidgetItem(path)
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            self.w.table.setItem(i, 0, item)
+        self.w.table.blockSignals(False)
+        self.w.cmb_master.setCurrentIndex(self.w.cmb_master.findData(self.left))
+
+        self.w._on_input_item_clicked(self.w.table.item(1, 0))
+        self.assertEqual(self.w.cmb_master.currentData(), self.right)
+
+    def test_anomaly_preview_keeps_master_unchanged(self):
+        self.w.files = [self.left, self.right]
+        self.w.rows = {self.left: 0, self.right: 1}
+        self.w.table.setRowCount(2)
+        for i, path in enumerate((self.left, self.right)):
+            item = QTableWidgetItem(path)
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            self.w.table.setItem(i, 0, item)
+        self.w.cur_path = self.left
+        self.w.cmb_master.setCurrentIndex(self.w.cmb_master.findData(self.left))
+        with mock.patch.object(self.w.timeline, "set_playhead"), \
+                mock.patch.object(self.w, "seek_preview"), \
+                mock.patch.object(self.w, "_sync_marks"):
+            self.w._preview_anomaly(self.right, 10.0)
         self.assertEqual(self.w.cmb_master.currentData(), self.left)
 
     def test_new_job_uses_master_combo_or_preview_when_automatic(self):

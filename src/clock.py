@@ -359,7 +359,11 @@ def _engine_bundle():
     if (bundle is not None
             and getattr(_engine_local, "generation", -1) == _engine_generation):
         return bundle
-    slot = nullcontext() if threading.current_thread() is threading.main_thread() else GATE.slot()
+    kind = ("prefetch"
+            if threading.current_thread().name.startswith("sentinel-next-master-prefetch")
+            else "heavy")
+    slot = (nullcontext() if threading.current_thread() is threading.main_thread()
+            else GATE.slot(kind))
     with slot, _ocr_lock:
         try:
             from rapidocr_onnxruntime import RapidOCR
@@ -558,7 +562,11 @@ class _Ocr:
     # ---- 对外 ----
     def read_scored(self, png: bytes) -> "tuple[_dt.datetime | None, float | None]":
         # 识别在媒体子进程之外执行，与它们使用相同的后台槽位。
-        slot = nullcontext() if threading.current_thread() is threading.main_thread() else GATE.slot()
+        kind = ("prefetch"
+                if threading.current_thread().name.startswith("sentinel-next-master-prefetch")
+                else "heavy")
+        slot = (nullcontext() if threading.current_thread() is threading.main_thread()
+                else GATE.slot(kind))
         with slot:
             return self._read_scored(png)
 

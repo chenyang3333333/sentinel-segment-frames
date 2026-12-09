@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import QApplication                       # noqa: E402
 from src.config import Settings                                 # noqa: E402
 from src.manifest import SegmentRow                             # noqa: E402
 from src.planner import PlanStats, Segment                      # noqa: E402
+from src.phase_policy import detect_phase_profile                # noqa: E402
 from src.proc_guard import GATE, encode_threads, limit, set_limit      # noqa: E402
 from src.worker import JobWorker, OsdUnreadableError             # noqa: E402
 
@@ -65,6 +66,9 @@ class PipelineTest(unittest.TestCase):
             f.write(b"video")
         self.w = JobWorker([self.source], self.settings, self.tmp,
                            task="both", batch_dir=self.tmp)
+        self.w._phase_profile = detect_phase_profile(
+            encoder="cpu", io_bound=False, source_paths=[self.source],
+            output_paths=[self.tmp])
         self.w._task_name = "靠近"
         self.w._cam_name = "靠近_左"
         self.logs: list[str] = []
@@ -141,16 +145,26 @@ class PipelineTest(unittest.TestCase):
             result = self.w._process_camera_files(
                 order, job_dir=self.tmp, ranges_text="", master=paths[0],
                 lens_master=paths[0], cpu=12, base_limit=4, total=4,
-                done_start=0)
+                done_start=0,
+                on_followers_started=lambda: events.append(("prefetch", "")))
 
         self.assertEqual(result["ok"], 4)
         self.assertEqual(result["fail"], 0)
         self.assertEqual(result["done"], 4)
         self.assertEqual(peak, 3)
-        self.assertEqual(hints, [4, 4, 4, 4])
+        profile = self.w._phase_profile
+        self.assertEqual(
+            hints,
+            [profile.main_encoder_threads]
+            + [profile.follower_encoder_threads] * 3)
+        self.assertGreater(profile.main_encoder_threads,
+                           profile.follower_encoder_threads)
         master_end = events.index(("end", paths[0]))
         follower_starts = [events.index(("start", path)) for path in paths[1:]]
         self.assertTrue(all(index > master_end for index in follower_starts))
+        prefetch_index = events.index(("prefetch", ""))
+        self.assertGreater(prefetch_index, master_end)
+        self.assertLess(prefetch_index, min(follower_starts))
 
     def test_worker_announces_each_task_row(self):
         """任务分别报告失败、完成和停止，后续未启动的任务不发结果。"""
@@ -263,12 +277,13 @@ class PipelineTest(unittest.TestCase):
 
         self.assertEqual(done, list(range(1, n + 1)), "流水线没能把所有段跑完")
 
-    def test_encoded_pipeline_uses_four_workers_without_disk_recheck(self):
+    def test_encoded_pipeline_uses_phase_workers_without_disk_recheck(self):
         self.w._low_spec = False
         self.w._cpu_count = 12
         self.w._base_limit = 4
         self.addCleanup(set_limit, limit())
-        for expected_workers in (4,):
+        expected_workers = self.w._phase_profile.segment_workers
+        for expected_workers in (expected_workers,):
             with self.subTest(expected_workers=expected_workers):
                 set_limit(4)
                 segs = [_seg(i) for i in range(1, 9)]
@@ -301,7 +316,10 @@ class PipelineTest(unittest.TestCase):
                         self.tmp, "encode", self.tmp, self.tmp, self.tmp, self.tmp, True)
                 executor.assert_called_once_with(max_workers=expected_workers)
                 self.assertEqual(consumed, list(range(1, 9)))
-                self.assertEqual(set(budgets), {(4, 3)})
+                self.assertEqual(
+                    set(budgets),
+                    {(self.w._phase_profile.segment_workers,
+                      self.w._phase_profile.follower_encoder_threads)})
 
     def test_duplicate_segment_target_is_rejected_before_overwriting(self):
         self.settings.segment_mode = "ranges"

@@ -83,14 +83,40 @@ def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None
     clips: list[JoinClip] = []
     total = max(1, len(paths))
     infos: list[MediaInfo] = []
-    for i, path in enumerate(paths, 1):
+    probe_workers = max(1, min(int(max_workers), len(paths)))
+    if probe_workers <= 1:
+        for i, path in enumerate(paths, 1):
+            if on_progress:
+                on_progress(f"读取视频信息 {i}/{total}：{os.path.basename(path)}")
+            try:
+                info = probe(path)
+            except Exception as exc:
+                raise RuntimeError(f"{_clip_label(path, i, total)} 探测失败：{exc}") from exc
+            infos.append(info)
+    else:
         if on_progress:
-            on_progress(f"读取视频信息 {i}/{total}：{os.path.basename(path)}")
-        try:
-            info = probe(path)
-        except Exception as exc:
-            raise RuntimeError(f"{_clip_label(path, i, total)} 探测失败：{exc}") from exc
-        infos.append(info)
+            on_progress(f"并行读取视频信息：{len(paths)} 段，{probe_workers} 路")
+        by_path: dict[str, MediaInfo] = {}
+
+        def _probe_one(path: str) -> tuple[str, MediaInfo]:
+            return path, probe(path)
+
+        with ThreadPoolExecutor(max_workers=probe_workers) as pool:
+            futures = {pool.submit(_probe_one, path): (index, path)
+                       for index, path in enumerate(paths, 1)}
+            done = 0
+            for future in as_completed(futures):
+                index, path = futures[future]
+                try:
+                    resolved, info = future.result()
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"{_clip_label(path, index, total)} 探测失败：{exc}") from exc
+                by_path[resolved] = info
+                done += 1
+                if on_progress:
+                    on_progress(f"读取视频信息 {done}/{total}：{os.path.basename(resolved)}")
+        infos = [by_path[path] for path in paths]
     if file_order:
         clips = [JoinClip(info.path, info, 0.0, 0.0, duration=info.duration) for info in infos]
         base = infos[0]
@@ -292,7 +318,9 @@ def build_streamcopy_join_cmd(plan: JoinPlan, list_path: str,
         args += ["-map", "0:a:0?", "-c:a", "copy"]
     else:
         args += ["-an"]
-    return [*args, "-c:v", "copy", "-movflags", "+faststart", out_path]
+    # 本地交付不需要把 moov 再搬到文件头：faststart 会在大文件完成后额外读写
+    # 一整遍，纯复制合并的耗时会接近翻倍。
+    return [*args, "-c:v", "copy", out_path]
 
 
 def _same_video_params(plan: JoinPlan) -> bool:

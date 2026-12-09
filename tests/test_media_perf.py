@@ -205,8 +205,8 @@ class EndpointFastPathTest(unittest.TestCase):
             self.assertEqual(same.result(timeout=1), 100.25)
         self.assertEqual(probe.call_count, 2)
 
-    def test_batch_endpoint_warmup_groups_start_and_end_per_source(self):
-        worker = JobWorker(["source.mp4"], Settings(), r"C:\out")
+    def test_batch_endpoint_warmup_prepares_only_first_master(self):
+        worker = JobWorker(["master.mp4", "left.mp4"], Settings(), r"C:\out")
         info = SimpleNamespace(duration=600.0, fps_float=25.0)
         anchor = SimpleNamespace(ok=True)
         worker._source_media = mock.Mock(return_value=(info, [], {}, {}))
@@ -218,11 +218,39 @@ class EndpointFastPathTest(unittest.TestCase):
                 return_value=([(10.0, 20.0)], [], 1_700_000_000.0,
                               [(100.0, 110.0)])):
             worker._warm_batch_endpoints([
-                {"ranges": "00:01:40-00:01:50"},
-                {"ranges": "00:01:40-00:01:50"},
+                {"ranges": "00:01:40-00:01:50", "master": "master.mp4"},
+                {"ranges": "00:01:40-00:01:50", "master": "left.mp4"},
             ])
             worker._join_endpoint_warm()
         self.assertEqual(worker._find_cached_endpoint.call_count, 2)
+        self.assertEqual(
+            [call.args[0] for call in worker._source_media.call_args_list],
+            ["master.mp4"])
+
+    def test_next_master_is_prefetched_while_followers_run(self):
+        worker = JobWorker(["master.mp4"], Settings(), r"C:\out")
+        info = SimpleNamespace(duration=600.0, fps_float=25.0)
+        anchor = SimpleNamespace(ok=True)
+        worker._source_media = mock.Mock(return_value=(info, [], {}, {}))
+        worker._clock_for = mock.Mock(return_value=(anchor, False))
+        worker._probe_for = mock.Mock(return_value=object())
+        worker._find_cached_endpoint = mock.Mock(return_value=10.0)
+        jobs = [
+            {"ranges": "00:01:40-00:01:50", "master": "master.mp4"},
+            {"ranges": "00:02:00-00:02:10", "master": "master.mp4"},
+        ]
+
+        def mapped(pairs, *_args, **_kwargs):
+            begin, end = pairs[0]
+            return [(begin, end)], [], 1_700_000_000.0, [(begin, end)]
+
+        with mock.patch("src.worker.clock_ranges_to_pts", side_effect=mapped):
+            worker._warm_batch_endpoints(jobs)
+            self.assertEqual(worker._find_cached_endpoint.call_count, 2)
+            worker._start_next_master_prefetch(jobs[1])
+            worker._join_endpoint_warm()
+        self.assertEqual(worker._find_cached_endpoint.call_count, 4)
+        self.assertIs(worker._warm_next_job, jobs[1])
 
     def test_guess_on_first_frame_of_target_second_returns_after_two_probes(self):
         calls = []

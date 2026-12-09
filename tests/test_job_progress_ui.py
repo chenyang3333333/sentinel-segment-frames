@@ -71,6 +71,12 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertEqual(
             self.w.tbl_jobs.cellWidget(0, 6).text(), "开始")
 
+    def test_input_queue_shows_exactly_four_video_rows(self):
+        table = self.w.table
+        row_height = table.verticalHeader().defaultSectionSize()
+        self.assertGreaterEqual(table.viewport().height(), row_height * 4)
+        self.assertLess(table.viewport().height(), row_height * 5)
+
     def test_merge_task_table_has_batch_total_progress(self):
         w = self.w
         w._merge_tasks = [
@@ -83,6 +89,57 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertEqual(w.tbl_merge_tasks.horizontalHeaderItem(4).text(), "总进度")
         self.assertEqual(w.tbl_merge_tasks.item(0, 4).text(), "100%")
         self.assertEqual(w.tbl_merge_tasks.item(1, 4).text(), "75%")
+
+    def test_merge_queue_fills_phase_profile_worker_slots(self):
+        w = self.w
+        w._phase_profile = mock.Mock(merge_workers=3)
+        w._active_phase = "merge"
+        w._merge_queue = ["前", "左", "右", "后"]
+        started = []
+
+        def start(folder):
+            started.append(folder)
+            w._merge_active[folder] = object()
+            return True
+
+        with mock.patch.object(w, "_start_merge_folder", side_effect=start):
+            w._run_next_merge()
+        self.assertEqual(started, ["前", "左", "右"])
+        self.assertEqual(w._merge_queue, ["后"])
+
+    def test_returning_to_background_set_reloads_completed_outputs(self):
+        w = self.w
+        w._task_progress_active = False
+        w.files = ["cam1.mp4"]
+        w._processing_files = list(w.files)
+        w._jobs = [
+            {"no": 1, "name": "已完成", "ranges": "00:00:00-00:00:10",
+             "master": "cam1.mp4", "count": 1},
+            {"no": 2, "name": "正在写", "ranges": "00:00:10-00:00:20",
+             "master": "cam1.mp4", "count": 1},
+        ]
+        w._jobs_running_in_other_set = list(w._jobs)
+        w._current_task_index = 1
+        completed = mock.Mock()
+        completed.result = "completed"
+        completed.locations = [("root", "完成记录")]
+        completed.issues = []
+        calls = []
+
+        def saved(row, _root):
+            calls.append(row)
+            return completed, ("root", "已完成", "0123456789abcdef")
+
+        with mock.patch.object(w, "_read_saved_job_result", side_effect=saved), \
+                mock.patch.object(w, "_current_segment_output", return_value="root"):
+            w._reload_job_results(preserve_progress=True)
+
+        # 本用例只借用占位对象触发“后台运行”分支；关闭窗口前必须恢复，
+        # 否则 closeEvent 会把普通 object 当成 QThread 调用并导致进程退出。
+        w.worker = None
+        self.assertEqual(calls, [0])
+        self.assertEqual(w._task_results[0], "completed")
+        self.assertNotIn(1, w._task_results)
 
     def test_job_row_click_seeks_without_editing_marks_or_starting(self):
         w = self.w

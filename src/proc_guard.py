@@ -40,7 +40,7 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
 GPU_SESSIONS = _env_int("SENTINEL_GPU_SESSIONS", 2, 1, 4)
 # 排队优先级：数字越小越优先；低优先级等久了会逐级提升，避免饿死。
 KIND_PRIORITY = {"encode": 1, "extract": 1, "gpu": 1, "heavy": 1,
-                 "scan": 2, "probe": 3}
+                 "scan": 2, "prefetch": 3, "probe": 4}
 PRIORITY_FOREGROUND = 0
 PRIORITY_AGING_SECONDS = 30.0
 
@@ -90,6 +90,7 @@ class _Gate:
         self._job_limit: int | None = None       # 当前批次的作业额度，只压重任务
         self._policy_limit: int | None = None
         self._gpu_sessions = GPU_SESSIONS         # 硬件编码并发；按设备在运行时调整
+        self._probe_cap = self.PROBE_CAP
         self.peak = 0                            # 观测用：跑到过的最大并发（含前台）
 
     def set_limit(self, n: int) -> None:
@@ -129,6 +130,14 @@ class _Gate:
         with self._condition:
             if value != self._gpu_sessions:
                 self._gpu_sessions = value
+                self._dispatch_locked()
+
+    def set_probe_cap(self, n: int) -> None:
+        """轻量探测并发；合并前可临时放宽，编码阶段恢复保守值。"""
+        value = max(1, min(16, int(n)))
+        with self._condition:
+            if value != self._probe_cap:
+                self._probe_cap = value
                 self._dispatch_locked()
 
     @property
@@ -173,7 +182,7 @@ class _Gate:
 
     def _kind_cap(self, kind: str, cap: int) -> int:
         if kind == "probe":
-            return min(self.PROBE_CAP, cap)
+            return min(self._probe_cap, cap)
         # 扫描是主业务，允许用满后台额度；它仍按“轻任务”优先级排队，
         # 重编码排队时会让出 1 个槽，但不再固定只给一半（8 核上会退化成 1 路）。
         return cap
@@ -748,7 +757,8 @@ def compute_slots(*, cores: int | None = None, encoder: str = "cpu",
 
 def set_resource_policy(*, preview: bool, constrained: bool, cpu: int | None = None,
                         reserve: bool | None = None, encoder: str = "cpu",
-                        gpu_sessions: int = 0, io_bound: bool = False) -> None:
+                        gpu_sessions: int = 0, io_bound: bool = False,
+                        slots: int | None = None) -> None:
     """空闲给系统留 20%，预览/交互时留 30%，后台并发按编码方式分配。
 
     reserve 只在真正需要前台媒体槽位时（拖动/逐帧/探测）为 True；
@@ -757,9 +767,11 @@ def set_resource_policy(*, preview: bool, constrained: bool, cpu: int | None = N
     """
     cpu = cpu or os.cpu_count() or 4
     percent = 70 if preview else 80
-    slots = 1 if constrained else compute_slots(
-        cores=cpu, encoder=encoder, gpu_sessions=gpu_sessions, io_bound=io_bound)
-    GATE.set_policy_limit(slots)
+    target = 1 if constrained else (
+        max(1, int(slots)) if slots is not None else compute_slots(
+            cores=cpu, encoder=encoder, gpu_sessions=gpu_sessions,
+            io_bound=io_bound))
+    GATE.set_policy_limit(target)
     GATE.set_foreground_reserve(preview if reserve is None else reserve)
     _CPU_BUDGET.set_percent(percent)
 

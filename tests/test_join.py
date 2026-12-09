@@ -246,7 +246,7 @@ class JoinPlanTest(unittest.TestCase):
         cmd = build_streamcopy_join_cmd(plan, "list.ffconcat", "out.mp4")
         self.assertIn("copy", cmd)
         self.assertIn("concat", cmd)
-        self.assertIn("+faststart", cmd)
+        self.assertNotIn("+faststart", cmd)
 
     def test_refuses_when_video_parameters_differ(self):
         plan = self._plan([

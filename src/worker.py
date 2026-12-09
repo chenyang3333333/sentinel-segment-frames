@@ -34,11 +34,12 @@ from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_META, DIR_PENDING, DIR_RECORD,
                        task_identity, task_segment_name, task_storage_name,
                        update_frames, update_row_from_file, write_manifest)
 from .paths import logs_dir  # noqa: F401  (保留给日志路径扩展)
+from .phase_policy import detect_phase_profile
 from .pending import descriptor_base, frame_retry_records, mark_frame_fixed, read_descriptor, resolve_in_place
 from .planner import (PlanStats, Segment, parse_ranges, plan, plan_ranges,
                       resolve_targets)
 from .preflight import PreflightError, check_writable, free_gb
-from .proc_guard import (GATE, STALLS, compute_slots, encode_threads, kill_all,
+from .proc_guard import (GATE, STALLS, kill_all,
                          live_pids, resolve_low_spec,
                          available_memory_gb as _available_memory_gb,
                          set_encode_thread_cap)
@@ -286,6 +287,13 @@ class JobWorker(QThread):
         self._warm_stop = threading.Event()
         self._warm_thread: threading.Thread | None = None
         self._warm_seen: set[tuple[str, float]] = set()
+        self._warm_next_job: dict | None = None
+        self._phase_profile = detect_phase_profile(
+            encoder=self.settings.hardware_encoder or "cpu",
+            gpu_sessions=self.settings.gpu_sessions or 0,
+            io_bound=self.settings.precision_mode == "copy",
+            source_paths=self.files,
+            output_paths=[self.batch_dir or self.output_root])
         self.current_proc = None
         self._dynamic_load_level = 0
         self._dynamic_load_changed_at = 0.0
@@ -543,21 +551,20 @@ class JobWorker(QThread):
             io_bound = self.settings.precision_mode == "copy"
             # 按编码方式算本批额度：CPU 编码看核数，硬件编码看 GPU 会话。
             encoder = self.settings.hardware_encoder or "cpu"
-            GATE.set_job_limit(compute_slots(
-                cores=cpu, encoder=encoder,
+            self._phase_profile = detect_phase_profile(
+                encoder="cpu" if encoder in ("", "auto") else encoder,
                 gpu_sessions=self.settings.gpu_sessions or 0,
-                io_bound=io_bound))
+                io_bound=io_bound, source_paths=self.files,
+                output_paths=[self.batch_dir or self.output_root],
+                logical_cores=cpu)
+            GATE.set_probe_cap(min(4, self._phase_profile.follower_workers))
+            GATE.set_job_limit(self._phase_profile.segment_workers)
             base_limit = GATE.heavy_capacity
             self._base_limit = base_limit
             self._cpu_count = cpu
             STALLS.take()                     # 清掉上轮的看门狗记录
             self.log_signal.emit(
-                "info", f"进程池 {GATE.heavy_capacity} 路并行（{cpu} 核，"
-                        f"{'无损搬运' if io_bound else '重编码'}"
-                        + (f"，x264 {encode_threads(cpu)} 线程"
-                           if not io_bound and encode_threads(cpu) else
-                           "，x264 自动线程")
-                        + "）")
+                "info", f"阶段策略：{self._phase_profile.summary()}")
             if self.task == "frames":
                 self._run_frames_only()
                 return
@@ -598,13 +605,19 @@ class JobWorker(QThread):
                 configured_gpu or (1 if encoder in ("h264_qsv", "h264_mf") else 2))
             if configured_gpu:
                 self.log_signal.emit("info", f"GPU 编码并发：手动 {configured_gpu} 路")
-            # 自动测速后按实际编码器重算本批额度：硬件按 GPU 会话，CPU 按核数。
-            GATE.set_job_limit(compute_slots(
-                cores=cpu, encoder=encoder,
-                gpu_sessions=GATE.gpu_sessions, io_bound=io_bound))
+            # 自动测速后按最终编码器重算分段阶段。
+            self._phase_profile = detect_phase_profile(
+                encoder=encoder, gpu_sessions=GATE.gpu_sessions,
+                io_bound=io_bound, source_paths=self.files,
+                output_paths=[self.batch_dir or self.output_root],
+                logical_cores=cpu)
+            GATE.set_probe_cap(min(4, self._phase_profile.follower_workers))
+            GATE.set_job_limit(self._phase_profile.segment_workers)
             base_limit = GATE.heavy_capacity
             self._base_limit = base_limit
-            self._warm_batch_endpoints(jobs)
+            self.log_signal.emit(
+                "info", f"分段阶段已切换：{self._phase_profile.summary()}")
+            self._prepare_first_master(jobs[0] if jobs else {})
             total = max(1, len(jobs) * len(self.files))
             done = 0
             run_id = time.strftime("%Y%m%d_%H%M%S")
@@ -682,7 +695,10 @@ class JobWorker(QThread):
                     order, job_dir=self._job_dir, ranges_text=ranges_text,
                     master=master, lens_master=lens_master,
                     cpu=cpu, base_limit=base_limit, total=total,
-                    done_start=done)
+                    done_start=done,
+                    on_followers_started=(
+                        lambda next_job=jobs[ji] if ji < len(jobs) else None:
+                        self._start_next_master_prefetch(next_job)))
                 done = file_result["done"]
                 ok_count += file_result["ok"]
                 fail_count += file_result["fail"]
@@ -965,30 +981,105 @@ class JobWorker(QThread):
         return True
 
     def _warm_batch_endpoints(self, jobs: list[dict]) -> None:
-        """先同步准备第一条任务，后续任务在当前任务编码时后台预取。"""
+        """兼容旧调用：只准备首条主镜头，不再把整批一次预取完。"""
         if self.cancelled or not jobs or not self.files:
             return
-        self.log_signal.emit("info", "端点预规划：首条同步准备，后续任务后台预取…")
+        self.log_signal.emit("info", "主镜头预规划：首条同步准备，后续任务滚动预取…")
         self.preplan_progress.emit(1, len(jobs), "端点预规划")
-        self._warm_one_job(jobs[0])
-        if len(jobs) <= 1 or self._low_spec or self.cancelled:
-            return
-        self._warm_thread = threading.Thread(
-            target=self._warm_remaining_jobs, args=(jobs,), daemon=True)
-        self._warm_thread.start()
+        self._prepare_first_master(jobs[0])
 
     def _warm_remaining_jobs(self, jobs: list[dict]) -> None:
-        started = time.monotonic()
-        done = 1
-        for job in jobs[1:]:
+        """兼容旧调用：按顺序准备各主镜头；正式流程只提前一条。"""
+        for job in jobs:
             if self.cancelled or self._warm_stop.is_set():
                 return
-            self._warm_one_job(job)
-            done += 1
-        if not self.cancelled and not self._warm_stop.is_set():
+            self._warm_master_job(job)
+
+    def _prepare_first_master(self, job: dict) -> int:
+        if not job:
+            return 0
+        started = time.monotonic()
+        requests = self._warm_master_job(job)
+        self.log_signal.emit(
+            "info", f"首条主镜头预规划完成：{requests} 个端点｜"
+                    f"{time.monotonic() - started:.1f}s")
+        return requests
+
+    def _start_next_master_prefetch(self, job: dict | None) -> None:
+        """三路跟随开始后，只预取下一条主镜头。"""
+        if not job or self.cancelled or self._warm_stop.is_set():
+            return
+        if self._phase_profile.prefetch_lookahead <= 0:
+            return
+        thread = self._warm_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._warm_next_job = job
+
+        def _run() -> None:
+            started = time.monotonic()
+            self.preplan_progress.emit(1, 1, "下一条主镜头预取")
+            self.log_signal.emit("info", "三路跟随已启动：后台预取下一条主镜头…")
+            requests = self._warm_master_job(job)
+            if self.cancelled or self._warm_stop.is_set():
+                return
             self.log_signal.emit(
-                "ok", f"后台端点预取完成：{done}/{len(jobs)} 条任务｜"
+                "ok", f"下一条主镜头已预取：{requests} 个端点｜"
                       f"{time.monotonic() - started:.1f}s")
+
+        self._warm_thread = threading.Thread(
+            target=_run, name="sentinel-next-master-prefetch", daemon=True)
+        self._warm_thread.start()
+
+    def _warm_master_job(self, job: dict) -> int:
+        """准备一条任务的主镜头；不遍历另外三路，避免和当前编码抢资源。"""
+        if marked_master_range(job):
+            return 0
+        master = str(job.get("master") or "")
+        if not master:
+            return 0
+        path = next((item for item in self.files
+                     if os.path.normcase(os.path.abspath(item))
+                     == os.path.normcase(os.path.abspath(master))), "")
+        if not path:
+            return 0
+        requests = 0
+        try:
+            info, _keys, _info_dict, _kstats = self._source_media(path)
+            anchor, _reused = self._clock_for(path, info, self.settings)
+            if not anchor.ok:
+                return 0
+            fps = info.fps_float or 25.0
+            probe = self._probe_for(path, info, fps)
+            if probe is None:
+                return 0
+            targets: dict[float, float] = {}
+            for begin, end in parse_clock_ranges(job.get("ranges") or ""):
+                got, _notes, day0, fixed_pairs = clock_ranges_to_pts(
+                    [(begin, end)], anchor, info.duration, fps)
+                if not got:
+                    continue
+                pair = (fixed_pairs or [(begin, end)])[0]
+                targets[round(day0 + float(pair[0]), 6)] = float(got[0][0])
+                targets[round(day0 + float(pair[1]), 6)] = float(got[0][1])
+            for target, guess in sorted(targets.items()):
+                if self.cancelled or self._warm_stop.is_set():
+                    return requests
+                key = (os.path.normcase(os.path.abspath(path)),
+                       round(float(target), 6))
+                if key in self._warm_seen:
+                    continue
+                self._find_cached_endpoint(
+                    path, target, guess, info.duration, fps, probe=probe)
+                self._warm_seen.add(key)
+                requests += 1
+        except CancelledError:
+            return requests
+        except Exception as exc:  # noqa: BLE001
+            self.log_signal.emit(
+                "warn", f"下一条主镜头预取失败，正式开始时重试："
+                        f"{os.path.basename(path)}｜{exc}")
+        return requests
 
     def _warm_one_job(self, job: dict) -> int:
         if marked_master_range(job):
@@ -1667,7 +1758,8 @@ class JobWorker(QThread):
     def _process_camera_files(self, order: list[tuple[int, str]], *, job_dir: str,
                               ranges_text: str, master: str, lens_master: str,
                               cpu: int, base_limit: int, total: int,
-                              done_start: int) -> dict:
+                              done_start: int,
+                              on_followers_started=None) -> dict:
         """主镜头先规划；其余对应镜头随后在总媒体额度内并行。"""
         state_lock = threading.Lock()
         state = {
@@ -1678,10 +1770,10 @@ class JobWorker(QThread):
             "master_failed": False,
         }
 
-        def run_one(row: int, path: str) -> bool:
+        def run_one(row: int, path: str, thread_budget: int) -> bool:
             if self.cancelled:
                 return False
-            self._thread_budget_hint = min(4, max(1, int(cpu)))
+            self._thread_budget_hint = max(1, min(32, int(thread_budget)))
             self._apply_dynamic_load(cpu, base_limit)
             with state_lock:
                 done_now = state["done"]
@@ -1727,11 +1819,12 @@ class JobWorker(QThread):
             for row, path in items:
                 if self.cancelled:
                     break
-                run_one(row, path)
+                run_one(row, path, self._phase_profile.main_encoder_threads)
             return state
 
         main_row, main_path = items[0]
-        main_ok = run_one(main_row, main_path)
+        main_ok = run_one(main_row, main_path,
+                          self._phase_profile.main_encoder_threads)
         if not main_ok and self._master is None:
             with state_lock:
                 state["master_failed"] = bool(
@@ -1741,13 +1834,21 @@ class JobWorker(QThread):
         followers = items[1:]
         if not followers or self.cancelled:
             return state
-        workers = max(1, min(3, len(followers), base_limit))
+        workers = max(1, min(
+            self._phase_profile.follower_workers, len(followers), base_limit))
         self.log_signal.emit(
             "info",
             f"主镜头规划完成，{len(followers)} 个对应镜头并行处理"
-            f"（总媒体额度 {base_limit} 路）")
+            f"（{workers} 路×{self._phase_profile.follower_encoder_threads} 线程，"
+            f"总媒体额度 {base_limit} 路）")
+        if callable(on_followers_started):
+            on_followers_started()
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(run_one, row, path) for row, path in followers]
+            futures = [
+                pool.submit(run_one, row, path,
+                            self._phase_profile.follower_encoder_threads)
+                for row, path in followers
+            ]
             for future in futures:
                 try:
                     future.result()
@@ -3048,7 +3149,17 @@ class JobWorker(QThread):
         # 卷吞吐配额已在 ffmpeg_bin 里申请；这里不再按 USB/盘型二次压成 1 路。
         disk_limit = self._base_limit
         current_limit = GATE.heavy_capacity
-        workers = max(1, min(s.concurrency, 4, disk_limit, current_limit))
+        configured_workers = (
+            self._phase_profile.segment_workers
+            if getattr(s, "performance_mode", "auto") == "auto"
+            else s.concurrency)
+        phase_cap = (
+            self._phase_profile.segment_workers
+            if getattr(s, "performance_mode", "auto") == "auto"
+            else 4)
+        workers = max(1, min(
+            configured_workers, phase_cap,
+            4, disk_limit, current_limit))
         if workers > 1:
             self.log_signal.emit(
                 "info", f"输入和输出均为快盘，允许 {workers} 个分段并行重编码")
@@ -3056,10 +3167,16 @@ class JobWorker(QThread):
             thread_budget = None
         else:
             hint = self._thread_budget_hint
-            thread_budget = (min(4, hint)
-                             if hint and len(pending) <= 1
-                             else max(1, self._cpu_count // workers))
-        pipeline_limit = min(disk_limit, workers + int(do_frames))
+            if hint and len(pending) <= 1:
+                thread_budget = min(
+                    self._phase_profile.main_encoder_threads, hint)
+            else:
+                thread_budget = max(
+                    2, min(self._phase_profile.follower_encoder_threads,
+                           self._cpu_count // max(1, workers)))
+        # 阶段档位是当前阶段允许同时运行的媒体进程总数；抽帧窗口可以预排，
+        # 但真正进入 ffmpeg 时也要服从同一个上限，不能再额外多开一路。
+        pipeline_limit = min(disk_limit, workers)
         window = workers + int(do_frames)
         pipeline_stop = threading.Event()
 

@@ -65,6 +65,7 @@ class MultiRangeWorkflowTest(unittest.TestCase):
             with patch("src.worker.read_clock", return_value=anchor), \
                     patch("src.worker.load_cached_clock", return_value=None), \
                     patch.object(worker, "_probe_for", return_value=None), \
+                    patch.object(worker, "_verify_output_rows", return_value=set()), \
                     patch("src.worker.find_pts_for_epoch", side_effect=landed), \
                     patch("src.worker.extract_segment", side_effect=extract):
                 worker.run()
@@ -75,7 +76,12 @@ class MultiRangeWorkflowTest(unittest.TestCase):
             self.assertEqual(set(descriptors),
                              {("前置左对应", 1), ("前置左对应", 2), ("前置右对应", 2)},
                              "\n".join(logs[-20:]))
-            good = sorted((root / "前").glob("*/*.mp4"))
+            all_files = sorted((root / "前").glob("*/*.mp4"))
+            # 新版采用原地待调整标记：未通过的段仍保留正式文件，便于原位修复，
+            # 不再把整段视频搬出正式目录。
+            self.assertEqual(len(all_files), 8)
+            good = [path for path in all_files
+                    if count_packets(str(path)) == 30]
             self.assertEqual(len(good), 5)
             self.assertTrue(all(count_packets(str(f)) == 30 for f in good))
             self.assertTrue((root / "前" / "前置右对应" / "动作_段0001.mp4").is_file())
