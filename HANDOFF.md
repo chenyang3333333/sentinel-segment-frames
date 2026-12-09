@@ -1,5 +1,14 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-09 1.8.6 四路末帧 OSD 偏移统一
+
+- `dist` 已替换为 1.8.6：单文件 213402361 字节，SHA256 `97bff0d1998054aea6902e66cb94f6cb338e815869d41352be6be8df497bb21d`；目录版 EXE 7026617 字节，SHA256 `1f97660d9ceba44e0497524ed5cf68ec1afd8471beee133c8b2ac88dc70d44fa`。
+- 主轨末帧为基准，其他三路 -1/0/+1 秒，但同段四路必须使用同一偏移。
+- 偏移不一致时该路 OSD 验收失败。
+- 相关回归通过；两个 EXE `--selftest` 为 1.8.6、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.6/verified.txt`。
+- 1.8.5 最终产物备份在 `build/local-release-1.8.6\previous-dist-1.8.5`。
+- 1.8.6 源码与发行包同步状态待本次 GitHub 推送后补记。
+
 ## 2026-12-09 1.8.5 修复检测完成误报“已取消”
 
 - `dist` 已替换为 1.8.5：单文件 213399338 字节，SHA256 `c0b5ef21dbd2f75393acd102cfc48958a04a377a0e9703addf1d1891ec6ee416`；目录版 EXE 7025827 字节，SHA256 `02d6edebb6648e58a89f5209805fab46b7dd57f8e7fc5501dc94aba987c9d1f2`。

@@ -72,6 +72,33 @@ class OutputOsdVerificationTest(unittest.TestCase):
         self.assertEqual(row.status, "failed")
         self.assertIn("OSD验收失败", row.error)
 
+    def test_non_master_end_offset_must_match_previous_route(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            video = os.path.join(folder, "segment.mp4")
+            with open(video, "wb") as f:
+                f.write(b"video")
+            row = SegmentRow(
+                plan_id="p", source_file="source.mp4", seg_index=1,
+                duration=10.0, frames=300, rel_path="segment.mp4",
+                status="done", clock_start="2026-11-09 17:00:00",
+                clock_end="2026-11-09 17:00:10")
+            worker = JobWorker([], Settings(), folder, batch_dir=folder)
+            self.addCleanup(worker.deleteLater)
+            worker._master = {"end_offsets": {1: 1}}
+            master = {1: {"actual_last": "2026-11-09 17:00:10", "duration": 10.0}}
+            with mock.patch("src.worker.verify_output_osd", return_value={
+                    "ok": True,
+                    "actual_start": "2026-11-09 17:00:00",
+                    "actual_last": "2026-11-09 17:00:09",
+                    "expected_start": "2026-11-09 17:00:00",
+                    "expected_last": "2026-11-09 17:00:09",
+                    "duration": 10.0,
+            }):
+                failed = worker._verify_output_rows(
+                    [row], folder, master_outputs=master, follow=True)
+        self.assertEqual(failed, {1})
+        self.assertIn("其他路已统一用 +1 秒", row.error)
+
     def test_low_spec_keeps_output_osd_verification(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             settings = Settings()

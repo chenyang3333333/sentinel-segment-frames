@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import ctypes
+import datetime as _dt
 import hashlib
 import json
 import os
@@ -2042,6 +2043,15 @@ class JobWorker(QThread):
             self.log_signal.emit("error", f"{os.path.basename(path)}：{msg}")
         return file_ok
 
+    @staticmethod
+    def _osd_offset_seconds(master_last: str, actual_last: str) -> int | None:
+        try:
+            master = _dt.datetime.strptime(master_last, "%Y-%m-%d %H:%M:%S")
+            actual = _dt.datetime.strptime(actual_last, "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return None
+        return int(round((actual - master).total_seconds()))
+
     def _verify_output_rows(self, rows: list[SegmentRow],
                             job_dir: str, *, master_outputs: dict | None = None,
                             follow: bool = False, meta_dir: str = "") -> set[int]:
@@ -2079,10 +2089,25 @@ class JobWorker(QThread):
                             rel_path=r.rel_path, duration=round(checked["duration"], 3),
                             packets=r.packets, verify_ok=1, error="")
                     self.log_signal.emit("info", f"段 {r.seg_index:04d} 已微调，成品为 {int(checked['duration'])} 秒")
+            offset_mismatch = None
+            if (checked["ok"] and reference and master_last
+                    and checked.get("actual_last") and self._master is not None):
+                offset = self._osd_offset_seconds(master_last, checked["actual_last"])
+                if offset is not None:
+                    offsets = self._master.setdefault("end_offsets", {})
+                    previous = offsets.get(r.seg_index)
+                    if previous is None:
+                        offsets[r.seg_index] = offset
+                    elif previous != offset:
+                        offset_mismatch = (previous, offset)
+                        checked["ok"] = False
             if not checked["ok"]:
                 last_rule = (f"主镜头末帧 {master_last}（允许差 1 秒）" if master_last else
                              f"期望 {checked['expected_last']} 或终点边界 "
                              f"{checked.get('boundary_last', r.clock_end)}")
+                if offset_mismatch is not None:
+                    last_rule += (f"；其他路已统一用 {offset_mismatch[0]:+d} 秒，"
+                                  f"本路为 {offset_mismatch[1]:+d} 秒")
                 r.error = (
                     f"OSD验收失败：实际首帧 {checked['actual_start'] or '不可读'}，"
                     f"期望 {checked['expected_start']}"
@@ -2098,6 +2123,8 @@ class JobWorker(QThread):
                     r.duration = round(checked["duration"], 3)
                 if master_outputs is not None and not follow:
                     master_outputs[r.seg_index] = {**checked, "photos": r.frames_extracted}
+                    if self._master is not None:
+                        self._master.setdefault("end_offsets", {})[r.seg_index] = 0
                 continue
             r.status = "failed"
             failed.add(r.seg_index)
