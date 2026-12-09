@@ -7,7 +7,7 @@
 - 偏移不一致时该路 OSD 验收失败。
 - 相关回归通过；两个 EXE `--selftest` 为 1.8.6、`selftest=OK`；已启动新版。记录见 `build/local-release-1.8.6/verified.txt`。
 - 1.8.5 最终产物备份在 `build/local-release-1.8.6\previous-dist-1.8.5`。
-- 1.8.6 源码与发行包同步状态待本次 GitHub 推送后补记。
+- 1.8.6 源码已提交并推送 GitHub `main`（`fb9f45f`）；Release `v1.8.6` 已发布，附件 `SentinelSegmentFrames-1.8.6.exe`（213402361 字节，SHA256 `97bff0d1998054aea6902e66cb94f6cb338e815869d41352be6be8df497bb21d`）。
 
 ## 2026-12-09 1.8.5 修复检测完成误报“已取消”
 
