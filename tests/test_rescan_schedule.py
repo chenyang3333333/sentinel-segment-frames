@@ -69,6 +69,7 @@ class RescanScheduleTest(unittest.TestCase):
         paths = _paths(8)
         self._queue_all(paths)
         self.assertEqual(len(self.launched), RESCAN_LIMIT)
+        self.assertEqual(self.win._clock_pool.maxThreadCount(), RESCAN_LIMIT)
         self.assertEqual(len(self.win._rescan_queue), 8 - RESCAN_LIMIT)
         self.assertEqual(self.win._rescan_total, 8)
 

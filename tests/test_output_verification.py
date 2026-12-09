@@ -72,32 +72,113 @@ class OutputOsdVerificationTest(unittest.TestCase):
         self.assertEqual(row.status, "failed")
         self.assertIn("OSD验收失败", row.error)
 
-    def test_non_master_end_offset_must_match_previous_route(self) -> None:
+    def _follow_rows(self, folder: str, worker, last_values: list[str]):
+        video = os.path.join(folder, "segment.mp4")
+        with open(video, "wb"):
+            pass
+        rows = [
+            SegmentRow(
+                plan_id="p", source_file="source.mp4", seg_index=1,
+                duration=10.0, frames=300, rel_path="segment.mp4",
+                status="done", clock_start="2026-11-09 17:00:00",
+                clock_end="2026-11-09 17:00:10")
+            for _ in last_values
+        ]
+        results = iter(last_values)
+
+        def fake_verify(*_args, **_kwargs):
+            return {
+                "ok": True,
+                "actual_start": "2026-11-09 17:00:00",
+                "actual_last": next(results),
+                "expected_start": "2026-11-09 17:00:00",
+                "expected_last": "2026-11-09 17:00:09",
+                "duration": 10.0,
+            }
+
+        master = {1: {"actual_last": "2026-11-09 17:00:10", "duration": 10.0}}
+        with mock.patch("src.worker.verify_output_osd", side_effect=fake_verify):
+            failed = worker._verify_output_rows(
+                rows, folder, master_outputs=master, follow=True)
+        return failed, rows
+
+    def test_three_routes_with_same_plus_one_offset_pass(self) -> None:
+        """三路统一 +1 秒属于容许差，不应再被判失败。"""
         with tempfile.TemporaryDirectory() as folder:
+            worker = JobWorker([], Settings(), folder, batch_dir=folder)
+            self.addCleanup(worker.deleteLater)
+            worker._master = {}
+            failed, rows = self._follow_rows(
+                folder, worker, ["2026-11-09 17:00:11"] * 3)
+        self.assertEqual(failed, set())
+        self.assertFalse(any(r.error for r in rows))
+        self.assertEqual(worker._master["end_offsets"][1], {1})
+
+    def test_zero_and_plus_one_combination_passes(self) -> None:
+        """+1、0、+1 这种"有的跟主轨一样、有的 +1"也算过。"""
+        with tempfile.TemporaryDirectory() as folder:
+            worker = JobWorker([], Settings(), folder, batch_dir=folder)
+            self.addCleanup(worker.deleteLater)
+            worker._master = {}
+            failed, rows = self._follow_rows(
+                folder, worker,
+                ["2026-11-09 17:00:11", "2026-11-09 17:00:10",
+                 "2026-11-09 17:00:11"])
+        self.assertEqual(failed, set())
+        self.assertFalse(any(r.error for r in rows))
+
+    def test_minus_one_combinations_pass(self) -> None:
+        """−1、−1、0 同样通过：允许只减不加，不强制三路一致。"""
+        with tempfile.TemporaryDirectory() as folder:
+            worker = JobWorker([], Settings(), folder, batch_dir=folder)
+            self.addCleanup(worker.deleteLater)
+            worker._master = {}
+            failed, rows = self._follow_rows(
+                folder, worker,
+                ["2026-11-09 17:00:09", "2026-11-09 17:00:09",
+                 "2026-11-09 17:00:10"])
+        self.assertEqual(failed, set())
+        self.assertFalse(any(r.error for r in rows))
+
+    def test_plus_one_and_minus_one_mixed_is_rejected(self) -> None:
+        """同一段不能有的 +1、有的 −1：后出现的那一路失败。"""
+        with tempfile.TemporaryDirectory() as folder:
+            worker = JobWorker([], Settings(), folder, batch_dir=folder)
+            self.addCleanup(worker.deleteLater)
+            worker._master = {}
+            failed, rows = self._follow_rows(
+                folder, worker, ["2026-11-09 17:00:11", "2026-11-09 17:00:09"])
+        self.assertEqual(failed, {1})
+        self.assertIn("本段已有 +1 秒，本路为 -1 秒", rows[1].error)
+
+    def test_master_does_not_register_zero_offset(self) -> None:
+        """主轨只提供基准末帧，不参与偏移登记，否则会顶死其他路的 ±1 秒。"""
+        with tempfile.TemporaryDirectory() as folder:
+            worker = JobWorker([], Settings(), folder, batch_dir=folder)
+            self.addCleanup(worker.deleteLater)
+            worker._master = {}
             video = os.path.join(folder, "segment.mp4")
-            with open(video, "wb") as f:
-                f.write(b"video")
+            with open(video, "wb"):
+                pass
             row = SegmentRow(
                 plan_id="p", source_file="source.mp4", seg_index=1,
                 duration=10.0, frames=300, rel_path="segment.mp4",
                 status="done", clock_start="2026-11-09 17:00:00",
                 clock_end="2026-11-09 17:00:10")
-            worker = JobWorker([], Settings(), folder, batch_dir=folder)
-            self.addCleanup(worker.deleteLater)
-            worker._master = {"end_offsets": {1: 1}}
-            master = {1: {"actual_last": "2026-11-09 17:00:10", "duration": 10.0}}
+            master = {}
             with mock.patch("src.worker.verify_output_osd", return_value={
                     "ok": True,
                     "actual_start": "2026-11-09 17:00:00",
-                    "actual_last": "2026-11-09 17:00:09",
+                    "actual_last": "2026-11-09 17:00:10",
                     "expected_start": "2026-11-09 17:00:00",
                     "expected_last": "2026-11-09 17:00:09",
                     "duration": 10.0,
             }):
                 failed = worker._verify_output_rows(
-                    [row], folder, master_outputs=master, follow=True)
-        self.assertEqual(failed, {1})
-        self.assertIn("其他路已统一用 +1 秒", row.error)
+                    [row], folder, master_outputs=master, follow=False)
+        self.assertEqual(failed, set())
+        self.assertEqual(worker._master.get("end_offsets", {}), {})
+        self.assertIn(1, master)
 
     def test_low_spec_keeps_output_osd_verification(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

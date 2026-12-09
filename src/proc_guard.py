@@ -404,12 +404,164 @@ def disk_kind(path: str) -> str:
     return kind
 
 
+_THROUGHPUT_CAP = ((180.0, 4), (70.0, 3), (30.0, 2))    # 顺序读 MB/s 下限 → 并发路数
+_THROUGHPUT_SAMPLE = 8 * 1024 * 1024                    # 每次最多读 8MB
+_THROUGHPUT_BUDGET = 1.0                                # 单个采样最多 1 秒
+_THROUGHPUT_CACHE_MAX = 800.0                           # 超过这个数多半命中系统缓存
+_SLOW_DISK_MBPS = 70.0                                  # 低于这个吞吐按慢盘处理
+_THROUGHPUT_CACHE: dict[str, float] = {}
+
+
+def _throughput_probe_file(path: str) -> str:
+    """找一个能代表该卷的真实文件来测读速：优先传入的文件。"""
+    try:
+        if os.path.isfile(path):
+            return path
+        folder = path if os.path.isdir(path) else os.path.dirname(path)
+        if not folder or not os.path.isdir(folder):
+            folder = _volume_root(path)
+        if not folder or not os.path.isdir(folder):
+            return ""
+        best, best_size = "", 0
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                size = entry.stat(follow_symlinks=False).st_size
+                if size > best_size:
+                    best, best_size = entry.path, size
+        return best if best_size >= (1 << 20) else ""
+    except OSError:
+        return ""
+
+
+def _win_unbuffered_mbps(path: str) -> float:
+    """Windows 下绕过系统缓存直接读盘，避免刚读过的文件测出上千 MB/s。"""
+    if os.name != "nt":
+        return 0.0
+    try:
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel32.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        seek_ex = kernel32.SetFilePointerEx
+        seek_ex.argtypes = [wintypes.HANDLE, ctypes.c_longlong,
+                            ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD]
+        seek_ex.restype = wintypes.BOOL
+        read_file = kernel32.ReadFile
+        read_file.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                              ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+        read_file.restype = wintypes.BOOL
+        close = kernel32.CloseHandle
+        size = os.path.getsize(path)
+        align = 4096
+        want = min(_THROUGHPUT_SAMPLE, size) & ~(align - 1)
+        if want < (1 << 20):
+            return 0.0
+        handle = create(path, 0x80000000, 0x1, None, 3,
+                        0x20000000 | 0x08000000, None)      # NO_BUFFERING | SEQUENTIAL
+        if not handle or handle == wintypes.HANDLE(-1).value:
+            return 0.0
+        try:
+            start = (size - want) & ~(align - 1)
+            if not seek_ex(handle, start, None, 0):
+                return 0.0
+            buffer = ctypes.create_string_buffer(want + align)
+            address = ctypes.addressof(buffer)
+            base = address + (align - address % align) % align
+            block = 1 << 20
+            read = wintypes.DWORD(0)
+            started = time.perf_counter()
+            deadline = started + _THROUGHPUT_BUDGET
+            total = 0
+            while total < want and time.perf_counter() < deadline:
+                each = min(block, want - total)
+                if not read_file(handle, ctypes.c_void_p(base), each,
+                                 ctypes.byref(read), None):
+                    break
+                if read.value <= 0:
+                    break
+                total += int(read.value)
+            elapsed = time.perf_counter() - started
+            if total <= 0 or elapsed <= 0:
+                return 0.0
+            return total / elapsed / (1024 * 1024)
+        finally:
+            close(handle)
+    except (OSError, AttributeError, ValueError):
+        return 0.0
+
+
+def _timed_read_mbps(path: str) -> float:
+    """顺序读一段算 MB/s；带时间预算，读不满也按实际读到量折算。"""
+    direct = _win_unbuffered_mbps(path)
+    if direct > 0:
+        return direct
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return 0.0
+    if size < (1 << 20):
+        return 0.0
+    want = min(_THROUGHPUT_SAMPLE, max(1 << 20, size - (1 << 20)))
+    chunk = 1 << 20
+    best = 0.0
+    for offset in (max(0, size - want - chunk), max(0, size // 2)):
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(offset)
+                started = time.perf_counter()
+                deadline = started + _THROUGHPUT_BUDGET
+                read_bytes = 0
+                while read_bytes < want and time.perf_counter() < deadline:
+                    data = handle.read(min(chunk, want - read_bytes))
+                    if not data:
+                        break
+                    read_bytes += len(data)
+                elapsed = time.perf_counter() - started
+        except OSError:
+            continue
+        if elapsed > 0.0 and read_bytes:
+            best = max(best, read_bytes / elapsed / (1024 * 1024))
+    return best
+
+
+def measure_volume_mbps(path: str) -> float:
+    """实测该卷的顺序读吞吐（MB/s），每个卷只测一次；测不出返回 0。"""
+    key = _volume_key(path)
+    if not key:
+        return 0.0
+    with _VOLUME_LOCK:
+        cached = _THROUGHPUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    sample = _throughput_probe_file(path)
+    mbps = _timed_read_mbps(sample) if sample else 0.0
+    with _VOLUME_LOCK:
+        _THROUGHPUT_CACHE[key] = mbps
+    return mbps
+
+
+def cap_for_mbps(mbps: float) -> int:
+    """按实测吞吐分路：≥180 → 4 路，≥70 → 3 路，≥30 → 2 路，其余 1 路。"""
+    if mbps <= 0:
+        return 0
+    for limit, cap in _THROUGHPUT_CAP:
+        if mbps >= limit:
+            return cap
+    return 1
+
+
 def volume_cap(path: str) -> int:
     """同一卷允许几个后台媒体进程同时读写。
 
-    按盘型分档：NVMe 4、SATA SSD 3、机械盘 1（素材和输出分在不同机械盘时
-    各占 1，合计自然到 2）、USB/移动盘 1、网络盘 2、无法识别 2。
-    前台预览不走这个配额。
+    先实测该卷的顺序读吞吐再分路（USB 3.0 硬盘常被盘型误判成 1 路）：
+    ≥180 MB/s → 4、≥70 → 3、≥30 → 2、更慢 → 1。
+    测不出或明显命中系统缓存时，退回按盘型分档（NVMe 4、SATA SSD 3、
+    机械盘/USB 1、网络盘 2、无法识别 2）。前台预览不走这个配额。
     """
     key = _volume_key(path)
     if not key:
@@ -418,7 +570,10 @@ def volume_cap(path: str) -> int:
         cached = _VOLUME_CAPS.get(key)
     if cached is not None:
         return cached
-    cap = _VOLUME_CAP_BY_KIND.get(disk_kind(path), 2)
+    mbps = measure_volume_mbps(path)
+    cap = 0 if mbps >= _THROUGHPUT_CACHE_MAX else cap_for_mbps(mbps)
+    if not cap:
+        cap = _VOLUME_CAP_BY_KIND.get(disk_kind(path), 2)
     with _VOLUME_LOCK:
         _VOLUME_CAPS[key] = cap
     return cap
@@ -570,20 +725,25 @@ _CPU_BUDGET = _WindowsCpuBudget()
 
 def compute_slots(*, cores: int | None = None, encoder: str = "cpu",
                   gpu_sessions: int = 0, io_bound: bool = False) -> int:
-    """按编码方式算并发上限。
+    """按互斥阶段计算媒体并发目标。
 
-    CPU 编码受核数限制（约每 3.5 核一路，最多 4 路）；硬件编码几乎不吃 CPU，
-    改按 GPU 会话算，8 核以上再允许 1 路 CPU 编码并行。
-    无损复制是纯 IO，交给按卷配额管，进程数按核数一半给。
+    合并、扫描、分段抽帧不会同时运行，每个阶段都可以独占机器预算。
+    8 核及以上直接给 4 路；CPU 编码时由每路编码线程再均分核数。
+    实际 GPU 会话不足时仍由 GATE 的 GPU 会话限制兜底。
     """
     cores = cores or os.cpu_count() or 4
-    if io_bound:
-        return max(2, min(6, cores // 2 or 2))
-    if encoder == "cpu":
-        return max(1, min(4, int(round(cores / 3.5))))
+    if cores >= 8:
+        target = 4
+    elif cores >= 6:
+        target = 3
+    elif cores >= 4:
+        target = 2
+    else:
+        target = 1
+    if io_bound or encoder == "cpu":
+        return target
     sessions = max(1, min(4, int(gpu_sessions or GPU_SESSIONS)))
-    extra = 1 if cores >= 8 else 0
-    return max(1, min(6, sessions + extra))
+    return max(1, min(target, sessions + (1 if cores >= 8 else 0)))
 
 
 def set_resource_policy(*, preview: bool, constrained: bool, cpu: int | None = None,
@@ -611,15 +771,9 @@ def attach_media_process(proc) -> None:
 
 
 def auto_limit(cpu: int | None = None, io_bound: bool = True) -> int:
-    """按机器定并发：无损切段是纯 IO，抽帧是 IO + 少量解码。
-
-    机械盘上开太多只会互相拖慢；给个 2~6 的区间，取核数的一半，
-    SSD/多核机器上往上取。
-    """
+    """兼容旧调用：按机器核数返回 1～4 路目标。"""
     cpu = cpu or (os.cpu_count() or 4)
-    if io_bound:
-        return max(2, min(6, cpu // 2 or 2))
-    return max(1, min(4, cpu // 2 or 1))
+    return compute_slots(cores=cpu, io_bound=io_bound)
 
 
 def encode_threads(cpu: int | None = None) -> int:
@@ -779,18 +933,8 @@ def _storage_bus_type(root: str) -> int | None:
     return bus
 
 
-def disk_is_slow(path: str, *, unknown_is_slow: bool = False) -> bool:
-    """识别慢盘；需要保守判断时，把未能识别的磁盘视作慢盘。"""
-    if os.name != "nt" or not path:
-        return unknown_is_slow
-    root = _drive_root(path)
-    if not root:
-        return unknown_is_slow
-    with _SYSTEM_INFO_LOCK:
-        if root in _DISK_SLOW_CACHE:
-            cached = _DISK_SLOW_CACHE[root]
-            return unknown_is_slow if cached is None else cached
-
+def _slow_by_disk_type(root: str) -> bool | None:
+    """按盘型和总线判慢盘；后面作为测不出吞吐时的回退。"""
     slow = None
     try:
         k32 = ctypes.windll.kernel32
@@ -853,6 +997,30 @@ def disk_is_slow(path: str, *, unknown_is_slow: bool = False) -> bool:
         bus = _storage_bus_type(root)
         if bus in (7, 12, 13):              # USB / SD / MMC，即便报告为固定盘
             slow = True
+    return slow
+
+
+def disk_is_slow(path: str, *, unknown_is_slow: bool = False) -> bool:
+    """识别慢盘：先看实测顺序读吞吐，测不出才退回盘型/总线判定。
+
+    USB 3.0 硬盘实测能跑 200MB/s 以上，不该按"USB = 慢盘"把线程和缓存压到低配。
+    实测低于 70MB/s 才视为慢盘；卷配额本身负责 1～4 路分档。
+    需要保守判断时，把未能识别的磁盘视作慢盘。
+    """
+    if os.name != "nt" or not path:
+        return unknown_is_slow
+    root = _drive_root(path)
+    if not root:
+        return unknown_is_slow
+    with _SYSTEM_INFO_LOCK:
+        if root in _DISK_SLOW_CACHE:
+            cached = _DISK_SLOW_CACHE[root]
+            return unknown_is_slow if cached is None else cached
+    mbps = measure_volume_mbps(path)
+    if 0 < mbps < _THROUGHPUT_CACHE_MAX:
+        slow = mbps < _SLOW_DISK_MBPS
+    else:
+        slow = _slow_by_disk_type(root)
     with _SYSTEM_INFO_LOCK:
         _DISK_SLOW_CACHE[root] = slow
     return unknown_is_slow if slow is None else slow

@@ -155,7 +155,7 @@ def media_process(cmd: list[str], *, foreground: bool = False,
 
     前台进程同样计入总预算并加入 CPU 作业对象；预览期间由闸门预留的槽位
     保证它不必排长队，而不是像旧逻辑那样在总额度之外额外加 1。
-    后台进程还要按卷拿 IO 配额：机械盘/网络盘同卷只放 1 个，SSD 放 2 个。
+    后台进程还要按卷实测吞吐拿 IO 配额，快盘自动分配到 4 路。
     """
     foreground = foreground or _PREVIEW_COMMANDS.get()
     if cancel is not None and cancel.is_set():

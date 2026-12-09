@@ -16,7 +16,7 @@ import threading
 import time
 from dataclasses import replace
 
-from .config import Settings, save_settings
+from .config import Settings, encoder_profile, save_settings
 from .ffmpeg_bin import run_ffmpeg
 from .planner import Segment
 from .probe import MediaInfo, probe_media
@@ -54,25 +54,35 @@ def encoder_available(encoder: str) -> bool:
 
 def encoder_codec_args(encoder: str, settings: Settings) -> list[str]:
     """硬件和 CPU 编码器统一参数，分段与合并共用。"""
+    profile = encoder_profile(settings, encoder)
+    quality = int(profile.get("quality", settings.crf))
+    preset = str(profile.get("preset", settings.preset) or "")
     if encoder == "h264_nvenc":
         return [
-            "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
-            "-rc", "vbr", "-cq", str(settings.crf), "-b:v", "0",
+            "-c:v", "h264_nvenc", "-preset", preset or "p6",
+            "-tune", str(profile.get("tune") or "hq"),
+            "-rc", "vbr", "-cq", str(quality), "-b:v", "0",
+            "-multipass", "2",
         ]
     if encoder == "h264_qsv":
-        return ["-c:v", "h264_qsv", "-global_quality", str(settings.crf)]
+        return [
+            "-c:v", "h264_qsv", "-preset", preset or "medium",
+            "-global_quality", str(quality),
+        ]
     if encoder == "h264_amf":
         return [
-            "-c:v", "h264_amf", "-quality", "quality",
-            "-rc", "cqp", "-qp_i", str(settings.crf), "-qp_p", str(settings.crf),
+            "-c:v", "h264_amf",
+            "-quality", preset or "high_quality",
+            "-preset", str(profile.get("rate_control") or "qvbr"),
+            "-qvbr_quality_level", str(quality),
         ]
     if encoder == "h264_mf":
         return [
             "-c:v", "h264_mf", "-rate_control", "quality",
-            "-quality", str(max(1, min(100, 120 - settings.crf * 3))),
+            "-quality", str(max(1, min(100, quality))),
         ]
-    return ["-c:v", "libx264", "-preset", settings.preset,
-            "-crf", str(settings.crf)]
+    return ["-c:v", "libx264", "-preset", preset or "medium",
+            "-crf", str(quality)]
 
 
 _FAILED_ENCODERS: set[str] = set()

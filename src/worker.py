@@ -39,7 +39,7 @@ from .planner import (PlanStats, Segment, parse_ranges, plan, plan_ranges,
                       resolve_targets)
 from .preflight import PreflightError, check_writable, free_gb
 from .proc_guard import (GATE, STALLS, compute_slots, encode_threads, kill_all,
-                         disk_is_slow, live_pids, resolve_low_spec,
+                         live_pids, resolve_low_spec,
                          available_memory_gb as _available_memory_gb,
                          set_encode_thread_cap)
 from .probe import keyframe_stats, list_keyframes, probe_media, verify_segment
@@ -186,12 +186,61 @@ class JobWorker(QThread):
     preplan_progress = pyqtSignal(int, int, str) # 当前预规划文件, 文件总数, 说明
     finished_all = pyqtSignal(bool, str)
 
+    @property
+    def _phase_stats(self) -> dict[str, float]:
+        return getattr(self._file_state, "phase_stats", {})
+
+    @_phase_stats.setter
+    def _phase_stats(self, value: dict[str, float]) -> None:
+        self._file_state.phase_stats = value
+
+    @property
+    def _clock_errors(self) -> list[dict]:
+        return getattr(self._file_state, "clock_errors", [])
+
+    @_clock_errors.setter
+    def _clock_errors(self, value: list[dict]) -> None:
+        self._file_state.clock_errors = value
+
+    @property
+    def _cam_name(self) -> str:
+        return getattr(self._file_state, "cam_name", "")
+
+    @_cam_name.setter
+    def _cam_name(self, value: str) -> None:
+        self._file_state.cam_name = value
+
+    @property
+    def _cam_tag(self) -> str:
+        return getattr(self._file_state, "cam_tag", "")
+
+    @_cam_tag.setter
+    def _cam_tag(self, value: str) -> None:
+        self._file_state.cam_tag = value
+
+    @property
+    def _last_extract_timings(self) -> dict[str, float]:
+        return getattr(self._file_state, "last_extract_timings", {})
+
+    @_last_extract_timings.setter
+    def _last_extract_timings(self, value: dict[str, float]) -> None:
+        self._file_state.last_extract_timings = value
+
+    @property
+    def _thread_budget_hint(self) -> int:
+        return int(getattr(self._file_state, "thread_budget_hint", 0) or 0)
+
+    @_thread_budget_hint.setter
+    def _thread_budget_hint(self, value: int) -> None:
+        self._file_state.thread_budget_hint = int(value)
+
     def __init__(self, files: list[str], settings: Settings, output_root: str,
                  task: str = "both", batch_dir: str = "", master: str = "",
                  parent=None, jobs: list[dict] | None = None,
                  job_dirs: list[str] | None = None,
                  frames_output_root: str = ""):
         super().__init__(parent)
+        self._file_state = threading.local()
         self.files = list(files)
         self.settings = settings
         self.output_root = output_root
@@ -230,6 +279,8 @@ class JobWorker(QThread):
         self._pause = threading.Event()
         self._pause.set()                        # set 表示允许继续
         self._lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._verify_lock = threading.Lock()
         self._warm_lock = threading.Lock()
         self._warm_inflight: dict[tuple[str, object], Future] = {}
         self._warm_stop = threading.Event()
@@ -627,45 +678,20 @@ class JobWorker(QThread):
                 task_ok_count = 0
                 task_frame_failures_before = self.failed_frames
                 task_phases: dict[str, float] = {}
-                for row, path in order:
-                    if self.cancelled:
-                        break
-                    self._apply_dynamic_load(cpu, base_limit)
-                    self.overall.emit(done, total, 0.0)
-                    file_started_at = time.monotonic()
-                    file_ok = False
-                    try:
-                        file_ok = self._process_file(
-                            row, path, job_dir=self._job_dir,
-                            ranges_text=ranges_text, master=master,
-                            lens_master=lens_master)
-                        if file_ok:
-                            ok_count += 1
-                            task_ok_count += 1
-                        else:
-                            fail_count += 1
-                    except Exception as exc:  # noqa: BLE001
-                        fail_count += 1
-                        msg = str(exc)
-                        if _is_disk_full(msg) and "磁盘" not in msg:
-                            msg = f"磁盘已满，写入失败：{msg}。请更换输出目录或清理磁盘后重跑"
-                        self.log_signal.emit("error", f"{os.path.basename(path)}：{msg}")
-                        if not _is_disk_full(msg) and not isinstance(
-                                exc, OsdUnreadableError):
-                            self.log_signal.emit("error", traceback.format_exc(limit=3))
-                        self.file_done.emit(row, False, msg)
-                    file_elapsed = time.monotonic() - file_started_at
-                    for name, seconds in self._phase_stats.items():
-                        task_phases[name] = task_phases.get(name, 0.0) + float(seconds)
+                file_result = self._process_camera_files(
+                    order, job_dir=self._job_dir, ranges_text=ranges_text,
+                    master=master, lens_master=lens_master,
+                    cpu=cpu, base_limit=base_limit, total=total,
+                    done_start=done)
+                done = file_result["done"]
+                ok_count += file_result["ok"]
+                fail_count += file_result["fail"]
+                task_ok_count += file_result["ok"]
+                for name, seconds in file_result["phases"].items():
+                    task_phases[name] = task_phases.get(name, 0.0) + float(seconds)
+                if file_result["master_failed"]:
                     self.log_signal.emit(
-                        "info", f"文件耗时 {file_elapsed:.1f}s：{os.path.basename(path)}")
-                    done += 1
-                    self.overall.emit(done, total, 1.0)
-                    if (master and row == order[0][0] and not file_ok
-                            and self._master is None and self.settings.time_base == "clock"
-                            and self.settings.segment_mode == "ranges"):
-                        self.log_signal.emit("warn", "主镜头未建立时间基准，已跳过本任务的跟随镜头")
-                        break
+                        "warn", "主镜头未建立时间基准，已跳过本任务的跟随镜头")
                 task_rows = self._map_rows[task_map_start:]
                 task_videos = len(task_rows)
                 task_images = sum(int(r.get("extracted") or 0)
@@ -1365,7 +1391,16 @@ class JobWorker(QThread):
 
             rec = os.path.join(root, DIR_RECORD)
             os.makedirs(rec, exist_ok=True)
-            files = write_mapping_report(rec, self._map_rows)
+            with self._lock:
+                rows = sorted(
+                    (dict(row) for row in self._map_rows),
+                    key=lambda row: (
+                        int(row.get("task") or 0),
+                        str(row.get("camera") or ""),
+                        int(row.get("idx") or 0),
+                        str(row.get("source") or ""),
+                    ))
+            files = write_mapping_report(rec, rows)
             if files:
                 self.log_signal.emit(
                     "ok", f"映射记录：{DIR_RECORD}\\{os.path.basename(files[0])}")
@@ -1628,6 +1663,97 @@ class JobWorker(QThread):
         self.log_signal.emit("warn", f"段 {r.seg_index:04d} 已加入待调整：{folder}")
         self.segment_issue.emit(path, r.seg_index, reason, descriptor, True, seg.start)
         return folder
+
+    def _process_camera_files(self, order: list[tuple[int, str]], *, job_dir: str,
+                              ranges_text: str, master: str, lens_master: str,
+                              cpu: int, base_limit: int, total: int,
+                              done_start: int) -> dict:
+        """主镜头先规划；其余对应镜头随后在总媒体额度内并行。"""
+        state_lock = threading.Lock()
+        state = {
+            "done": int(done_start),
+            "ok": 0,
+            "fail": 0,
+            "phases": {},
+            "master_failed": False,
+        }
+
+        def run_one(row: int, path: str) -> bool:
+            if self.cancelled:
+                return False
+            self._thread_budget_hint = min(4, max(1, int(cpu)))
+            self._apply_dynamic_load(cpu, base_limit)
+            with state_lock:
+                done_now = state["done"]
+            self.overall.emit(done_now, total, 0.0)
+            file_started_at = time.monotonic()
+            file_ok = False
+            try:
+                file_ok = self._process_file(
+                    row, path, job_dir=job_dir, ranges_text=ranges_text,
+                    master=master, lens_master=lens_master)
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                if _is_disk_full(msg) and "磁盘" not in msg:
+                    msg = f"磁盘已满，写入失败：{msg}。请更换输出目录或清理磁盘后重跑"
+                self.log_signal.emit("error", f"{os.path.basename(path)}：{msg}")
+                if not _is_disk_full(msg) and not isinstance(exc, OsdUnreadableError):
+                    self.log_signal.emit("error", traceback.format_exc(limit=3))
+                self.file_done.emit(row, False, msg)
+            file_elapsed = time.monotonic() - file_started_at
+            with state_lock:
+                if file_ok:
+                    state["ok"] += 1
+                else:
+                    state["fail"] += 1
+                for name, seconds in self._phase_stats.items():
+                    state["phases"][name] = (
+                        float(state["phases"].get(name, 0.0)) + float(seconds))
+                state["done"] += 1
+                done_now = state["done"]
+            self.log_signal.emit(
+                "info", f"文件耗时 {file_elapsed:.1f}s：{os.path.basename(path)}")
+            self.overall.emit(done_now, total, 1.0)
+            return file_ok
+
+        items = list(order)
+        if not items:
+            return state
+        can_parallel = bool(
+            master and len(items) > 1
+            and os.path.normcase(os.path.abspath(items[0][1]))
+            == os.path.normcase(os.path.abspath(master)))
+        if not can_parallel:
+            for row, path in items:
+                if self.cancelled:
+                    break
+                run_one(row, path)
+            return state
+
+        main_row, main_path = items[0]
+        main_ok = run_one(main_row, main_path)
+        if not main_ok and self._master is None:
+            with state_lock:
+                state["master_failed"] = bool(
+                    self.settings.time_base == "clock"
+                    and self.settings.segment_mode == "ranges")
+            return state
+        followers = items[1:]
+        if not followers or self.cancelled:
+            return state
+        workers = max(1, min(3, len(followers), base_limit))
+        self.log_signal.emit(
+            "info",
+            f"主镜头规划完成，{len(followers)} 个对应镜头并行处理"
+            f"（总媒体额度 {base_limit} 路）")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(run_one, row, path) for row, path in followers]
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as exc:  # noqa: BLE001
+                    self.log_signal.emit("error", f"并行镜头调度异常：{exc}")
+        return state
 
     def _process_file(self, row: int, path: str, job_dir: str = "",
                       ranges_text: str = "", master: str = "",
@@ -1947,9 +2073,12 @@ class JobWorker(QThread):
         osd_started_at = time.monotonic()
         aligned = bool(master and self._master is not None and clock_sec)
         if aligned or self._should_verify_output_osd():
-            master_outputs = self._master.setdefault("verified_outputs", {}) if aligned else None
-            osd_failed = self._verify_output_rows(
-                rows, job_dir, master_outputs=master_outputs, follow=follow, meta_dir=meta_dir)
+            with self._verify_lock:
+                master_outputs = (self._master.setdefault("verified_outputs", {})
+                                  if aligned else None)
+                osd_failed = self._verify_output_rows(
+                    rows, job_dir, master_outputs=master_outputs,
+                    follow=follow, meta_dir=meta_dir)
         self._phase_stats["OSD验收"] = time.monotonic() - osd_started_at
 
         report_started_at = time.monotonic()
@@ -2094,19 +2223,27 @@ class JobWorker(QThread):
                     and checked.get("actual_last") and self._master is not None):
                 offset = self._osd_offset_seconds(master_last, checked["actual_last"])
                 if offset is not None:
+                    # 每路各自允许 ±1 秒，但三路不能同时出现 +1 和 -1：
+                    # 只要求"已见偏移"的极差 ≤1（0/+1 或 0/-1 的任意组合都通过）。
+                    # 主轨不登记偏移，由第一路跟随机位写入，后两路按跨度判断。
                     offsets = self._master.setdefault("end_offsets", {})
-                    previous = offsets.get(r.seg_index)
-                    if previous is None:
-                        offsets[r.seg_index] = offset
-                    elif previous != offset:
-                        offset_mismatch = (previous, offset)
+                    seen = offsets.get(r.seg_index)
+                    if seen is None:
+                        seen = set()
+                        offsets[r.seg_index] = seen
+                    trial = {*seen, offset}
+                    if max(trial) - min(trial) > 1:
+                        offset_mismatch = (sorted(seen), offset)
                         checked["ok"] = False
+                    else:
+                        seen.add(offset)
             if not checked["ok"]:
                 last_rule = (f"主镜头末帧 {master_last}（允许差 1 秒）" if master_last else
                              f"期望 {checked['expected_last']} 或终点边界 "
                              f"{checked.get('boundary_last', r.clock_end)}")
                 if offset_mismatch is not None:
-                    last_rule += (f"；其他路已统一用 {offset_mismatch[0]:+d} 秒，"
+                    used = "/".join(f"{value:+d}" for value in offset_mismatch[0])
+                    last_rule += (f"；本段已有 {used} 秒，"
                                   f"本路为 {offset_mismatch[1]:+d} 秒")
                 r.error = (
                     f"OSD验收失败：实际首帧 {checked['actual_start'] or '不可读'}，"
@@ -2123,8 +2260,6 @@ class JobWorker(QThread):
                     r.duration = round(checked["duration"], 3)
                 if master_outputs is not None and not follow:
                     master_outputs[r.seg_index] = {**checked, "photos": r.frames_extracted}
-                    if self._master is not None:
-                        self._master.setdefault("end_offsets", {})[r.seg_index] = 0
                 continue
             r.status = "failed"
             failed.add(r.seg_index)
@@ -2910,10 +3045,8 @@ class JobWorker(QThread):
         if not pending and not do_frames:
             return
         s = self.settings
-        source = getattr(info, "path", "")
-        # 只有机械盘继续按 1 路保护寻道；SSD/NVMe/未知盘按预算值并行。
-        disk_limit = (1 if any(disk_is_slow(path) for path in (source, job_dir))
-                      else self._base_limit)
+        # 卷吞吐配额已在 ffmpeg_bin 里申请；这里不再按 USB/盘型二次压成 1 路。
+        disk_limit = self._base_limit
         current_limit = GATE.heavy_capacity
         workers = max(1, min(s.concurrency, 4, disk_limit, current_limit))
         if workers > 1:
@@ -2922,7 +3055,10 @@ class JobWorker(QThread):
         if precision == "copy" or workers == 1:
             thread_budget = None
         else:
-            thread_budget = max(1, (self._cpu_count - 2) // workers)
+            hint = self._thread_budget_hint
+            thread_budget = (min(4, hint)
+                             if hint and len(pending) <= 1
+                             else max(1, self._cpu_count // workers))
         pipeline_limit = min(disk_limit, workers + int(do_frames))
         window = workers + int(do_frames)
         pipeline_stop = threading.Event()
@@ -3244,14 +3380,16 @@ class JobWorker(QThread):
                 self.log_signal.emit("info", f"段 {seg.idx:04d} 抽帧 {len(res)} 张"
                                               f"{'（密集）' if res.strategy == 'dense' else ''}")
             if res.rescued:
-                self.rescued_total += len(res.rescued)
+                with self._stats_lock:
+                    self.rescued_total += len(res.rescued)
                 pts = "、".join(f"#{r2['idx']}（{r2['note']}）" for r2 in res.rescued[:6])
                 more = "…" if len(res.rescued) > 6 else ""
                 self.log_signal.emit(
                     "warn", f"段 {seg.idx:04d} 有 {len(res.rescued)} 张是兜底取到的："
                             f"{pts}{more}；明细见 _记录\\_index_seg{seg.idx:04d}.csv 的「备注」列")
             if res.failures:
-                self.failed_frames += len(res.failures)
+                with self._stats_lock:
+                    self.failed_frames += len(res.failures)
                 self.log_signal.emit(
                     "warn", f"段 {seg.idx:04d} 有 {len(res.failures)} 张没抽出来，"
                             f"汇总见 {os.path.relpath(frames_dir, task_dir)}\\_failures.csv")

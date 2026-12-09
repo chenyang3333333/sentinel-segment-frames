@@ -230,22 +230,19 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual(self.w._merge_queue, [])
         self.assertTrue(any(isinstance(work, _SetMerge) for work in self.w._set_work))
 
-    def test_merge_requires_explicit_mode_selection(self):
+    def test_merge_mode_is_fixed_to_lossless_time_order(self):
+        """合并方式固定为按视频时间顺序无损拼接，界面不显示、也不需要用户选择。"""
         w = self.w
         w._merge_tasks = [{"folder": self.tmp}]
         w.ed_merge_root.setText(self.tmp)
-        self.assertEqual(w.cmb_merge_mode.count(), 3)
-        self.assertEqual(w.cmb_merge_mode.currentIndex(), -1)
-        self.assertFalse(w.btn_join.isEnabled())
+        self.assertEqual(w.cmb_merge_mode.count(), 1)
+        self.assertEqual(w.cmb_merge_mode.currentData(), "file")
+        self.assertFalse(w.cmb_merge_mode.isVisible())
+        self.assertFalse(w.cmb_merge_encoder.isVisible())
+        self.assertTrue(w.btn_join.isEnabled())
         with mock.patch.object(w, "_run_next_merge") as run:
             w.start_merge_all()
-            w.start_merge_one(self.tmp)
-            run.assert_not_called()
-        for index in range(3):
-            w.cmb_merge_mode.setCurrentIndex(index)
-            self.assertTrue(w.btn_join.isEnabled())
-        w.cmb_merge_mode.setCurrentIndex(-1)
-        self.assertFalse(w.btn_join.isEnabled())
+        run.assert_called_once()
 
     def test_switch_set_reloads_material_and_tasks_without_starting(self):
         source = os.path.join(self.tmp, "前.mp4")

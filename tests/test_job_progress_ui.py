@@ -541,8 +541,50 @@ class JobProgressUiTest(unittest.TestCase):
 
     def test_preview_proxy_transcodes_are_serialized(self):
         self.assertEqual(self.w._proxy_pool.maxThreadCount(), 1)
-        # 默认自动档：未测速前编码器停在「硬件自动」，由批次启动时决定。
-        self.assertEqual(self.w.cmb_encoder.currentData(), "auto")
+        # 自动档只调整资源；用户固定的 CPU 编码模板保持不变。
+        self.assertEqual(self.w.cmb_encoder.currentData(), "cpu")
+        self.assertTrue(self.w.lbl_gpu.isHidden())
+
+    def test_encoder_controls_follow_selected_encoder_and_profiles(self):
+        w = self.w
+        w._set_performance_mode("custom")
+
+        self.assertEqual(w.lbl_encode_quality.text(), "CRF")
+        self.assertEqual(w.sp_crf.value(), 18)
+        self.assertEqual(w.cmb_preset.currentText(), "medium")
+        self.assertTrue(w.lbl_gpu.isHidden())
+
+        w.sp_crf.setValue(17)
+        w.cmb_encoder.setCurrentIndex(w.cmb_encoder.findData("h264_nvenc"))
+        self.assertEqual(w.lbl_encode_quality.text(), "CQ")
+        self.assertEqual(w.sp_crf.value(), 20)
+        self.assertEqual(w.cmb_preset.currentText(), "p6")
+        self.assertFalse(w.lbl_gpu.isHidden())
+
+        w.sp_crf.setValue(19)
+        w.cmb_encoder.setCurrentIndex(w.cmb_encoder.findData("h264_qsv"))
+        self.assertEqual(w.lbl_encode_quality.text(), "全局质量")
+        self.assertEqual(w.sp_crf.value(), 20)
+        self.assertEqual(w.cmb_preset.currentText(), "medium")
+
+        w.cmb_encoder.setCurrentIndex(w.cmb_encoder.findData("h264_amf"))
+        self.assertEqual(w.lbl_encode_quality.text(), "QVBR 质量")
+        self.assertEqual(w.sp_crf.value(), 20)
+        self.assertEqual(w.cmb_preset.currentText(), "high_quality")
+
+        w.cmb_encoder.setCurrentIndex(w.cmb_encoder.findData("h264_mf"))
+        self.assertEqual(w.lbl_encode_quality.text(), "驱动质量")
+        self.assertEqual(w.sp_crf.value(), 78)
+        self.assertTrue(w.lbl_preset.isHidden())
+        self.assertFalse(w.lbl_gpu.isHidden())
+
+        w.cmb_encoder.setCurrentIndex(w.cmb_encoder.findData("cpu"))
+        self.assertEqual(w.sp_crf.value(), 17)
+        self.assertEqual(w.cmb_preset.currentText(), "medium")
+        self.assertTrue(w.lbl_gpu.isHidden())
+        saved = w.collect_settings()
+        self.assertEqual(saved.encoder_profiles["cpu"]["quality"], 17)
+        self.assertEqual(saved.encoder_profiles["h264_nvenc"]["quality"], 19)
 
     def test_low_spec_pauses_sibling_prefetch_during_background_join(self):
         w = self.w
@@ -553,14 +595,23 @@ class JobProgressUiTest(unittest.TestCase):
         start.assert_not_called()
         w._join_task = None
 
-    def test_auto_mode_uses_540_preview_veryfast_and_keeps_preview_alive(self):
+    def test_auto_mode_keeps_original_preview_and_fixed_encode_template(self):
         w = self.w
         w.settings.performance_mode = "auto"
+        w.settings.hardware_encoder = "cpu"
         w.settings.preset = "medium"
+        w.settings.crf = 18
+        w.settings.preview_quality = 0
         w._apply_settings()
-        self.assertEqual(w.vplayer.quality_height(), 540)
-        self.assertEqual(w._preferred_encode_preset(), "veryfast")
-        self.assertEqual(w.cmb_preset.currentText(), "veryfast")
+        # 自动档不再强制转代理：默认保持原画。
+        self.assertEqual(w.vplayer.quality_height(), 0)
+        self.assertEqual(w.settings.preview_quality, 0)
+        self.assertEqual(w.settings.hardware_encoder, "cpu")
+        self.assertEqual(w.settings.preset, "medium")
+        self.assertEqual(w.settings.crf, 18)
+        self.assertEqual(w._preferred_encode_preset(), "medium")
+        self.assertEqual(w.cmb_preset.currentText(), "medium")
+        self.assertEqual(w.sp_crf.value(), 18)
         # 编码期间不再暂停预览：选段和播放保持可用。
         self.assertFalse(w.cmb_encoder.isEnabled())
         with mock.patch.object(w.vplayer, "is_playing", return_value=True), \
@@ -568,12 +619,26 @@ class JobProgressUiTest(unittest.TestCase):
             w._pause_preview_for_low_spec()
         toggle.assert_not_called()
 
+    def test_fixed_encoder_auto_mode_skips_encoder_benchmark(self):
+        w = self.w
+        w.settings.hardware_encoder = "cpu"
+        w.settings.preset = "medium"
+        w.settings.crf = 18
+        with mock.patch("src.ui.main_window.benchmark_auto_encoder") as benchmark:
+            w._run_auto_detection(startup=True)
+        benchmark.assert_not_called()
+        self.assertEqual(w.settings.hardware_encoder, "cpu")
+        self.assertEqual(w.settings.preset, "medium")
+        self.assertEqual(w.settings.crf, 18)
+
     def test_performance_mode_switches_between_auto_and_custom(self):
         w = self.w
         w.settings.preview_quality = 720
         w._set_performance_mode("custom")
         self.assertEqual(w.settings.performance_mode, "custom")
         self.assertEqual(w.btn_perf.text(), "性能：自定义")
+        self.assertEqual(w.settings.concurrency, 4)
+        self.assertEqual(w.sp_conc.value(), 4)
         self.assertTrue(w.cmb_encoder.isEnabled())
         self.assertEqual(w.vplayer.quality_height(), 720)
         with mock.patch("src.ui.main_window.benchmark_auto_encoder",
@@ -582,7 +647,8 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertEqual(w.settings.performance_mode, "auto")
         self.assertEqual(w.btn_perf.text(), "性能：自动")
         self.assertFalse(w.cmb_encoder.isEnabled())
-        self.assertEqual(w.vplayer.quality_height(), 540)
+        # 自动档不再改预览画质，自定义时选的 720p 保持不变。
+        self.assertEqual(w.vplayer.quality_height(), 720)
 
     def test_old_low_mode_migrates_to_custom(self):
         path = os.path.join(self.tmp, "settings.json")
@@ -591,6 +657,16 @@ class JobProgressUiTest(unittest.TestCase):
         with mock.patch("src.config.config_path", return_value=path):
             loaded = load_settings()
         self.assertEqual(loaded.performance_mode, "custom")
+        self.assertEqual(loaded.concurrency, 4)
+
+    def test_legacy_crf_and_preset_migrate_to_cpu_profile(self):
+        path = os.path.join(self.tmp, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"crf": 17, "preset": "fast"}, f)
+        with mock.patch("src.config.config_path", return_value=path):
+            loaded = load_settings()
+        self.assertEqual(loaded.encoder_profiles["cpu"]["quality"], 17)
+        self.assertEqual(loaded.encoder_profiles["cpu"]["preset"], "fast")
 
     def test_merge_switch_set_appends_tasks_to_queue(self):
         """合并页切套：新套的镜头文件夹加进列表并排到队列后面。"""
@@ -636,12 +712,28 @@ class JobProgressUiTest(unittest.TestCase):
     def test_old_settings_migrate_to_keep_pts_disabled(self):
         path = os.path.join(self.tmp, "settings.json")
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"keep_pts": True}, f)
+            json.dump({"settings_rev": 4, "keep_pts": True,
+                       "preview_quality": 540}, f)
         with mock.patch("src.config.config_path", return_value=path):
             loaded = load_settings()
         self.assertFalse(loaded.keep_pts)
-        self.assertEqual(loaded.settings_rev, 5)
-        self.assertEqual(loaded.preview_quality, 540)
+        self.assertEqual(loaded.settings_rev, 6)
+        self.assertEqual(loaded.preview_quality, 0)
+
+    def test_preview_quality_change_cancels_previous_proxy(self):
+        w = self.w
+        with mock.patch.object(w, "_cancel_preview_proxy") as cancel:
+            w._on_preview_quality(540)
+        cancel.assert_called_once()
+        self.assertEqual(w.settings.preview_quality, 540)
+
+    def test_scan_click_cancels_preview_proxy(self):
+        w = self.w
+        w.files = []
+        with mock.patch.object(w, "_cancel_preview_proxy") as cancel, \
+                mock.patch("src.ui.main_window.QMessageBox.information"):
+            w.scan_all_queue()
+        cancel.assert_called_once()
 
     def test_invalid_performance_mode_falls_back_to_auto(self):
         path = os.path.join(self.tmp, "settings.json")

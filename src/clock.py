@@ -328,7 +328,7 @@ class ClockAnchor:
 
 # ---------------------------------------------------------------- OCR 引擎
 _ocr_lock = threading.Lock()
-# 每个扫描线程一个引擎实例；时钟扫描最多 2 路，避免四条轨道抢同一把推理锁。
+# 每个扫描线程一个引擎实例；时钟扫描与码流扫描共用 4 路阶段预算。
 _infer_lock = threading.Lock()
 _anchor_memory: dict[str, dict] = {}
 _anchor_memory_lock = threading.Lock()

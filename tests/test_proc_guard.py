@@ -18,7 +18,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.ffmpeg_bin import supervise                       # noqa: E402
-from src.proc_guard import (GATE, _Gate, auto_limit, encode_threads, kill_all,   # noqa: E402
+from src.proc_guard import (GATE, _Gate, auto_limit, compute_slots, encode_threads, kill_all,   # noqa: E402
                             live_pids, register, resolve_low_spec,
                             set_encode_thread_cap, set_limit, unregister)
 
@@ -142,12 +142,12 @@ class GateTest(unittest.TestCase):
         gate = _Gate()
         gate.set_limit(6)
         with mock.patch("src.proc_guard.GATE", gate), mock.patch("src.proc_guard._CPU_BUDGET") as cpu:
-            # CPU 编码：8 核约 2 路（每 3.5 核一路）；预览只降 CPU 上限，不改路数。
+            # 8 核及以上在互斥阶段直接用满 4 路；预览只降 CPU 上限，不改路数。
             set_resource_policy(preview=False, constrained=False, cpu=8)
-            self.assertEqual(gate.effective_limit, 2)
+            self.assertEqual(gate.effective_limit, 4)
             cpu.set_percent.assert_called_with(80)
             set_resource_policy(preview=True, constrained=False, cpu=8)
-            self.assertEqual(gate.effective_limit, 2)
+            self.assertEqual(gate.effective_limit, 4)
             cpu.set_percent.assert_called_with(70)
             # 内存告急的紧急降载仍然锁 1 路。
             set_resource_policy(preview=True, constrained=True, cpu=16)
@@ -222,10 +222,17 @@ class GateTest(unittest.TestCase):
 
     def test_auto_limit_is_sane(self):
         for cpu in (1, 2, 4, 8, 16, 64):
-            self.assertGreaterEqual(auto_limit(cpu), 2)
-            self.assertLessEqual(auto_limit(cpu), 6)
-        # 重编码模式更吃 CPU，上限要更低
-        self.assertLessEqual(auto_limit(16, io_bound=False), 4)
+            self.assertGreaterEqual(auto_limit(cpu), 1)
+            self.assertLessEqual(auto_limit(cpu), 4)
+        self.assertEqual(auto_limit(16), 4)
+        self.assertEqual(auto_limit(16, io_bound=False), 4)
+
+    def test_compute_slots_uses_full_budget_for_exclusive_phases(self):
+        self.assertEqual(compute_slots(cores=8, encoder="cpu"), 4)
+        self.assertEqual(compute_slots(cores=12, encoder="cpu"), 4)
+        self.assertEqual(compute_slots(cores=12, io_bound=True), 4)
+        self.assertEqual(compute_slots(
+            cores=12, encoder="h264_nvenc", gpu_sessions=2), 3)
 
     def test_encode_threads_leave_headroom_on_low_end_machines(self):
         self.assertEqual(encode_threads(2), 1)
@@ -597,5 +604,81 @@ class GateTest(unittest.TestCase):
         kill_all()
 
 
+class VolumeCapTest(unittest.TestCase):
+    """按实测吞吐分路：USB 3.0 硬盘不该被盘型判成 1 路。"""
+
+    def setUp(self):
+        from unittest import mock
+        self.mock = mock
+        from src import proc_guard
+        self.guard = proc_guard
+        for cache in (proc_guard._VOLUME_CAPS, proc_guard._THROUGHPUT_CACHE,
+                      proc_guard._DISK_SLOW_CACHE):
+            patcher = mock.patch.dict(cache, clear=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_cap_for_mbps_boundaries(self):
+        cap = self.guard.cap_for_mbps
+        self.assertEqual(cap(1200), 4)
+        self.assertEqual(cap(400), 4)
+        self.assertEqual(cap(350), 4)
+        self.assertEqual(cap(300), 4)
+        self.assertEqual(cap(214), 4)
+        self.assertEqual(cap(180), 4)
+        self.assertEqual(cap(179), 3)
+        self.assertEqual(cap(90), 3)
+        self.assertEqual(cap(70), 3)
+        self.assertEqual(cap(50), 2)
+        self.assertEqual(cap(30), 2)
+        self.assertEqual(cap(29), 1)
+        self.assertEqual(cap(0), 0)
+
+    def test_cap_uses_measured_throughput_not_disk_kind(self):
+        with self.mock.patch.object(self.guard, "measure_volume_mbps", return_value=250.0), \
+                self.mock.patch.object(self.guard, "disk_kind", return_value="usb"):
+            self.assertEqual(self.guard.volume_cap(r"F:\media\a.mp4"), 4)
+
+    def test_cap_falls_back_to_disk_kind_when_unmeasurable(self):
+        with self.mock.patch.object(self.guard, "measure_volume_mbps", return_value=0.0), \
+                self.mock.patch.object(self.guard, "disk_kind", return_value="usb"):
+            self.assertEqual(self.guard.volume_cap(r"F:\media\a.mp4"), 1)
+        self.guard._VOLUME_CAPS.clear()
+        with self.mock.patch.object(self.guard, "measure_volume_mbps", return_value=0.0), \
+                self.mock.patch.object(self.guard, "disk_kind", return_value="nvme"):
+            self.assertEqual(self.guard.volume_cap(r"F:\media\a.mp4"), 4)
+
+    def test_cached_speed_falls_back_to_disk_kind(self):
+        """测出来远超真盘速度说明命中了系统缓存，不能据此放宽到 4 路。"""
+        with self.mock.patch.object(self.guard, "measure_volume_mbps", return_value=1500.0), \
+                self.mock.patch.object(self.guard, "disk_kind", return_value="usb"):
+            self.assertEqual(self.guard.volume_cap(r"F:\media\a.mp4"), 1)
+
+    def test_cap_cached_per_volume(self):
+        with self.mock.patch.object(self.guard, "measure_volume_mbps", return_value=200.0) as measure:
+            self.assertEqual(self.guard.volume_cap(r"F:\media\a.mp4"), 4)
+            self.assertEqual(self.guard.volume_cap(r"F:\media\b.mp4"), 4)
+        self.assertEqual(measure.call_count, 1)
+    def test_disk_is_slow_uses_throughput(self):
+        """USB 3.0 硬盘实测够快就不算慢盘；实测很慢才算。"""
+        root = r"F:\media\a.mp4"
+        with self.mock.patch.object(self.guard, "measure_volume_mbps", return_value=200.0):
+            self.assertFalse(self.guard.disk_is_slow(root))
+        self.guard._DISK_SLOW_CACHE.clear()
+        with self.mock.patch.object(self.guard, "measure_volume_mbps", return_value=90.0):
+            self.assertFalse(self.guard.disk_is_slow(root))
+        self.guard._DISK_SLOW_CACHE.clear()
+        with self.mock.patch.object(self.guard, "measure_volume_mbps", return_value=30.0):
+            self.assertTrue(self.guard.disk_is_slow(root))
+
+    def test_disk_is_slow_falls_back_when_unmeasurable(self):
+        root = r"F:\media\a.mp4"
+        with self.mock.patch.object(self.guard, "measure_volume_mbps", return_value=0.0), \
+                self.mock.patch.object(self.guard, "_slow_by_disk_type", return_value=True):
+            self.assertTrue(self.guard.disk_is_slow(root))
+        self.guard._DISK_SLOW_CACHE.clear()
+        with self.mock.patch.object(self.guard, "measure_volume_mbps", return_value=0.0), \
+                self.mock.patch.object(self.guard, "_slow_by_disk_type", return_value=None):
+            self.assertTrue(self.guard.disk_is_slow(root, unknown_is_slow=True))
 if __name__ == "__main__":
     unittest.main()

@@ -31,8 +31,8 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QVBoxLayout, QWidget)
 
 from .. import sampling
-from ..config import (ENCODER_CHOICES, Settings, load_settings, sampling_arg,
-                      save_settings, set_sampling_arg)
+from ..config import (ENCODER_CHOICES, Settings, encoder_profile, load_settings,
+                      sampling_arg, save_settings, set_sampling_arg)
 from ..clock import (ClockAnchor, _Ocr, _frame_probe, clock_ranges_to_pts,
                      clear_cache as clear_clock_cache,
                      find_pts_for_epoch, load_cached_clock,
@@ -88,6 +88,39 @@ JOB_NAME_LIMIT = 40
 # 同时跑的扫描任务上限：一组四路正好铺满，四条能一起扫完；
 # 扫描走独立线程池，不跟预读/探针抢线程，切视频、播放都不受影响
 RESCAN_LIMIT = 4
+
+_ENCODER_UI = {
+    "cpu": {
+        "quality_label": "CRF", "quality_min": 16, "quality_max": 32,
+        "presets": ("veryfast", "fast", "medium", "slow"),
+        "hint": "CRF 越小画质越高；medium 为标准交付基准",
+        "gpu": False,
+    },
+    "h264_nvenc": {
+        "quality_label": "CQ", "quality_min": 1, "quality_max": 51,
+        "presets": ("p1", "p2", "p3", "p4", "p5", "p6", "p7"),
+        "hint": "CQ 越小画质越高；P6 + HQ 对标 CPU medium 起点",
+        "gpu": True,
+    },
+    "h264_qsv": {
+        "quality_label": "全局质量", "quality_min": 1, "quality_max": 51,
+        "presets": ("veryfast", "fast", "medium", "slow"),
+        "hint": "全局质量越小画质越高；medium 为对标起点",
+        "gpu": True,
+    },
+    "h264_amf": {
+        "quality_label": "QVBR 质量", "quality_min": 1, "quality_max": 51,
+        "presets": ("quality", "high_quality"),
+        "hint": "QVBR 质量越小画质越高；high_quality 为对标起点",
+        "gpu": True,
+    },
+    "h264_mf": {
+        "quality_label": "驱动质量", "quality_min": 1, "quality_max": 100,
+        "presets": (),
+        "hint": "驱动质量越高画质越高；78 仅为起始值，需按显卡实测",
+        "gpu": True,
+    },
+}
 
 
 def _elapsed_text(seconds: float) -> str:
@@ -795,7 +828,7 @@ class MainWindow(QMainWindow):
         self._scan_pool = QThreadPool(self)
         self._scan_pool.setMaxThreadCount(scan_workers)
         self._clock_pool = QThreadPool(self)
-        self._clock_pool.setMaxThreadCount(max(1, min(2, scan_workers)))
+        self._clock_pool.setMaxThreadCount(scan_workers)
         self._track_pool = QThreadPool(self)                 # 预读最多两路并行，免把 CPU 吃满
         self._track_pool.setMaxThreadCount(background)
         self._probe_pool = QThreadPool(self)
@@ -2340,7 +2373,7 @@ class MainWindow(QMainWindow):
             "自动：切换时强制检测 CPU、内存、素材/输出磁盘类型和可用编码器，"
             "按检测结果填入详情（编码器、并发、GPU 会话、预设），详情只读；\n"
             "自定义：手动设置编码器、预设、CRF 和并发。\n"
-            "预览代理两种档位都默认 540p。")
+            "预览代理默认原画（不转代理）；需要低画质预览时可手动选择 540p/720p/1080p。")
         self.perf_menu = QMenu(self)
         for mode, title, tip in (
                 ("auto", "自动", "强制检测机器配置，自动填入最佳详情选项（只读）"),
@@ -3115,30 +3148,16 @@ class MainWindow(QMainWindow):
         outrow.addWidget(btn_out)
         v.addLayout(outrow)
 
-        mode_row = QHBoxLayout()
-        mode_row.addWidget(self._field("拼接方式"))
-        self.cmb_merge_mode = QComboBox()
-        self.cmb_merge_mode.setPlaceholderText("请选择拼接方式")
-        self.cmb_merge_mode.addItem("按内置时间合成", "direct")
-        self.cmb_merge_mode.addItem("按内置时间补缺合成", "fill")
-        self.cmb_merge_mode.addItem("按文件时间顺序合成", "file")
-        self.cmb_merge_mode.setItemData(
-            0, "按画面时间排序，完整保留每段，直接首尾相接。", Qt.ItemDataRole.ToolTipRole)
-        self.cmb_merge_mode.setItemData(
-            1, "按画面时间排序，在检测到的接缝缺口自动填入空白段。", Qt.ItemDataRole.ToolTipRole)
-        self.cmb_merge_mode.setItemData(
-            2, "按文件修改时间从早到晚合成，同一时间按文件名的数字顺序排列。", Qt.ItemDataRole.ToolTipRole)
-        self.cmb_merge_mode.setCurrentIndex(-1)
-        self.cmb_merge_mode.currentIndexChanged.connect(self._on_merge_mode_changed)
-        mode_row.addWidget(self.cmb_merge_mode, 1)
-        mode_row.addWidget(QLabel("重编码"))
-        self.cmb_merge_encoder = QComboBox()
+        # 合并固定为「按视频时间顺序无损拼接」：不补黑、不读内置时间、不重编码。
+        # 方式和编码器控件保留给设置同步用，但不再显示，也不给用户改动。
+        self.cmb_merge_mode = QComboBox(w)
+        self.cmb_merge_mode.addItem("按视频时间顺序无损拼接", "file")
+        self.cmb_merge_mode.setCurrentIndex(0)
+        self.cmb_merge_mode.setVisible(False)
+        self.cmb_merge_encoder = QComboBox(w)
         for text, value in ENCODER_CHOICES:
             self.cmb_merge_encoder.addItem(text, value)
-        self.cmb_merge_encoder.setToolTip(
-            "仅在合并需要重编码时使用。硬件编码失败会回退 CPU；能快速复制时优先复制。")
-        mode_row.addWidget(self.cmb_merge_encoder)
-        v.addLayout(mode_row)
+        self.cmb_merge_encoder.setVisible(False)
         self._refresh_merge_start_button()
 
         actions = QHBoxLayout()
@@ -3415,9 +3434,6 @@ class MainWindow(QMainWindow):
 
     def switch_merge_set(self) -> None:
         """合并页切换素材套：把新套的镜头文件夹排到当前队列后面。"""
-        if self.cmb_merge_mode.currentData() is None:
-            QMessageBox.information(self, "合并", "请先选择拼接方式。")
-            return
         if not self.ed_merge_root.text().strip():
             self.pick_merge_root()
             if not self.ed_merge_root.text().strip():
@@ -3682,7 +3698,7 @@ class MainWindow(QMainWindow):
     def _refresh_merge_start_button(self, available: bool = True) -> None:
         selected = self.cmb_merge_mode.currentData() is not None
         self.btn_join.setEnabled(available and selected and not self._merge_queue)
-        self.btn_join.setToolTip("按所选方式处理合并队列" if selected else "请先选择拼接方式")
+        self.btn_join.setToolTip("按视频时间顺序无损拼接队列（固定，不改画质）")
 
     def start_merge_all(self) -> None:
         if self.cmb_merge_mode.currentData() is None:
@@ -3884,8 +3900,7 @@ class MainWindow(QMainWindow):
         preset = run_settings.preset
         self._join_task = _JoinTask(
             videos, output, preset=preset, crf=20, threads=encode_threads(),
-            settings=run_settings, direct=merge_mode == "direct",
-            encoder=encoder, file_order=merge_mode == "file")
+            settings=run_settings, direct=False, file_order=True)
         self._join_task.signals.progress.connect(self._on_merge_progress)
         self._join_task.signals.done.connect(self._on_merge_done)
         self._join_task.signals.error.connect(self._on_merge_error)
@@ -3958,8 +3973,8 @@ class MainWindow(QMainWindow):
         self.btn_merge_stop.setEnabled(False)
         self.refresh_merge_tasks()
         self.refresh_merge_results()
-        mode = {"copy": "快速复制", "encode": "重编码"}.get(
-            str((payload or {}).get("mode") or ""), "重编码")
+        mode = {"copy": "无损拼接", "encode": "重编码"}.get(
+            str((payload or {}).get("mode") or ""), "无损拼接")
         encoder = str((payload or {}).get("encoder") or "")
         if mode == "重编码" and encoder:
             mode += f"/{encoder}"
@@ -4026,10 +4041,15 @@ class MainWindow(QMainWindow):
         self.sp_conc = QSpinBox()
         self.sp_conc.setRange(1, 4)
         self.sp_conc.setValue(2)
+        self.sp_conc.valueChanged.connect(
+            lambda _value: self._sync_encoder_controls()
+            if hasattr(self, "lbl_encode_quality") else None)
         row3.addWidget(self.sp_conc)
-        row3.addWidget(QLabel("重编码模式固定串行"))
+        self.lbl_concurrency_hint = QLabel("互斥阶段独占 4 路预算")
+        row3.addWidget(self.lbl_concurrency_hint)
         row3.addSpacing(10)
-        row3.addWidget(QLabel("GPU 会话"))
+        self.lbl_gpu = QLabel("GPU 会话")
+        row3.addWidget(self.lbl_gpu)
         self.sp_gpu = QSpinBox()
         self.sp_gpu.setRange(0, 4)
         self.sp_gpu.setSpecialValueText("自动")
@@ -4038,12 +4058,15 @@ class MainWindow(QMainWindow):
         row3.addStretch(1)
         g.addLayout(row3, 2, 1)
 
-        g.addWidget(self._field("重编码质量"), 3, 0)
+        self.lbl_encode_quality = self._field("重编码质量")
+        g.addWidget(self.lbl_encode_quality, 3, 0)
         row4 = QHBoxLayout()
         self.sp_crf = QSpinBox()
         self.sp_crf.setRange(16, 32)
-        self.sp_crf.setValue(20)
+        self.sp_crf.setValue(18)
         row4.addWidget(self.sp_crf)
+        self.lbl_preset = QLabel("预设")
+        row4.addWidget(self.lbl_preset)
         self.cmb_preset = QComboBox()
         for p in ("veryfast", "fast", "medium", "slow"):
             self.cmb_preset.addItem(p, p)
@@ -4055,8 +4078,10 @@ class MainWindow(QMainWindow):
         self.cmb_encoder.setToolTip(
             "默认使用 CPU x264。硬件编码仅在所选编码器可用时生效，"
             "失败会自动回退 CPU；时间和帧数仍按原参数硬约束。")
+        self.cmb_encoder.currentIndexChanged.connect(self._on_encoder_changed)
         row4.addWidget(self.cmb_encoder)
-        row4.addWidget(QLabel("CRF/QP 越小越清晰；预设越慢画质越好"))
+        self.lbl_quality_hint = QLabel("CRF 越小画质越高；medium 为标准交付基准")
+        row4.addWidget(self.lbl_quality_hint)
         row4.addStretch(1)
         g.addLayout(row4, 3, 1)
 
@@ -4132,13 +4157,16 @@ class MainWindow(QMainWindow):
         self.cmb_container.setCurrentIndex(max(0, self.cmb_container.findData(s.container_mode)))
         self.sp_conc.setValue(s.concurrency)
         self.sp_gpu.setValue(max(0, min(4, int(s.gpu_sessions or 0))))
-        self.sp_crf.setValue(s.crf)
-        self.cmb_preset.setCurrentText(s.preset)
+        self.cmb_encoder.blockSignals(True)
         self.cmb_encoder.setCurrentIndex(
             max(0, self.cmb_encoder.findData(s.hardware_encoder)))
+        self.cmb_encoder.blockSignals(False)
         self.cmb_merge_encoder.setCurrentIndex(
             max(0, self.cmb_merge_encoder.findData(s.merge_encoder or s.hardware_encoder)))
         self._sync_encoder_combo_text()
+        self._profile_encoder = self._resolved_encoder_key()
+        self._load_encoder_profile(self._profile_encoder)
+        self._sync_encoder_controls()
         self.ed_wallclock.setText(s.base_wallclock)
         self.ck_verify.setChecked(s.verify_after)
         self.ck_keep_pts.setChecked(s.keep_pts)
@@ -4152,7 +4180,7 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(700, self._startup_auto_detect)
         else:
             self._set_detail_readonly(False)
-            self.vplayer.set_quality(s.preview_quality or 540)
+            self.vplayer.set_quality(s.preview_quality)
             self._sync_performance_button()
         self._restore_splitters(s.ui_split)
         self._schedule_replan()
@@ -4199,15 +4227,17 @@ class MainWindow(QMainWindow):
         cores = os.cpu_count() or 4
         memory = total_memory_gb()
         disks = sorted({disk_kind(path) for path in self._performance_disk_paths()})
-        choice = ""
-        if run_benchmark:
+        configured = self.settings.hardware_encoder or "cpu"
+        choice = configured
+        if run_benchmark and configured == "auto":
             try:
                 choice = benchmark_auto_encoder(
                     self.settings, self.files[0] if self.files else "", force=True,
                     on_progress=progress, cancel=cancel)
             except Exception:  # noqa: BLE001
-                choice = ""
-        choice = choice or self.settings.auto_encoder_choice or "auto"
+                choice = self.settings.auto_encoder_choice or "cpu"
+        if configured == "auto" and choice == "auto":
+            choice = self.settings.auto_encoder_choice or "auto"
         gpu_sessions = max(1, min(4, int(self.settings.gpu_sessions or 0) or 2))
         io_bound = self.settings.precision_mode == "copy"
         slots = compute_slots(cores=cores, encoder=choice,
@@ -4217,8 +4247,17 @@ class MainWindow(QMainWindow):
                 "gpu": gpu_sessions, "io_bound": io_bound}
 
     def _run_auto_detection(self, *, startup: bool = False) -> None:
-        """20 秒级编码器检测；用进度条代替等待光标，避免误认为卡死。"""
+        """自动检测资源；只有编码器设为「硬件自动」时才做编码器测速。"""
         if self._background_job_running():
+            return
+        if (self.settings.hardware_encoder or "cpu") != "auto":
+            profile = self._detect_profile(run_benchmark=False)
+            self._apply_auto_profile(profile)
+            if startup:
+                encoder = self._resolved_encoder_key()
+                self.log("ok", f"启动检测完成：保留 {profile['encoder']} / "
+                                f"{self._encoder_summary(encoder)}，"
+                                f"并发 {profile['slots']}")
             return
         if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
             self._apply_auto_profile(self._detect_profile(run_benchmark=False))
@@ -4274,6 +4313,8 @@ class MainWindow(QMainWindow):
         self._auto_detect_done = True
         if self.settings.performance_mode != "auto":
             return
+        if (self.settings.hardware_encoder or "cpu") != "auto":
+            return
         signature = ""
         try:
             from ..segmenter import _encoder_signature
@@ -4286,46 +4327,49 @@ class MainWindow(QMainWindow):
         self._run_auto_detection(startup=True)
 
     def _apply_auto_profile(self, profile: dict, *, log: bool = True) -> None:
-        """把检测结果写进详情并锁定；自动档每次启动/切换都重新检测。"""
+        """应用资源预算；固定编码模板不被自动检测覆盖。"""
         s = self.settings
         s.performance_mode = "auto"
-        s.hardware_encoder = profile["encoder"]
-        s.merge_encoder = profile["encoder"]
-        s.preset = "veryfast"
         s.concurrency = int(profile["slots"])
-        s.gpu_sessions = 0 if profile["encoder"] == "cpu" else int(profile["gpu"])
-        s.preview_quality = 540
-        s.verify_after = True
+        if (s.hardware_encoder or "cpu") == "auto":
+            s.hardware_encoder = profile["encoder"]
+            s.merge_encoder = profile["encoder"]
+            s.gpu_sessions = 0 if profile["encoder"] == "cpu" else int(profile["gpu"])
         widgets = self._perf_detail_widgets()
         for widget in widgets:
             widget.blockSignals(True)
         try:
             self.cmb_encoder.setCurrentIndex(
-                max(0, self.cmb_encoder.findData(profile["encoder"])))
-            self.cmb_preset.setCurrentText("veryfast")
+                max(0, self.cmb_encoder.findData(s.hardware_encoder)))
             self.sp_conc.setValue(max(1, min(self.sp_conc.maximum(), profile["slots"])))
-            self.sp_gpu.setValue(0 if profile["encoder"] == "cpu" else profile["gpu"])
+            self.sp_gpu.setValue(max(0, min(4, int(s.gpu_sessions or 0))))
             if hasattr(self, "cmb_merge_encoder"):
                 self.cmb_merge_encoder.setCurrentIndex(max(0, self.cmb_merge_encoder.findData(
-                    profile["encoder"] if profile["encoder"] != "auto"
-                    else (s.merge_encoder or "auto"))))
+                    s.merge_encoder or s.hardware_encoder)))
             if hasattr(self, "ck_verify"):
-                self.ck_verify.setChecked(True)
+                self.ck_verify.setChecked(bool(s.verify_after))
         finally:
             for widget in widgets:
                 widget.blockSignals(False)
+        self._profile_encoder = self._resolved_encoder_key()
+        self._load_encoder_profile(self._profile_encoder)
+        self._sync_encoder_controls()
         self._set_detail_readonly(True)
         self._low_spec = resolve_low_spec(
             "auto", disk_paths=self._performance_disk_paths())
-        self.vplayer.set_quality(540)
+        self.vplayer.set_quality(self.settings.preview_quality)
         self._sync_performance_button()
         if log:
             disks = "/".join(profile["disks"]) or "未知"
             memory = (f"{profile['memory']:.1f}GB"
                       if profile["memory"] > 0 else "未知")
+            preview = (f"{self.settings.preview_quality}p"
+                       if self.settings.preview_quality else "原画")
             self.log("info",
                      f"自动检测：{profile['cores']} 逻辑核 / {memory} / 盘 {disks} → "
-                     f"编码器 {profile['encoder']}，并发 {profile['slots']}，预览 540p")
+                     f"编码器 {s.hardware_encoder} / "
+                     f"{self._encoder_summary(self._resolved_encoder_key())}，"
+                     f"并发 {profile['slots']}，预览 {preview}")
 
     def _capture_custom_settings(self) -> None:
         """切到自动前记下手动参数，回到自定义时恢复。"""
@@ -4335,6 +4379,8 @@ class MainWindow(QMainWindow):
             "merge_encoder": s.merge_encoder,
             "preset": s.preset,
             "crf": s.crf,
+            "encoder_profiles": {key: dict(value)
+                                 for key, value in s.encoder_profiles.items()},
             "concurrency": s.concurrency,
             "gpu_sessions": s.gpu_sessions,
             "preview_quality": s.preview_quality,
@@ -4343,10 +4389,10 @@ class MainWindow(QMainWindow):
 
     def _sync_detail_widgets(self) -> None:
         s = self.settings
-        self.sp_crf.setValue(max(16, min(self.sp_crf.maximum(), s.crf)))
-        self.cmb_preset.setCurrentText(s.preset)
+        self.cmb_encoder.blockSignals(True)
         self.cmb_encoder.setCurrentIndex(
             max(0, self.cmb_encoder.findData(s.hardware_encoder)))
+        self.cmb_encoder.blockSignals(False)
         self.cmb_merge_encoder.setCurrentIndex(max(0, self.cmb_merge_encoder.findData(
             s.merge_encoder or s.hardware_encoder)))
         self.sp_conc.setValue(max(1, min(self.sp_conc.maximum(), s.concurrency)))
@@ -4354,6 +4400,9 @@ class MainWindow(QMainWindow):
         if hasattr(self, "ck_verify"):
             self.ck_verify.setChecked(bool(s.verify_after))
         self._sync_encoder_combo_text()
+        self._profile_encoder = self._resolved_encoder_key()
+        self._load_encoder_profile(self._profile_encoder)
+        self._sync_encoder_controls()
 
     def _set_performance_mode(self, mode: str) -> None:
         if mode not in ("auto", "custom"):
@@ -4371,13 +4420,14 @@ class MainWindow(QMainWindow):
             if self._custom_snapshot:
                 for key, value in self._custom_snapshot.items():
                     setattr(self.settings, key, value)
+            self.settings.concurrency = 4
             self._set_detail_readonly(False)
             self._sync_detail_widgets()
             self._sync_performance_button()
             self._low_spec = resolve_low_spec(
                 "custom", disk_paths=self._performance_disk_paths())
-            self.vplayer.set_quality(self.settings.preview_quality or 540)
-            self.log("info", "性能模式：自定义（按详情设置执行）")
+            self.vplayer.set_quality(self.settings.preview_quality)
+            self.log("info", "性能模式：自定义（4 路并发）")
         save_settings(self.settings)
         self._sync_resource_budget()
 
@@ -4398,6 +4448,7 @@ class MainWindow(QMainWindow):
 
     def collect_settings(self) -> Settings:
         s = self.settings
+        self._save_encoder_profile(getattr(self, "_profile_encoder", "cpu"))
         # 只保留「按画面内置时间 + 时间段列表 + 精确重编码」这一条路径
         s.time_base = "clock"
         s.segment_mode = "ranges"
@@ -4427,8 +4478,9 @@ class MainWindow(QMainWindow):
         s.container_mode = self.cmb_container.currentData()
         s.concurrency = self.sp_conc.value()
         s.gpu_sessions = self.sp_gpu.value()
-        s.crf = self.sp_crf.value()
-        s.preset = self.cmb_preset.currentText()
+        cpu_profile = encoder_profile(s, "cpu")
+        s.crf = int(cpu_profile.get("quality", 18))
+        s.preset = str(cpu_profile.get("preset") or "medium")
         s.hardware_encoder = self.cmb_encoder.currentData() or "cpu"
         s.merge_encoder = self.cmb_merge_encoder.currentData() or "cpu"
         s.base_wallclock = self.ed_wallclock.text().strip()
@@ -4457,6 +4509,82 @@ class MainWindow(QMainWindow):
         if selected:
             text += f"（本机：{names.get(selected, selected)}）"
         self.cmb_encoder.setItemText(index, text)
+
+    def _resolved_encoder_key(self) -> str:
+        selected = self.cmb_encoder.currentData() or "cpu"
+        if selected == "auto":
+            selected = self.settings.auto_encoder_choice or "cpu"
+        return selected if selected in _ENCODER_UI else "cpu"
+
+    def _save_encoder_profile(self, encoder: str) -> None:
+        if not encoder or encoder not in _ENCODER_UI or not hasattr(self, "sp_crf"):
+            return
+        profile = encoder_profile(self.settings, encoder)
+        profile["quality"] = int(self.sp_crf.value())
+        if self.cmb_preset.isEnabled() and self.cmb_preset.count():
+            profile["preset"] = self.cmb_preset.currentData() or self.cmb_preset.currentText()
+        self.settings.encoder_profiles[encoder] = profile
+        if encoder == "cpu":
+            self.settings.crf = int(profile["quality"])
+            self.settings.preset = str(profile.get("preset") or "medium")
+
+    def _load_encoder_profile(self, encoder: str) -> None:
+        profile = encoder_profile(self.settings, encoder)
+        spec = _ENCODER_UI.get(encoder, _ENCODER_UI["cpu"])
+        self.sp_crf.blockSignals(True)
+        self.sp_crf.setRange(int(spec["quality_min"]), int(spec["quality_max"]))
+        self.sp_crf.setValue(max(int(spec["quality_min"]),
+                                 min(int(spec["quality_max"]),
+                                     int(profile.get("quality", 0)))))
+        self.sp_crf.blockSignals(False)
+        self.cmb_preset.blockSignals(True)
+        self.cmb_preset.clear()
+        for preset in spec["presets"]:
+            self.cmb_preset.addItem(str(preset), str(preset))
+        wanted = str(profile.get("preset") or "")
+        index = self.cmb_preset.findData(wanted)
+        if index < 0 and wanted:
+            self.cmb_preset.addItem(wanted, wanted)
+            index = self.cmb_preset.count() - 1
+        if index >= 0:
+            self.cmb_preset.setCurrentIndex(index)
+        self.cmb_preset.setEnabled(bool(self.cmb_preset.count()))
+        self.cmb_preset.blockSignals(False)
+
+    def _sync_encoder_controls(self) -> None:
+        encoder = self._resolved_encoder_key()
+        spec = _ENCODER_UI.get(encoder, _ENCODER_UI["cpu"])
+        self.lbl_encode_quality.setText(str(spec["quality_label"]))
+        self.lbl_quality_hint.setText(str(spec["hint"]))
+        show_gpu = bool(spec["gpu"]) or (
+            (self.cmb_encoder.currentData() or "cpu") == "auto"
+            and not self.settings.auto_encoder_choice)
+        self.lbl_gpu.setVisible(show_gpu)
+        self.sp_gpu.setVisible(show_gpu)
+        self.lbl_preset.setVisible(bool(spec["presets"]))
+        self.cmb_preset.setVisible(bool(spec["presets"]))
+        self.lbl_concurrency_hint.setText(
+            "互斥阶段独占 4 路预算" if self.sp_conc.value() >= 4
+            else "按当前核数分配并发")
+
+    def _encoder_summary(self, encoder: str) -> str:
+        key = encoder if encoder in _ENCODER_UI else "cpu"
+        profile = encoder_profile(self.settings, key)
+        spec = _ENCODER_UI[key]
+        text = f"{spec['quality_label']} {profile.get('quality')}"
+        preset = str(profile.get("preset") or "")
+        return text + (f" / {preset}" if preset and spec["presets"] else "")
+
+    def _on_encoder_changed(self, _index: int) -> None:
+        previous = getattr(self, "_profile_encoder", "")
+        if previous:
+            self._save_encoder_profile(previous)
+        encoder = self._resolved_encoder_key()
+        self._profile_encoder = encoder
+        self._load_encoder_profile(encoder)
+        self._sync_encoder_controls()
+        self.settings.hardware_encoder = self.cmb_encoder.currentData() or "cpu"
+        self._sync_resource_budget()
 
     def _refresh_master_combo(self) -> None:
         """主镜头下拉：列出本次队列里的镜头，默认「自动」。"""
@@ -5611,6 +5739,7 @@ class MainWindow(QMainWindow):
         """以点击时的素材套排队，切套后仍扫描原来的文件。"""
         if not allow_run("scan_all_queue"):
             return
+        self._cancel_preview_proxy()
         if self._viewing_set(self._active_set_scan) or self._current_set_work(_SetScan):
             return
         if not self.files:
@@ -5753,6 +5882,7 @@ class MainWindow(QMainWindow):
         """
         if self._rescan_inflight or self._rescan_queue:
             return
+        self._cancel_preview_proxy()
         # 码流索引通常几毫秒完成，先清空它，时钟长扫描随后执行。
         kinds = ("defects", "clock") if kind == "both" else (kind,)
         ordered = list(paths)
@@ -6734,6 +6864,7 @@ class MainWindow(QMainWindow):
 
     def _on_preview_quality(self, height: int) -> None:
         """换了预览画质：记住设置，当前片子按新档位重新打开（保持进度）。"""
+        self._cancel_preview_proxy()
         self.settings.preview_quality = int(height or 0)
         if not self._low_spec:
             self._standard_preview_quality = int(height or 0)
@@ -9246,8 +9377,6 @@ class MainWindow(QMainWindow):
         """编码期间不再停预览：选段和播放保持可用，资源由并发预算让出。"""
 
     def _preferred_encode_preset(self) -> str:
-        if self.settings.performance_mode == "auto":
-            return "veryfast"
         return self.settings.preset
 
     def _low_spec_run_settings(self, s: Settings) -> Settings:

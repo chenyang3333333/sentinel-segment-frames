@@ -58,7 +58,7 @@ class PipelineTest(unittest.TestCase):
         GATE.set_policy_limit(None)
         GATE.set_foreground_reserve(False)
         self.settings = Settings()
-        self.settings.concurrency = 2
+        self.settings.concurrency = 4
         self.settings.verify_after = False
         self.source = os.path.join(self.tmp, "008左.mp4")
         with open(self.source, "wb") as f:
@@ -111,6 +111,46 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(len(frame_starts), n, "每一段都该抽一次")
         self.assertLess(min(t for _, t in frame_starts), max(cut_ends),
                         "抽帧没有和切段重叠，还是两段式")
+
+    def test_following_cameras_run_in_parallel_after_master(self):
+        """主镜头先处理，其余三路对应镜头随后并行，峰值不超过总额度。"""
+        paths = [os.path.join(self.tmp, name) for name in (
+            "096前.mp4", "096左.mp4", "096右.mp4", "096后.mp4")]
+        order = list(enumerate(paths))
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        hints: list[int] = []
+        events: list[tuple[str, str]] = []
+
+        def fake_process(_row, path, **_kwargs):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                hints.append(self.w._thread_budget_hint)
+                events.append(("start", path))
+            time.sleep(0.12)
+            with lock:
+                events.append(("end", path))
+                active -= 1
+            return True
+
+        with mock.patch.object(self.w, "_apply_dynamic_load"), \
+                mock.patch.object(self.w, "_process_file", side_effect=fake_process):
+            result = self.w._process_camera_files(
+                order, job_dir=self.tmp, ranges_text="", master=paths[0],
+                lens_master=paths[0], cpu=12, base_limit=4, total=4,
+                done_start=0)
+
+        self.assertEqual(result["ok"], 4)
+        self.assertEqual(result["fail"], 0)
+        self.assertEqual(result["done"], 4)
+        self.assertEqual(peak, 3)
+        self.assertEqual(hints, [4, 4, 4, 4])
+        master_end = events.index(("end", paths[0]))
+        follower_starts = [events.index(("start", path)) for path in paths[1:]]
+        self.assertTrue(all(index > master_end for index in follower_starts))
 
     def test_worker_announces_each_task_row(self):
         """任务分别报告失败、完成和停止，后续未启动的任务不发结果。"""
@@ -223,14 +263,13 @@ class PipelineTest(unittest.TestCase):
 
         self.assertEqual(done, list(range(1, n + 1)), "流水线没能把所有段跑完")
 
-    def test_encoded_pipeline_respects_disk_budget_and_bounds_waiting_frames(self):
+    def test_encoded_pipeline_uses_four_workers_without_disk_recheck(self):
         self.w._low_spec = False
-        self.w._cpu_count = 8
+        self.w._cpu_count = 12
         self.w._base_limit = 4
         self.addCleanup(set_limit, limit())
-        for slow_disk, expected_workers in (
-                (self.source, 1), (self.tmp, 1), ("", 2)):
-            with self.subTest(slow_disk=slow_disk):
+        for expected_workers in (4,):
+            with self.subTest(expected_workers=expected_workers):
                 set_limit(4)
                 segs = [_seg(i) for i in range(1, 9)]
                 rows = [_row(s.idx, self.tmp) for s in segs]
@@ -251,9 +290,7 @@ class PipelineTest(unittest.TestCase):
                     consumed.append(seg.idx)
                     r.frames_extracted = 30
 
-                with mock.patch("src.worker.disk_is_slow",
-                                side_effect=lambda path, **_: path == slow_disk), \
-                        mock.patch("src.worker._available_memory_gb", return_value=8.0), \
+                with mock.patch("src.worker._available_memory_gb", return_value=8.0), \
                         mock.patch("src.worker.ThreadPoolExecutor", return_value=pool) as executor, \
                         mock.patch.object(pool, "submit", wraps=pool.submit) as submit, \
                         mock.patch("src.worker.run_segment", side_effect=fake_cut), \
@@ -264,7 +301,7 @@ class PipelineTest(unittest.TestCase):
                         self.tmp, "encode", self.tmp, self.tmp, self.tmp, self.tmp, True)
                 executor.assert_called_once_with(max_workers=expected_workers)
                 self.assertEqual(consumed, list(range(1, 9)))
-                self.assertEqual(set(budgets), {(1, 4)} if slow_disk else {(3, 3)})
+                self.assertEqual(set(budgets), {(4, 3)})
 
     def test_duplicate_segment_target_is_rejected_before_overwriting(self):
         self.settings.segment_mode = "ranges"

@@ -16,7 +16,7 @@ from src.planner import Segment                                  # noqa: E402
 from src.probe import MediaInfo                                  # noqa: E402
 from src.segmenter import (benchmark_auto_encoder, build_copy_cmd,  # noqa: E402
                            build_encode_cmd, clear_encoder_failure,
-                           encoder_candidates, mark_encoder_failed,
+                           encoder_candidates, encoder_codec_args, mark_encoder_failed,
                            run_segment, selected_encoder)
 from unittest import mock  # noqa: E402
 
@@ -52,7 +52,25 @@ class SegmentCommandTest(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-frames:v") + 1], "250")
         self.assertEqual(cmd[cmd.index("-t") + 1], "10.000000")
         self.assertIn("-cq", cmd)
+        self.assertEqual(cmd[cmd.index("-cq") + 1], "20")
+        self.assertEqual(cmd[cmd.index("-preset") + 1], "p6")
         self.assertNotIn("libx264", cmd)
+
+    def test_encoder_profiles_map_to_native_encoder_options(self):
+        settings = Settings()
+        cpu = encoder_codec_args("cpu", settings)
+        self.assertEqual(cpu[cpu.index("-crf") + 1], "18")
+        self.assertEqual(cpu[cpu.index("-preset") + 1], "medium")
+        nvenc = encoder_codec_args("h264_nvenc", settings)
+        self.assertEqual(nvenc[nvenc.index("-cq") + 1], "20")
+        self.assertEqual(nvenc[nvenc.index("-preset") + 1], "p6")
+        qsv = encoder_codec_args("h264_qsv", settings)
+        self.assertEqual(qsv[qsv.index("-global_quality") + 1], "20")
+        amf = encoder_codec_args("h264_amf", settings)
+        self.assertEqual(amf[amf.index("-qvbr_quality_level") + 1], "20")
+        self.assertEqual(amf[amf.index("-quality") + 1], "high_quality")
+        mf = encoder_codec_args("h264_mf", settings)
+        self.assertEqual(mf[mf.index("-quality") + 1], "78")
 
     def test_encode_rewrites_frame_order_timestamps_without_cfr_resampling(self):
         info = replace(self.info, fps=Fraction(48645000, 1622389))

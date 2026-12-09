@@ -54,8 +54,9 @@ class JoinPlanTest(unittest.TestCase):
             result = plan_join(files, probe=lambda path: _info(path, 3), clock=read,
                                boundaries=read, file_order=True)
             read.assert_not_called()
+            # 按文件名编号自然排序：镜头1 → 镜头2 → 镜头10，不依赖修改时间。
             self.assertEqual([os.path.basename(clip.path) for clip in result.clips],
-                             [names[1], names[0], names[2]])
+                             [names[2], names[1], names[0]])
             self.assertEqual(result.duration, 9)
             self.assertEqual(result.gaps, [])
             report = write_join_report(result, os.path.join(folder, "合并.mp4"))
@@ -187,12 +188,20 @@ class JoinPlanTest(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-crf") + 1], "21")
         self.assertEqual(cmd[cmd.index("-threads") + 1], "2")
 
-    def test_hardware_auto_uses_choice_then_falls_back_to_cpu(self):
+    def test_join_always_stream_copies_and_ignores_encoder_settings(self):
+        """合并固定无损拼接：即使设置了硬件编码器，也只走一次 copy。"""
         plan = self._plan([
             ("a.mp4", 10.0, 100.0),
             ("b.mp4", 10.0, 110.0),
         ], audio=False)
-        with tempfile.TemporaryDirectory(prefix="join_hw_fallback_") as folder:
+        for clip in plan.clips:
+            clip.info.format_name = "mov,mp4"
+            clip.info.vcodec = "h264"
+            clip.info.pix_fmt = "yuv420p"
+            clip.info.fps = 30
+            clip.info.time_base = 1
+            clip.info.rotation = 0
+        with tempfile.TemporaryDirectory(prefix="join_always_copy_") as folder:
             output = os.path.join(folder, "out.mp4")
             calls = []
             settings = Settings(
@@ -200,10 +209,8 @@ class JoinPlanTest(unittest.TestCase):
 
             def fake_ffmpeg(args, **_kwargs):
                 calls.append(args)
-                if "h264_mf" in args:
-                    return 1, "hardware unavailable"
                 with open(args[-1], "wb") as f:
-                    f.write(b"cpu output")
+                    f.write(b"copied")
                 return 0, ""
 
             with mock.patch("src.joiner.plan_join", return_value=plan), \
@@ -215,10 +222,13 @@ class JoinPlanTest(unittest.TestCase):
                     mock.patch("src.joiner.save_settings"):
                 result = run_join(
                     ["a.mp4", "b.mp4"], output, settings=settings)
-        self.assertEqual(result["mode"], "encode")
-        self.assertEqual(result["encoder"], "cpu")
-        self.assertIn("h264_mf", calls[0])
-        self.assertIn("libx264", calls[1])
+        self.assertEqual(result["mode"], "copy")
+        self.assertEqual(result["encoder"], "copy")
+        self.assertEqual(len(calls), 1)
+        text = " ".join(calls[0])
+        self.assertIn("-c:v copy", text)
+        self.assertNotIn("libx264", text)
+        self.assertNotIn("h264_mf", text)
 
     def test_streamcopy_command_only_used_for_compatible_video(self):
         plan = self._plan([
@@ -238,7 +248,7 @@ class JoinPlanTest(unittest.TestCase):
         self.assertIn("concat", cmd)
         self.assertIn("+faststart", cmd)
 
-    def test_streamcopy_falls_back_when_video_parameters_differ(self):
+    def test_refuses_when_video_parameters_differ(self):
         plan = self._plan([
             ("a.mp4", 10.0, 100.0),
             ("b.mp4", 10.0, 110.0),
@@ -250,29 +260,15 @@ class JoinPlanTest(unittest.TestCase):
             clip.info.fps = 30
             clip.info.time_base = 1
             clip.info.rotation = 0
-        with tempfile.TemporaryDirectory(prefix="join_copy_fallback_") as folder:
+        with tempfile.TemporaryDirectory(prefix="join_copy_refuse_") as folder:
             output = os.path.join(folder, "out.mp4")
-            calls = []
-
-            def fake_ffmpeg(args, **_kwargs):
-                calls.append(args)
-                part = args[-1]
-                with open(part, "wb") as f:
-                    f.write(b"encoded")
-                return 0, ""
-
             with mock.patch("src.joiner.plan_join", return_value=plan), \
-                    mock.patch("src.joiner.run_ffmpeg", fake_ffmpeg), \
-                    mock.patch("src.joiner.probe_media",
-                               return_value=SimpleNamespace(duration=20.0)), \
-                    mock.patch("src.joiner.write_join_report",
-                               return_value="report.csv"):
-                result = run_join(["a.mp4", "b.mp4"], output)
-        self.assertEqual(result["mode"], "encode")
-        self.assertEqual(len(calls), 1)
-        self.assertIn("libx264", calls[0])
+                    mock.patch("src.joiner.run_ffmpeg") as ffmpeg_call:
+                with self.assertRaisesRegex(RuntimeError, "无法无损拼接"):
+                    run_join(["a.mp4", "b.mp4"], output)
+        ffmpeg_call.assert_not_called()
 
-    def test_streamcopy_falls_back_when_copied_duration_is_wrong(self):
+    def test_refuses_when_copied_duration_is_wrong(self):
         plan = self._plan([
             ("a.mp4", 10.0, 100.0),
             ("b.mp4", 10.0, 110.0),
@@ -290,26 +286,24 @@ class JoinPlanTest(unittest.TestCase):
 
             def fake_ffmpeg(args, **_kwargs):
                 calls.append(args)
-                part = args[-1]
-                with open(part, "wb") as f:
+                with open(args[-1], "wb") as f:
                     f.write(b"output")
                 return 0, ""
 
             def fake_probe(path):
                 self.assertIn(".part", path)
-                duration = 1.0 if len(calls) == 1 else 20.0
-                return SimpleNamespace(duration=duration)
+                return SimpleNamespace(duration=1.0)
 
             with mock.patch("src.joiner.plan_join", return_value=plan), \
                     mock.patch("src.joiner.run_ffmpeg", fake_ffmpeg), \
                     mock.patch("src.joiner.probe_media", side_effect=fake_probe), \
                     mock.patch("src.joiner.write_join_report",
                                return_value="report.csv"):
-                result = run_join(["a.mp4", "b.mp4"], output)
-        self.assertEqual(result["mode"], "encode")
-        self.assertEqual(len(calls), 2)
+                with self.assertRaisesRegex(RuntimeError, "偏差过大"):
+                    run_join(["a.mp4", "b.mp4"], output)
+        self.assertEqual(len(calls), 1)
         self.assertIn("copy", calls[0])
-        self.assertIn("libx264", calls[1])
+        self.assertFalse(os.path.exists(output))
 
     def test_ffmpeg_command_actually_concatenates_normalized_clips(self):
         """真实 ffmpeg 冒烟：不同分辨率的两段带音频视频能拼成一个 mp4。"""
@@ -392,8 +386,11 @@ class JoinPlanTest(unittest.TestCase):
             output = os.path.join(folder, "out.mp4")
             with open(source, "wb") as f:
                 f.write(b"input")
-            clip = JoinClip(source, SimpleNamespace(has_audio=False),
-                            100.0, 101.0, duration=1.0)
+            info = SimpleNamespace(
+                format_name="mov,mp4", vcodec="h264", pix_fmt="yuv420p",
+                width=320, height=180, fps=25, time_base=1, rotation=0,
+                has_audio=False, acodec="")
+            clip = JoinClip(source, info, 100.0, 101.0, duration=1.0)
             plan = JoinPlan([clip], [], 320, 180, 25.0, False)
             calls = []
 
@@ -425,7 +422,7 @@ class JoinPlanTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "不能覆盖"):
                 run_join([source], source)
 
-    def test_automatic_gap_fills_black_and_unfilled_gap_is_only_marked(self):
+    def test_gaps_are_never_filled_with_black(self):
         with tempfile.TemporaryDirectory(prefix="join_gap_smoke_") as folder:
             files = []
             for i, color in enumerate(("red", "blue")):
@@ -447,23 +444,17 @@ class JoinPlanTest(unittest.TestCase):
             self.assertAlmostEqual(probe_media(pending).duration, 2.0, delta=0.12)
             self.assertFalse(read_join_gaps(pending)[0]["filled"])
 
+            # 旧参数不再生效：即便传 auto_fill_gaps 也只做无损首尾相接，不补黑。
             with mock.patch("src.joiner.plan_join", return_value=make_plan()):
                 filled = os.path.join(folder, "filled.mp4")
-                confirm = mock.Mock(side_effect=AssertionError("自动补空白不应询问"))
-                run_join(files, filled, auto_fill_gaps=True, confirm_gap=confirm)
+                confirm = mock.Mock(side_effect=AssertionError("不应询问补黑"))
+                result = run_join(files, filled, auto_fill_gaps=True,
+                                  confirm_gap=confirm)
                 confirm.assert_not_called()
+            self.assertEqual(result["mode"], "copy")
             gap, = read_join_gaps(filled)
-            self.assertTrue(gap["filled"])
-            self.assertIn("自动补空白", gap["reason"])
-            self.assertAlmostEqual(gap["start"], 1.0, delta=0.04)
-            self.assertAlmostEqual(gap["end"], 2.0, delta=0.04)
-            self.assertAlmostEqual(probe_media(filled).duration, 3.0, delta=0.12)
-            pixel = subprocess.check_output([
-                ffmpeg_path(), "-v", "error", "-ss", "1.5", "-i", filled,
-                "-frames:v", "1", "-vf", "scale=1:1", "-pix_fmt", "rgb24",
-                "-f", "rawvideo", "-",
-            ], timeout=20)
-            self.assertEqual(pixel, b"\0\0\0")
+            self.assertFalse(gap["filled"])
+            self.assertAlmostEqual(probe_media(filled).duration, 2.0, delta=0.12)
             with self.assertRaisesRegex(RuntimeError, "已有同名合并结果"):
                 run_join(files, filled)
 

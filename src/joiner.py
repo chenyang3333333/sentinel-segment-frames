@@ -1,4 +1,8 @@
-"""按画面内置时间或文件时间拼接多个视频片段。"""
+"""合并拼接：固定按视频时间顺序无损拼接（视频、音频都只做流复制）。
+
+不补黑帧、不读画面内置时间来排序、不做重编码；参数不一致时直接报错，
+由调用方决定怎么处理素材。
+"""
 from __future__ import annotations
 
 import csv
@@ -54,10 +58,15 @@ class JoinPlan:
 
 
 def _file_order_key(path: str) -> tuple:
+    """按文件名里的编号自然排序（段 2 排在段 10 前），同名编号再按修改时间。
+
+    合并固定按视频时间顺序拼接，不读画面内置时间，也不会因为文件被复制
+    导致 mtime 变化而打乱顺序。
+    """
     name = os.path.basename(path).casefold()
-    parts = tuple(int(part) if i % 2 else part
+    parts = tuple((0, part) if i % 2 == 0 else (1, int(part))
                   for i, part in enumerate(re.split(r"(\d+)", name)))
-    return os.stat(path).st_mtime_ns, parts, os.path.normcase(path)
+    return parts, os.stat(path).st_mtime_ns, os.path.normcase(path)
 
 
 def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None,
@@ -226,34 +235,41 @@ def build_join_cmd(plan: JoinPlan, out_path: str, *, preset: str = "medium",
             "-movflags", "+faststart", out_path]
 
 
-def _can_stream_copy(plan: JoinPlan, out_path: str) -> bool:
-    """仅在容器和视频流参数完全一致、且无需裁头时走快速拼接。"""
-    if not plan.clips or not out_path.lower().endswith(".mp4"):
-        return False
-    if any(c.trim > 1e-6 or c.fill_before for c in plan.clips):
-        return False
+def _stream_copy_blocker(plan: JoinPlan, out_path: str) -> str:
+    """返回无法无损直拼的原因；空串表示可以做纯复制的首尾相接。"""
+    if not plan.clips:
+        return "没有可拼接的视频"
+    if not out_path.lower().endswith(".mp4"):
+        return "无损拼接只支持输出 mp4 容器"
+    if any(c.trim > 1e-6 for c in plan.clips):
+        return "片段之间存在时间重叠，需要裁头，无法无损拼接"
+    if any(c.fill_before for c in plan.clips):
+        return "片段之间存在接缝缺口，补黑需要重编码，无法无损拼接"
     first = plan.clips[0].info
-    fields = (
-        "format_name", "vcodec", "pix_fmt", "width", "height",
-        "fps", "time_base", "rotation",
-    )
-    if any(not hasattr(first, name) for name in fields):
-        return False
-    expected = (
-        first.format_name, first.vcodec, first.pix_fmt, first.width,
-        first.height, first.fps, first.time_base, first.rotation,
-    )
-    for clip in plan.clips[1:]:
+    fields = ("format_name", "vcodec", "pix_fmt", "width", "height",
+              "fps", "time_base", "rotation")
+    labels = {"vcodec": "视频编码", "pix_fmt": "像素格式", "width": "画面宽度",
+              "height": "画面高度", "fps": "帧率", "time_base": "时间基",
+              "rotation": "旋转", "format_name": "封装", "acodec": "音频编码"}
+    for clip in plan.clips:
         info = clip.info
         if any(not hasattr(info, name) for name in fields):
-            return False
-        actual = (
-            info.format_name, info.vcodec, info.pix_fmt, info.width,
-            info.height, info.fps, info.time_base, info.rotation,
-        )
-        if actual != expected:
-            return False
-    return True
+            return f"缺少「{os.path.basename(clip.path)}」的视频参数，无法无损拼接"
+        for name in fields:
+            if getattr(info, name) != getattr(first, name):
+                return (f"各片段{labels.get(name, name)}不一致，无法无损拼接："
+                        f"「{os.path.basename(clip.path)}」与首段不同")
+    if plan.with_audio:
+        for clip in plan.clips[1:]:
+            if getattr(clip.info, "acodec", "") != getattr(first, "acodec", ""):
+                return (f"各片段音频编码不一致，无法无损拼接："
+                        f"「{os.path.basename(clip.path)}」与首段不同")
+    return ""
+
+
+def _can_stream_copy(plan: JoinPlan, out_path: str) -> bool:
+    """能否无损直拼（视频、音频都只做复制）。"""
+    return not _stream_copy_blocker(plan, out_path)
 
 
 def _write_concat_list(plan: JoinPlan, path: str) -> None:
@@ -267,14 +283,13 @@ def _write_concat_list(plan: JoinPlan, path: str) -> None:
 
 def build_streamcopy_join_cmd(plan: JoinPlan, list_path: str,
                               out_path: str) -> list[str]:
-    """同参数片段只复制视频流，音频统一转 AAC 后封装为最终 MP4。"""
+    """同参数片段只复制视频流和音频流，不改动任何画面/声音数据。"""
     args = [
         "-f", "concat", "-safe", "0", "-i", list_path,
         "-map", "0:v:0",
     ]
     if plan.with_audio:
-        args += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k",
-                 "-ar", "44100", "-ac", "2"]
+        args += ["-map", "0:a:0?", "-c:a", "copy"]
     else:
         args += ["-an"]
     return [*args, "-c:v", "copy", "-movflags", "+faststart", out_path]
@@ -462,127 +477,35 @@ def run_join(paths: list[str], out_path: str,
     if os.path.lexists(out_path) or os.path.lexists(join_report_path(out_path)):
         raise RuntimeError(f"已有同名合并结果或记录，请更换输出目录：{out_path}")
     plan = plan_join(paths, on_progress=on_progress, direct=direct, file_order=file_order)
-    for clip in plan.clips:
-        if clip.gap_before <= 0:
-            continue
-        if on_progress and not auto_fill_gaps:
-            on_progress(f"接缝待核对：{os.path.basename(clip.path)} 前 "
-                        f"{clip.gap_before:.2f}s")
-        if auto_fill_gaps or (confirm_gap is not None and confirm_gap(clip)):
-            clip.fill_before = max(1, round(clip.gap_before * plan.fps)) / plan.fps
-            if auto_fill_gaps and on_progress:
-                on_progress(f"自动补空白：{os.path.basename(clip.path)} 前 {clip.fill_before:.2f}s")
-        if cancel is not None and cancel.is_set():
-            raise RuntimeError("已取消合并")
+    if cancel is not None and cancel.is_set():
+        raise RuntimeError("已取消合并")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    # 合并固定为「按视频时间顺序无损拼接」：不补黑、不裁头、不重编码。
+    blocker = _stream_copy_blocker(plan, out_path)
+    if blocker:
+        raise RuntimeError(blocker)
     fd, part = tempfile.mkstemp(prefix=".join_video_", suffix=".part.mp4",
                                 dir=os.path.dirname(os.path.abspath(out_path)))
     os.close(fd)
     if on_progress:
-        on_progress(f"开始拼接：{len(plan.clips)} 段，预计 {plan.duration:.1f}s")
+        on_progress(f"开始无损拼接：{len(plan.clips)} 段，共 {plan.duration:.1f}s")
     rc, err = -1, ""
-    mode = "copy" if _can_stream_copy(plan, out_path) else "encode"
+    mode = "copy"
     encoder_used = "copy"
-    list_path = ""
-    if mode == "copy":
-        fd, list_path = tempfile.mkstemp(
-            prefix=".join_", suffix=".ffconcat",
-            dir=os.path.dirname(os.path.abspath(out_path)) or ".")
-        os.close(fd)
-        _write_concat_list(plan, list_path)
-        if on_progress:
-            on_progress("视频流参数一致，使用快速复制拼接")
-        rc, err = run_ffmpeg(
-            build_streamcopy_join_cmd(plan, list_path, part),
-            on_progress=on_ffmpeg_progress,
-            cancel=cancel,
-            log_path=log_path,
-            hard_timeout=max(1800.0, plan.duration * 20.0),
-            io_paths=tuple(paths) + (out_path,),
-            tag=os.path.basename(out_path),
-        )
-        if rc == 0 and os.path.isfile(part) and os.path.getsize(part) > 0:
-            try:
-                _check_join_duration(part, plan)
-            except Exception as exc:  # noqa: BLE001
-                if on_progress:
-                    on_progress(f"快速复制校验失败（{exc}），自动回退重编码")
-                try:
-                    os.remove(part)
-                except OSError:
-                    pass
-                mode = "encode"
-        else:
-            if on_progress:
-                on_progress("快速复制拼接失败，自动回退重编码")
-            try:
-                if os.path.exists(part):
-                    os.remove(part)
-            except OSError:
-                pass
-            mode = "encode"
-    if mode == "encode":
-        codec_settings = settings or Settings(preset=preset, crf=crf)
-        configured = encoder or codec_settings.hardware_encoder or "cpu"
-        if encoder == "auto":
-            if on_progress and not codec_settings.auto_encoder_choice:
-                on_progress("自动编码器首次本机测速中…")
-            benchmark_auto_encoder(codec_settings, paths[0])
-        candidates = encoder_candidates(codec_settings, configured=configured)
-        for candidate in candidates:
-            if cancel is not None and cancel.is_set():
-                rc, err = -2, "用户取消"
-                break
-            if on_progress:
-                on_progress(f"合并重编码：{candidate}")
-            if _same_video_params(plan) and not any(c.fill_before for c in plan.clips):
-                fd, cut_list = tempfile.mkstemp(
-                    prefix=".join_cut_", suffix=".ffconcat",
-                    dir=os.path.dirname(os.path.abspath(out_path)) or ".")
-                os.close(fd)
-                _write_concat_cut_list(plan, cut_list)
-                try:
-                    rc, err = run_ffmpeg(
-                        build_concat_reencode_cmd(
-                            plan, cut_list, part, preset=preset, crf=crf,
-                            threads=threads, settings=codec_settings,
-                            encoder=candidate),
-                        on_progress=on_ffmpeg_progress,
-                        cancel=cancel,
-                        log_path=log_path,
-                        hard_timeout=max(1800.0, plan.duration * 20.0),
-                        kind="encode" if candidate == "cpu" else "gpu",
-                        io_paths=tuple(paths) + (out_path,),
-                        tag=os.path.basename(out_path),
-                    )
-                finally:
-                    try:
-                        os.remove(cut_list)
-                    except OSError:
-                        pass
-            else:
-                rc, err = run_ffmpeg(
-                    build_join_cmd(
-                        plan, part, preset=preset, crf=crf, threads=threads,
-                        settings=codec_settings, encoder=candidate),
-                    on_progress=on_ffmpeg_progress,
-                    cancel=cancel,
-                    log_path=log_path,
-                    hard_timeout=max(1800.0, plan.duration * 20.0),
-                    kind="encode" if candidate == "cpu" else "gpu",
-                    io_paths=tuple(paths) + (out_path,),
-                    tag=os.path.basename(out_path),
-                )
-            if rc == 0 and os.path.isfile(part) and os.path.getsize(part) > 0:
-                clear_encoder_failure(candidate)
-                encoder_used = candidate
-                break
-            if rc == -2:
-                break
-            if candidate != "cpu":
-                if on_progress:
-                    on_progress(f"{candidate} 失败，自动回退 CPU（本会话不再重复测试）")
-                mark_encoder_failed(codec_settings, candidate)
+    fd, list_path = tempfile.mkstemp(
+        prefix=".join_", suffix=".ffconcat",
+        dir=os.path.dirname(os.path.abspath(out_path)) or ".")
+    os.close(fd)
+    _write_concat_list(plan, list_path)
+    rc, err = run_ffmpeg(
+        build_streamcopy_join_cmd(plan, list_path, part),
+        on_progress=on_ffmpeg_progress,
+        cancel=cancel,
+        log_path=log_path,
+        hard_timeout=max(1800.0, plan.duration * 20.0),
+        io_paths=tuple(paths) + (out_path,),
+        tag=os.path.basename(out_path),
+    )
     if list_path:
         try:
             os.remove(list_path)
@@ -598,8 +521,7 @@ def run_join(paths: list[str], out_path: str,
         raise RuntimeError(f"拼接失败（退出码 {rc}）：{tail}")
     report = ""
     try:
-        if mode != "copy":
-            _check_join_duration(part, plan)
+        _check_join_duration(part, plan)
         report_path = _private_join_report(out_path, part) if private_report else ""
         if report_path:
             os.makedirs(os.path.dirname(report_path), exist_ok=True)

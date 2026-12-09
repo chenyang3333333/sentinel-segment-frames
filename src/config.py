@@ -15,10 +15,52 @@ ENCODER_CHOICES = (
     ("AMD AMF", "h264_amf"), ("Windows MFT", "h264_mf"),
 )
 
+DEFAULT_ENCODER_PROFILES = {
+    "cpu": {"quality": 18, "preset": "medium"},
+    "h264_nvenc": {"quality": 20, "preset": "p6", "tune": "hq"},
+    "h264_qsv": {"quality": 20, "preset": "medium"},
+    "h264_amf": {"quality": 20, "preset": "high_quality", "rate_control": "qvbr"},
+    "h264_mf": {"quality": 78, "preset": ""},
+}
+
+
+def default_encoder_profiles() -> dict[str, dict]:
+    return {key: dict(value) for key, value in DEFAULT_ENCODER_PROFILES.items()}
+
+
+def normalize_encoder_profiles(raw, *, legacy_crf=None, legacy_preset=None) -> dict[str, dict]:
+    profiles = default_encoder_profiles()
+    if isinstance(raw, dict):
+        for key in profiles:
+            value = raw.get(key)
+            if isinstance(value, dict):
+                profiles[key].update(value)
+    else:
+        if legacy_crf is not None:
+            try:
+                profiles["cpu"]["quality"] = max(1, min(100, int(legacy_crf)))
+            except (TypeError, ValueError):
+                pass
+        if legacy_preset:
+            profiles["cpu"]["preset"] = str(legacy_preset)
+    return profiles
+
+
+def encoder_profile(settings: "Settings", encoder: str) -> dict:
+    key = encoder or "cpu"
+    if key == "auto":
+        key = settings.auto_encoder_choice or "cpu"
+    source = settings.encoder_profiles if isinstance(settings.encoder_profiles, dict) else {}
+    profile = dict(DEFAULT_ENCODER_PROFILES.get(key, DEFAULT_ENCODER_PROFILES["cpu"]))
+    saved = source.get(key)
+    if isinstance(saved, dict):
+        profile.update(saved)
+    return profile
+
 
 @dataclass
 class Settings:
-    settings_rev: int = 5                        # 配置迁移版本，不参与业务流程
+    settings_rev: int = 6                        # 配置迁移版本，不参与业务流程
     # 分段
     time_base: str = "clock"             # clock（画面内置时间）| media（视频内时间）
     segment_mode: str = "ranges"         # ranges | fixed | custom
@@ -47,10 +89,11 @@ class Settings:
     output_root: str = ""                 # 空表示 <程序目录>\output
     frames_output_root: str = ""           # 独立抽帧输出根；空表示写回各任务原目录
     container_mode: str = "mp4"           # 导出视频统一为 MP4
-    concurrency: int = 2                  # 无损模式并发段数
+    concurrency: int = 4                  # 并发段数；自定义模式固定为 4
     gpu_sessions: int = 0                 # 硬件编码并发；0=按设备自动（核显1/独显2）
-    crf: int = 20
+    crf: int = 18
     preset: str = "medium"
+    encoder_profiles: dict[str, dict] = field(default_factory=default_encoder_profiles)
     hardware_encoder: str = "cpu"         # cpu | auto | h264_nvenc | h264_qsv | h264_amf | h264_mf
     merge_encoder: str = ""               # 老配置没有独立选项时沿用原编码器
     auto_encoder_choice: str = ""          # 自动模式首次测速后持久化的实际编码器
@@ -70,7 +113,7 @@ class Settings:
     performance_mode: str = "auto"       # auto（强制检测并自动填详情）| custom（手动）
     window_w: int = 1440
     window_h: int = 900
-    preview_quality: int = 540           # 预览代理短边高度：0 原画 / 1080 / 720 / 540
+    preview_quality: int = 0             # 预览代理短边高度：0 原画（默认）/ 1080 / 720 / 540
     last_input_dir: str = ""
     last_output_dir: str = ""
     task_sheet_path: str = ""             # 已记住的拍摄表文件；文件失效时重新选择
@@ -79,6 +122,11 @@ class Settings:
     batch_name_hidden: dict[str, list[str]] = field(default_factory=dict)
     source_set_history: list[str] = field(default_factory=list)
     ui_split: str = ""                   # 四处分栏的尺寸 JSON：下次启动照原样恢复
+
+    def __post_init__(self) -> None:
+        self.encoder_profiles = normalize_encoder_profiles(self.encoder_profiles)
+        self.encoder_profiles["cpu"]["quality"] = max(1, min(100, int(self.crf)))
+        self.encoder_profiles["cpu"]["preset"] = str(self.preset or "medium")
 
 
 def config_path() -> str:
@@ -108,16 +156,26 @@ def load_settings() -> Settings:
     for k, v in data.items():
         if k in known and v is not None:
             setattr(s, k, v)
+    s.encoder_profiles = normalize_encoder_profiles(
+        data.get("encoder_profiles"),
+        legacy_crf=data.get("crf"),
+        legacy_preset=data.get("preset"),
+    )
+    cpu_profile = s.encoder_profiles["cpu"]
+    s.crf = int(cpu_profile.get("quality", s.crf))
+    s.preset = str(cpu_profile.get("preset", s.preset))
     if previous_rev < 5:
         # 绝对 PTS 会写成很大的 start_time，部分播放器会黑屏或打不开。
         # 旧配置统一迁到 0 起点；需要核对播放器时间轴时仍可在界面临时开启。
         s.keep_pts = False
-    if previous_rev < 4 and int(s.preview_quality or 0) == 0:
-        s.preview_quality = 540
+    if previous_rev < 6:
+        # 预览代理改为按需生成：启动默认原画，用户手动切 540p/720p/1080p
+        # 时才为该素材创建代理。
+        s.preview_quality = 0
     if "task_sheet_pinned" not in data and s.task_sheet_path:
         # 旧版“保存本次路径”没有单独锁定字段；迁移时按已固定处理。
         s.task_sheet_pinned = True
-    s.settings_rev = 5
+    s.settings_rev = 6
     if s.sampling_mode not in ("time", "fps", "frame", "count"):
         s.sampling_mode = "time"
     if s.image_format not in ("jpg", "png"):
@@ -128,6 +186,8 @@ def load_settings() -> Settings:
         s.performance_mode = "custom"
     elif s.performance_mode not in ("auto", "custom"):
         s.performance_mode = "auto"
+    if s.performance_mode == "custom":
+        s.concurrency = 4
     encoders = tuple(key for _, key in ENCODER_CHOICES)
     if s.hardware_encoder not in encoders:
         s.hardware_encoder = "cpu"
@@ -168,7 +228,7 @@ def params_fingerprint(s: Settings) -> str:
     keys = (
         "time_base", "segment_mode", "seg_length", "custom_cuts", "custom_ranges",
         "precision_mode", "snap_policy", "min_tail", "container_mode", "crf", "preset",
-        "keep_pts",
+        "hardware_encoder", "encoder_profiles", "keep_pts",
     )
     payload = {k: getattr(s, k) for k in keys}
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
