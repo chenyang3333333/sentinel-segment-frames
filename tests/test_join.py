@@ -303,6 +303,31 @@ class JoinPlanTest(unittest.TestCase):
         self.assertIn("libx264", text)
         self.assertNotIn("+faststart", text)
 
+    def test_mixed_fps_run_join_reencode_smoke(self):
+        with tempfile.TemporaryDirectory(prefix="join_uniform_fps_") as folder:
+            files = []
+            for name, rate, color in (
+                    ("30fps.mp4", "30", "red"),
+                    ("2997fps.mp4", "30000/1001", "blue")):
+                path = os.path.join(folder, name)
+                rc, err = run_ffmpeg([
+                    "-f", "lavfi", "-i",
+                    f"color=c={color}:s=160x96:r={rate}:d=1",
+                    "-c:v", "libx264", "-threads", "1",
+                    "-bf", "0", "-pix_fmt", "yuv420p",
+                    "-video_track_timescale", "90000", path,
+                ], hard_timeout=25)
+                self.assertEqual(rc, 0, err[-500:])
+                files.append(path)
+            output = os.path.join(folder, "uniform.mp4")
+            result = run_join(
+                files, output, threads=1, file_order=True,
+                settings=Settings(hardware_encoder="cpu"))
+            self.assertEqual(result["mode"], "encode")
+            info = probe_media(output)
+            self.assertAlmostEqual(info.fps_float, 30.0, delta=0.05)
+            self.assertAlmostEqual(info.duration, 2.0, delta=0.15)
+
     def test_mixed_fps_streamcopy_keeps_all_frames(self):
         with tempfile.TemporaryDirectory(prefix="join_mixed_fps_") as folder:
             files = []
@@ -314,7 +339,8 @@ class JoinPlanTest(unittest.TestCase):
                     "-f", "lavfi", "-i",
                     f"color=c={color}:s=160x96:r={rate}:d=1",
                     "-c:v", "libx264", "-threads", "1",
-                    "-bf", "0", "-pix_fmt", "yuv420p", path,
+                    "-bf", "0", "-pix_fmt", "yuv420p",
+                    "-video_track_timescale", "90000", path,
                 ], hard_timeout=25)
                 self.assertEqual(rc, 0, err[-500:])
                 files.append(path)

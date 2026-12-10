@@ -512,32 +512,37 @@ def run_join(paths: list[str], out_path: str,
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
     # 合并优先无损复制；只有帧率不一致时才统一帧率并重编码。
     blocker = _stream_copy_blocker(plan, out_path)
-    if blocker:
-        raise RuntimeError(blocker)
     first_fps = float(getattr(plan.clips[0].info, "fps_float", 0.0) or 0.0)
-    mixed_fps = any(
+    mixed_timing = any(
         abs(float(getattr(clip.info, "fps_float", 0.0) or 0.0) - first_fps) > 1e-6
         for clip in plan.clips[1:])
+    if blocker and not (mixed_timing and "帧率不一致" in blocker):
+        raise RuntimeError(blocker)
     fd, part = tempfile.mkstemp(prefix=".join_video_", suffix=".part.mp4",
                                 dir=os.path.dirname(os.path.abspath(out_path)))
     os.close(fd)
     if on_progress:
-        on_progress(f"开始无损拼接：{len(plan.clips)} 段，共 {plan.duration:.1f}s")
+        on_progress(
+            f"预计 {plan.duration:.1f}s｜{len(plan.clips)} 段，"
+            f"开始{'统一帧率重编码' if mixed_fps else '无损拼接'}")
     rc, err = -1, ""
-    mode = "encode" if mixed_fps else "copy"
-    encoder_used = "" if mixed_fps else "copy"
+    mode = "encode" if mixed_timing else "copy"
+    encoder_used = "" if mixed_timing else "copy"
     fd, list_path = tempfile.mkstemp(
         prefix=".join_", suffix=".ffconcat",
         dir=os.path.dirname(os.path.abspath(out_path)) or ".")
     os.close(fd)
-    _write_concat_list(plan, list_path)
-    if mixed_fps:
+    if mixed_timing:
+        _write_concat_cut_list(plan, list_path)
+    else:
+        _write_concat_list(plan, list_path)
+    if mixed_timing:
         # 所有方向共用首段的项目帧率。fps 滤镜只在这里统一时间轴，输出仍是
         # 一次完整编码，不会先生成大量临时片再二次复制。
         if on_progress:
             on_progress(
-                f"检测到混合帧率，统一为 {plan.fps:.3f} fps 后合成："
-                f"{len(plan.clips)} 段")
+                f"预计 {plan.duration:.1f}s｜检测到混合帧率，统一为 "
+                f"{plan.fps:.3f} fps 后合成：{len(plan.clips)} 段")
         configured = encoder or selected_encoder(settings or Settings())
         chosen_settings = settings or Settings()
         for candidate in encoder_candidates(chosen_settings, configured=configured):

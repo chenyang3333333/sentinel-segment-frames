@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton, QTa
 
 from src.config import Settings, load_settings            # noqa: E402
 from src.planner import Segment                            # noqa: E402
-from src.ui.main_window import MainWindow                 # noqa: E402
+from src.ui.main_window import MainWindow, _JoinTask      # noqa: E402
 
 
 class JobProgressUiTest(unittest.TestCase):
@@ -139,6 +139,21 @@ class JobProgressUiTest(unittest.TestCase):
             w._run_next_merge()
         self.assertEqual(started, ["前", "左", "右"])
         self.assertEqual(w._merge_queue, ["后"])
+
+    def test_merge_task_reports_percent_after_duration_is_known(self):
+        task = _JoinTask([], "out.mp4")
+        messages = []
+        task.signals.progress.connect(
+            lambda _path, text: messages.append(text))
+
+        def fake_join(*_args, **kwargs):
+            kwargs["on_progress"]("预计 100.0s｜开始统一帧率重编码")
+            kwargs["on_ffmpeg_progress"](25.0)
+            return {"output": "out.mp4", "mode": "encode", "encoder": "cpu"}
+
+        with mock.patch("src.ui.main_window.run_join", side_effect=fake_join):
+            task.run()
+        self.assertIn("拼接 25%", messages)
 
     def test_returning_to_background_set_reloads_completed_outputs(self):
         w = self.w
