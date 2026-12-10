@@ -272,8 +272,10 @@ def _stream_copy_blocker(plan: JoinPlan, out_path: str) -> str:
     if any(c.fill_before for c in plan.clips):
         return "片段之间存在接缝缺口，补黑需要重编码，无法无损拼接"
     first = plan.clips[0].info
+    # concat demuxer 会按每段实际包时间戳重新排列时间轴，因此帧率字段不同
+    # 仍可安全地只复制码流；不能放宽编码、分辨率、像素格式和时间基等解码参数。
     fields = ("format_name", "vcodec", "pix_fmt", "width", "height",
-              "fps", "time_base", "rotation")
+              "time_base", "rotation")
     labels = {"vcodec": "视频编码", "pix_fmt": "像素格式", "width": "画面宽度",
               "height": "画面高度", "fps": "帧率", "time_base": "时间基",
               "rotation": "旋转", "format_name": "封装", "acodec": "音频编码"}

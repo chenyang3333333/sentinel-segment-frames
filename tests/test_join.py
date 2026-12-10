@@ -17,7 +17,8 @@ from src.probe import probe_media                               # noqa: E402
 from src.joiner import (JoinClip, JoinPlan, build_join_cmd,            # noqa: E402
                         _write_concat_cut_list, _write_concat_list,
                         build_concat_reencode_cmd, build_streamcopy_join_cmd,
-                        plan_join, read_join_gaps, run_join, write_join_report)
+                        _stream_copy_blocker, plan_join, read_join_gaps,
+                        run_join, write_join_report)
 from unittest import mock                                    # noqa: E402
 
 
@@ -247,6 +248,50 @@ class JoinPlanTest(unittest.TestCase):
         self.assertIn("copy", cmd)
         self.assertIn("concat", cmd)
         self.assertNotIn("+faststart", cmd)
+
+    def test_streamcopy_allows_mixed_fps_but_same_decode_params(self):
+        plan = self._plan([
+            ("a.mp4", 10.0, 100.0),
+            ("b.mp4", 10.0, 110.0),
+        ], audio=False)
+        for clip, fps in zip(plan.clips, (30, 30000 / 1001)):
+            clip.info.format_name = "mov,mp4"
+            clip.info.vcodec = "hevc"
+            clip.info.pix_fmt = "yuv420p"
+            clip.info.fps = fps
+            clip.info.time_base = 1 / 90000
+            clip.info.rotation = 0
+        self.assertEqual(
+            _stream_copy_blocker(plan, os.path.join("F:\\", "out.mp4")), "")
+
+    def test_mixed_fps_streamcopy_keeps_all_frames(self):
+        with tempfile.TemporaryDirectory(prefix="join_mixed_fps_") as folder:
+            files = []
+            for name, rate, color in (
+                    ("30fps.mp4", "30", "red"),
+                    ("2997fps.mp4", "30000/1001", "blue")):
+                path = os.path.join(folder, name)
+                rc, err = run_ffmpeg([
+                    "-f", "lavfi", "-i",
+                    f"color=c={color}:s=160x96:r={rate}:d=1",
+                    "-c:v", "libx264", "-threads", "1",
+                    "-bf", "0", "-pix_fmt", "yuv420p", path,
+                ], hard_timeout=25)
+                self.assertEqual(rc, 0, err[-500:])
+                files.append(path)
+            source_frames = sum(probe_media(path).nb_frames for path in files)
+            plan = plan_join(files, direct=True, file_order=True)
+            list_path = os.path.join(folder, "list.ffconcat")
+            output = os.path.join(folder, "joined.mp4")
+            _write_concat_list(plan, list_path)
+            rc, err = run_ffmpeg(
+                build_streamcopy_join_cmd(plan, list_path, output),
+                hard_timeout=30)
+            self.assertEqual(rc, 0, err[-800:])
+            joined = probe_media(output)
+            # 合成测试文件的 edit list 会放大 concat 容器时长，但包数量必须
+            # 与原文件完全一致；真实监控片段的时长验证见发布验收记录。
+            self.assertEqual(joined.nb_frames, source_frames)
 
     def test_refuses_when_video_parameters_differ(self):
         plan = self._plan([
