@@ -524,7 +524,7 @@ def run_join(paths: list[str], out_path: str,
     if on_progress:
         on_progress(
             f"预计 {plan.duration:.1f}s｜{len(plan.clips)} 段，"
-            f"开始{'统一帧率重编码' if mixed_fps else '无损拼接'}")
+            f"开始{'统一帧率重编码' if mixed_timing else '无损拼接'}")
     rc, err = -1, ""
     mode = "encode" if mixed_timing else "copy"
     encoder_used = "" if mixed_timing else "copy"

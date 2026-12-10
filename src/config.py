@@ -96,6 +96,7 @@ class Settings:
     encoder_profiles: dict[str, dict] = field(default_factory=default_encoder_profiles)
     hardware_encoder: str = "cpu"         # cpu | auto | h264_nvenc | h264_qsv | h264_amf | h264_mf
     merge_encoder: str = ""               # 老配置没有独立选项时沿用原编码器
+    auto_scan_after_merge: bool = False   # 整组合并完成后按素材套自动加入扫描队列
     auto_encoder_choice: str = ""          # 自动模式首次测速后持久化的实际编码器
     auto_encoder_signature: str = ""       # 硬件/驱动/FFmpeg签名，变化后重新测速
     eta_seconds_per_span: float = 0.0      # 跨启动保留的任务耗时/内容秒数

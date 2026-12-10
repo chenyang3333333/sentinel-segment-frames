@@ -924,6 +924,7 @@ class MainWindow(QMainWindow):
         self._merge_run_encoder = ""
         self._merge_run_settings: Settings | None = None
         self._merge_results: list[dict] = []
+        self._merge_auto_scanned: set[str] = set()
         self._auto_detect_done = False
         self._merge_paused = False
         self._merge_stopped = False
@@ -3224,6 +3225,11 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(handler)
             actions.addWidget(btn)
         actions.addStretch(1)
+        self.ck_merge_auto_scan = QCheckBox(
+            "合并完成后自动加入分段并扫描（按套分开）")
+        self.ck_merge_auto_scan.setToolTip(
+            "同一套所有镜头方向都合并成功后，才创建独立素材套并排入扫描队列；\n"
+            "有失败或仍在合并的方向时不会自动扫描。")
         self.btn_merge_pause = QPushButton("暂停")
         self.btn_merge_pause.setEnabled(False)
         self.btn_merge_pause.setToolTip("当前正在运行的合并完成后暂停，不再启动下一条任务")
@@ -3240,6 +3246,7 @@ class MainWindow(QMainWindow):
         tv = QVBoxLayout(task_box)
         tv.setContentsMargins(6, 4, 6, 6)
         tv.addLayout(actions)
+        tv.addWidget(self.ck_merge_auto_scan)
         self.lbl_merge_tasks = QLabel("尚未添加镜头文件夹")
         self.lbl_merge_tasks.setObjectName("hint")
         self.tbl_merge_tasks = QTableWidget(0, 5)
@@ -3974,7 +3981,9 @@ class MainWindow(QMainWindow):
             return False
         task.update(
             merge_root=merge_root, merge_mode=merge_mode,
-            merge_encoder=encoder, input_signature=input_signature, output=output)
+            merge_encoder=encoder, input_signature=input_signature, output=output,
+            auto_scan=bool(getattr(self, "ck_merge_auto_scan", None)
+                           and self.ck_merge_auto_scan.isChecked()))
         task.pop("error", None)
         task["status"] = "处理中"
         task["progress"] = "0%"
@@ -4086,7 +4095,70 @@ class MainWindow(QMainWindow):
         if mode == "重编码" and encoder:
             mode += f"/{encoder}"
         self.log("ok", f"合并完成（{mode}）：{(payload or {}).get('output', '')}")
+        self._maybe_queue_auto_scan(task)
         self._run_next_merge()
+
+    def _maybe_queue_auto_scan(self, completed: dict | None) -> None:
+        """整组方向全部合并后，把该套独立加入扫描队列。"""
+        if not completed or not completed.get("auto_scan"):
+            return
+        source_root = os.path.abspath(
+            completed.get("source_root") or completed.get("folder") or "")
+        source_key = os.path.normcase(source_root)
+        group = [
+            task for task in self._merge_tasks
+            if os.path.normcase(os.path.abspath(
+                task.get("source_root") or task.get("folder") or ""))
+            == source_key
+        ]
+        if not group or any(task.get("status") != "完成" for task in group):
+            return
+        if any(os.path.normcase(os.path.abspath(folder)) == source_key
+               for folder in self._merge_queue):
+            return
+        if source_key in self._merge_auto_scanned:
+            return
+        files = []
+        for task in group:
+            output = str(task.get("output") or "")
+            if not output or not os.path.isfile(output):
+                return
+            files.append(os.path.abspath(output))
+        files = sorted(dict.fromkeys(files), key=os.path.normcase)
+        if not files:
+            return
+        segment_root = self.ed_out.text().strip() or output_root()
+        try:
+            folder = source_set_dir(segment_root, files, create=True)
+        except OSError as exc:
+            self.log("warn", f"自动扫描未能创建分段套：{exc}")
+            return
+        folder_key = os.path.normcase(os.path.abspath(folder))
+        if any(isinstance(work, _SetScan)
+               and os.path.normcase(os.path.abspath(work.folder)) == folder_key
+               for work in self._set_work):
+            self._merge_auto_scanned.add(source_key)
+            return
+        existing = load_session_snapshot(batch_dir=folder)
+        jobs = []
+        marks = {}
+        if existing and set(existing.get("files") or []) == set(files):
+            jobs = existing.get("jobs") or []
+            marks = existing.get("marks") or {}
+        ok, message = save_session_snapshot(
+            jobs, marks, files, batch_dir=folder,
+            context={"output_root": segment_root})
+        if not ok:
+            self.log("warn", f"自动扫描未能保存分段套快照：{message}")
+            return
+        self._set_work.append(_SetScan(tuple(files), folder, {}, force=False))
+        self._merge_auto_scanned.add(source_key)
+        self._save_set_queue()
+        self._refresh_source_set_header()
+        self.log(
+            "info",
+            f"「{os.path.basename(source_root)}」合并完成，已按独立套"
+            f"加入自动扫描队列：{folder}")
 
     def _on_merge_error(self, output: str, message: str) -> None:
         key = os.path.normcase(os.path.abspath(output))
@@ -4269,6 +4341,7 @@ class MainWindow(QMainWindow):
         self.cmb_encoder.blockSignals(False)
         self.cmb_merge_encoder.setCurrentIndex(
             max(0, self.cmb_merge_encoder.findData(s.merge_encoder or s.hardware_encoder)))
+        self.ck_merge_auto_scan.setChecked(bool(s.auto_scan_after_merge))
         self._sync_encoder_combo_text()
         self._profile_encoder = self._resolved_encoder_key()
         self._load_encoder_profile(self._profile_encoder)
@@ -4648,6 +4721,7 @@ class MainWindow(QMainWindow):
         s.preset = str(cpu_profile.get("preset") or "medium")
         s.hardware_encoder = self.cmb_encoder.currentData() or "cpu"
         s.merge_encoder = self.cmb_merge_encoder.currentData() or "cpu"
+        s.auto_scan_after_merge = self.ck_merge_auto_scan.isChecked()
         s.base_wallclock = self.ed_wallclock.text().strip()
         s.verify_after = self.ck_verify.isChecked()
         s.keep_pts = self.ck_keep_pts.isChecked()
