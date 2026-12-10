@@ -1352,13 +1352,18 @@ class MainWindow(QMainWindow):
             if saved is None:
                 continue
             status, ref = saved
-            self._task_results[row] = status.result
+            normalized = (
+                "pending"
+                if status.result == "failed" and status.issues
+                and all(issue[4] for issue in status.issues)
+                else status.result)
+            self._task_results[row] = normalized
             self._task_output_locations[row] = status.locations
             self._task_result_roots[row] = ref[0]
             if status.issues:
                 self._task_issues[row] = {
                     (data[0], data[1]): _TaskIssue(*data) for data in status.issues}
-            if status.result == "completed":
+            if normalized in ("completed", "pending", "failed", "stopped"):
                 self._task_progress_values[row] = 100
 
     def _read_saved_job_result(self, row: int, root: str):
@@ -5906,7 +5911,22 @@ class MainWindow(QMainWindow):
         if not allow_run("scan_all_queue"):
             return
         self._cancel_preview_proxy()
-        if self._viewing_set(self._active_set_scan) or self._current_set_work(_SetScan):
+        if self._viewing_set(self._active_set_scan):
+            return
+        queued_scan = self._current_set_work(_SetScan)
+        if queued_scan is not None:
+            if not self._viewing_set(queued_scan):
+                return
+            # 恢复出的“当前套扫描”不应永远停在跨套队列里。用户再次点扫描
+            # 或空闲启动时，把它从队列提升为当前扫描。
+            try:
+                self._set_work.remove(queued_scan)
+            except ValueError:
+                return
+            self._save_set_queue()
+            self._refresh_source_set_header()
+            self._scan_waiting = False
+            self._begin_set_scan(queued_scan)
             return
         if not self.files:
             QMessageBox.information(self, "提示", "队列里没有视频。")
@@ -5927,6 +5947,11 @@ class MainWindow(QMainWindow):
                 and self._active_set_scan is None):
             self._scan_waiting = False
             self._refresh_scan_buttons()
+            self._begin_set_scan(work)
+            return
+        if not self._task_is_running() and not self._pending_job_rows:
+            # 空闲时直接启动，先落盘再启动会让程序恰好退出时留下永久“排队 1”。
+            self._scan_waiting = False
             self._begin_set_scan(work)
             return
         self._set_work.append(work)
@@ -8620,7 +8645,8 @@ class MainWindow(QMainWindow):
         )
         overall = max(0, min(100, int(round(weighted / denom * 100))))
         self._overall_progress_pct = overall
-        done_tasks = sum(self._task_results.get(row) == "completed" for row in rows)
+        # 只要任务已经产出终态（成功、待调整、失败或停止），它就不再占用队列。
+        done_tasks = sum(row in self._task_results for row in rows)
         cameras = max(1, len(self._active_paths) or len(self.files))
         total_files = len(rows) * cameras
         done_files = min(total_files, len(self._queue_file_done))
@@ -8710,12 +8736,14 @@ class MainWindow(QMainWindow):
         if row == self._starting_job_row:
             return "启动中…"
         result = self._task_results.get(row)
+        if result == "pending":
+            return "待调整"
         if result == "completed":
             return "100%"
         if row in self._pending_job_rows:
             return "排队"
         if result == "failed":
-            return "待调整" if self._task_needs_adjustment(row) else "失败"
+            return "失败"
         if result == "stopped":
             return "已停止"
         running_row = self._running_job_row()
@@ -8751,8 +8779,7 @@ class MainWindow(QMainWindow):
             return
         root = self._task_summary_root()
         counts = Counter(
-            ("pending" if result == "failed" and self._task_needs_adjustment(row) else result)
-            for row, result in self._task_results.items()
+            result for row, result in self._task_results.items()
             if self._task_result_roots.get(row) == root)
         self.task_summary.setVisible(bool(counts))
         self.lbl_task_summary.setText(
@@ -9068,7 +9095,7 @@ class MainWindow(QMainWindow):
             elif row in self._pending_job_rows:
                 manual = self._batch_run_paused and not self._task_is_running()
                 text, enabled = ("开始", True) if manual else ("排队", False)
-            elif result in ("completed", "failed", "stopped"):
+            elif result in ("completed", "pending", "failed", "stopped"):
                 text, enabled = "重试", row not in protected
             elif row in protected:
                 text, enabled = "排队", False
@@ -9628,19 +9655,21 @@ class MainWindow(QMainWindow):
         if not self._task_progress_active:
             return
         ui_row = self._task_ui_row(job_index)
+        if result == "failed" and self._task_needs_adjustment(ui_row):
+            result = "pending"
         self._task_results[ui_row] = result
         self._task_result_roots[ui_row] = self._last_batch
         if job_index == self._current_task_index:
             self._current_task_index = -1
-        if result == "completed":
-            self._task_progress_values[ui_row] = 100
+        # 终态统一记为 100%，队列继续下一条；具体成功/待调整/失败仍由结果列展示。
+        self._task_progress_values[ui_row] = 100
         self._refresh_task_progress_cell(ui_row)
         self._refresh_queue_progress()
         self._sync_job_buttons()
 
     def _on_task_profile(self, job_index: int, profile: dict) -> None:
         ui_row = self._task_ui_row(job_index)
-        if self._task_results.get(ui_row) in ("failed", "stopped"):
+        if self._task_results.get(ui_row) in ("failed", "pending", "stopped"):
             return
         self._task_profiles[ui_row] = dict(profile or {})
         elapsed = float((profile or {}).get("elapsed") or 0.0)
@@ -9927,6 +9956,10 @@ class MainWindow(QMainWindow):
             self._report_consistency()
         if stopped:
             status, level = "已停止", "warn"
+        elif (not ok and any(result == "pending" for result in self._task_results.values())
+              and all(result in ("completed", "pending")
+                      for result in self._task_results.values())):
+            status, level = "完成（有待调整）", "warn"
         elif not ok:
             status, level = "失败", "error"
         elif self._problems:

@@ -427,9 +427,11 @@ class TaskGuardTest(unittest.TestCase):
         os.makedirs(output, exist_ok=True)
         self.w.files = [source]
         self.w.ed_out.setText(output)
+        self.w.worker = object()
         with mock.patch.object(self.w, "_start_batch"), \
                 mock.patch.object(self.w, "_continue_work_queue"):
             self.w.scan_all_queue()
+        self.w.worker = None
         self.assertIn("排队 1", self.w.btn_set_queue.text())
         items = load_set_queue()
         self.assertEqual(len(items), 1)

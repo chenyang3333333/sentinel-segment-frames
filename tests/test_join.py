@@ -264,6 +264,45 @@ class JoinPlanTest(unittest.TestCase):
         self.assertEqual(
             _stream_copy_blocker(plan, os.path.join("F:\\", "out.mp4")), "")
 
+    def test_mixed_fps_join_reencodes_to_uniform_project_fps(self):
+        plan = self._plan([
+            ("a.mp4", 10.0, 100.0),
+            ("b.mp4", 10.0, 110.0),
+        ], audio=False)
+        for clip, fps in zip(plan.clips, (30.0, 30000 / 1001)):
+            clip.info.format_name = "mov,mp4"
+            clip.info.vcodec = "hevc"
+            clip.info.pix_fmt = "yuv420p"
+            clip.info.fps = 30
+            clip.info.fps_float = fps
+            clip.info.time_base = 1 / 90000
+            clip.info.rotation = 0
+        with tempfile.TemporaryDirectory(prefix="join_mixed_encode_") as folder:
+            output = os.path.join(folder, "out.mp4")
+            calls = []
+
+            def fake_ffmpeg(args, **kwargs):
+                calls.append((args, kwargs))
+                with open(args[-1], "wb") as stream:
+                    stream.write(b"encoded")
+                return 0, ""
+
+            with mock.patch("src.joiner.plan_join", return_value=plan), \
+                    mock.patch("src.joiner.run_ffmpeg", side_effect=fake_ffmpeg), \
+                    mock.patch("src.joiner.probe_media",
+                               return_value=SimpleNamespace(duration=20.0)), \
+                    mock.patch("src.joiner.write_join_report",
+                               return_value="report.csv"):
+                result = run_join(
+                    ["a.mp4", "b.mp4"], output,
+                    settings=Settings(hardware_encoder="cpu"))
+        self.assertEqual(result["mode"], "encode")
+        self.assertEqual(result["encoder"], "cpu")
+        text = " ".join(calls[0][0])
+        self.assertIn("fps=30.000000", text)
+        self.assertIn("libx264", text)
+        self.assertNotIn("+faststart", text)
+
     def test_mixed_fps_streamcopy_keeps_all_frames(self):
         with tempfile.TemporaryDirectory(prefix="join_mixed_fps_") as folder:
             files = []

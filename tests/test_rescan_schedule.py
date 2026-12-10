@@ -20,6 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication          # noqa: E402
 
+from dataclasses import replace                    # noqa: E402
 from src.clock import ClockAnchor
 from src.integrity import Defect, IntegrityReport
 from src.paths import source_set_dir
@@ -43,6 +44,12 @@ class RescanScheduleTest(unittest.TestCase):
         isolate(self)
         self.enterContext(mock.patch("src.ui.main_window.save_settings"))
         self.win = MainWindow()
+        # 这些用例验证扫描调度本身，固定四路测试池，避免受测试机空路径
+        # 磁盘探测结果影响。
+        self.win._phase_profile = replace(
+            self.win._phase_profile, scan_workers=RESCAN_LIMIT)
+        self.win._scan_pool.setMaxThreadCount(RESCAN_LIMIT)
+        self.win._clock_pool.setMaxThreadCount(RESCAN_LIMIT)
         self.launched: list[str] = []
         # 不真的跑 OCR：只记录谁被起了，由用例自己模拟完成回调
         self.win._launch_scan = self._fake_launch
@@ -99,8 +106,12 @@ class RescanScheduleTest(unittest.TestCase):
         self.assertEqual(self.win._rescan_total, 6)
         self.assertEqual(self.win._rescan_kind_total,
                          {"clock": 3, "defects": 3})
-        self.assertEqual([kind for _path, kind in self.win._rescan_queue],
-                         ["clock"] * 3)
+        self.assertEqual(
+            len(self.win._rescan_queue) + len(self.win._rescan_inflight), 6)
+        kinds = [kind for _path, kind in self.win._rescan_queue]
+        kinds += list(self.win._rescan_inflight.values())
+        self.assertEqual(kinds.count("clock"), 3)
+        self.assertEqual(kinds.count("defects"), 3)
 
     def test_全队列扫描在处理任务期间只排队(self):
         self.win.files = _paths(2)

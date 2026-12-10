@@ -13,7 +13,7 @@ import re
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from .clock import read_clock, read_clock_boundaries
@@ -23,7 +23,7 @@ from .paths import logs_dir
 from .probe import MediaInfo, probe_media
 from .segmenter import (benchmark_auto_encoder, clear_encoder_failure,
                         encoder_candidates, encoder_codec_args,
-                        mark_encoder_failed)
+                        mark_encoder_failed, selected_encoder)
 
 
 @dataclass
@@ -384,7 +384,7 @@ def build_concat_reencode_cmd(plan: JoinPlan, list_path: str,
         args += ["-an"]
     if threads > 0 and encoder == "cpu":
         args += ["-threads", str(threads)]
-    return [*args, "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_path]
+    return [*args, "-pix_fmt", "yuv420p", out_path]
 
 
 def join_report_path(path: str) -> str:
@@ -510,32 +510,77 @@ def run_join(paths: list[str], out_path: str,
     if cancel is not None and cancel.is_set():
         raise RuntimeError("已取消合并")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
-    # 合并固定为「按视频时间顺序无损拼接」：不补黑、不裁头、不重编码。
+    # 合并优先无损复制；只有帧率不一致时才统一帧率并重编码。
     blocker = _stream_copy_blocker(plan, out_path)
     if blocker:
         raise RuntimeError(blocker)
+    first_fps = float(getattr(plan.clips[0].info, "fps_float", 0.0) or 0.0)
+    mixed_fps = any(
+        abs(float(getattr(clip.info, "fps_float", 0.0) or 0.0) - first_fps) > 1e-6
+        for clip in plan.clips[1:])
     fd, part = tempfile.mkstemp(prefix=".join_video_", suffix=".part.mp4",
                                 dir=os.path.dirname(os.path.abspath(out_path)))
     os.close(fd)
     if on_progress:
         on_progress(f"开始无损拼接：{len(plan.clips)} 段，共 {plan.duration:.1f}s")
     rc, err = -1, ""
-    mode = "copy"
-    encoder_used = "copy"
+    mode = "encode" if mixed_fps else "copy"
+    encoder_used = "" if mixed_fps else "copy"
     fd, list_path = tempfile.mkstemp(
         prefix=".join_", suffix=".ffconcat",
         dir=os.path.dirname(os.path.abspath(out_path)) or ".")
     os.close(fd)
     _write_concat_list(plan, list_path)
-    rc, err = run_ffmpeg(
-        build_streamcopy_join_cmd(plan, list_path, part),
-        on_progress=on_ffmpeg_progress,
-        cancel=cancel,
-        log_path=log_path,
-        hard_timeout=max(1800.0, plan.duration * 20.0),
-        io_paths=tuple(paths) + (out_path,),
-        tag=os.path.basename(out_path),
-    )
+    if mixed_fps:
+        # 所有方向共用首段的项目帧率。fps 滤镜只在这里统一时间轴，输出仍是
+        # 一次完整编码，不会先生成大量临时片再二次复制。
+        if on_progress:
+            on_progress(
+                f"检测到混合帧率，统一为 {plan.fps:.3f} fps 后合成："
+                f"{len(plan.clips)} 段")
+        configured = encoder or selected_encoder(settings or Settings())
+        chosen_settings = settings or Settings()
+        for candidate in encoder_candidates(chosen_settings, configured=configured):
+            if cancel is not None and cancel.is_set():
+                rc = -2
+                break
+            if os.path.exists(part):
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+            candidate_settings = replace(chosen_settings, hardware_encoder=candidate)
+            rc, err = run_ffmpeg(
+                build_concat_reencode_cmd(
+                    plan, list_path, part, preset=preset, crf=crf,
+                    threads=threads, settings=candidate_settings,
+                    encoder=candidate),
+                on_progress=on_ffmpeg_progress,
+                cancel=cancel,
+                log_path=log_path,
+                hard_timeout=max(1800.0, plan.duration * 20.0),
+                io_paths=tuple(paths) + (out_path,),
+                tag=os.path.basename(out_path),
+                kind="encode" if candidate == "cpu" else "gpu",
+            )
+            if (rc == 0 and os.path.isfile(part)
+                    and os.path.getsize(part) > 0):
+                clear_encoder_failure(candidate)
+                encoder_used = candidate
+                break
+            if candidate != "cpu":
+                err += f"\n硬件编码 {candidate} 失败，回退 CPU"
+                mark_encoder_failed(chosen_settings, candidate)
+    else:
+        rc, err = run_ffmpeg(
+            build_streamcopy_join_cmd(plan, list_path, part),
+            on_progress=on_ffmpeg_progress,
+            cancel=cancel,
+            log_path=log_path,
+            hard_timeout=max(1800.0, plan.duration * 20.0),
+            io_paths=tuple(paths) + (out_path,),
+            tag=os.path.basename(out_path),
+        )
     if list_path:
         try:
             os.remove(list_path)

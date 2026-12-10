@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -84,6 +85,30 @@ class JobProgressUiTest(unittest.TestCase):
         w.btn_join.setEnabled(False)
         w._on_tab_changed(0)
         self.assertTrue(w.btn_join.isEnabled())
+
+    def test_failed_terminal_result_still_counts_queue_task_done(self):
+        w = self.w
+        w._task_progress_active = False
+        w._queue_rows = [0, 1]
+        w._task_run_rows = [0, 1]
+        w._task_results = {0: "completed", 1: "failed"}
+        w._task_progress_values = {0: 100, 1: 100}
+        w._refresh_queue_progress()
+        self.assertIn("任务 2/2", w.progress.format())
+
+    def test_pending_adjustment_is_terminal_and_releases_current_task(self):
+        w = self.w
+        w._task_progress_active = True
+        w._task_run_rows = [0, 1]
+        w._queue_rows = [0, 1]
+        w._current_task_index = 0
+        w._task_issues = {
+            0: {("前.mp4", 1): SimpleNamespace(pending=True)}
+        }
+        w._on_task_finished(0, "failed")
+        self.assertEqual(w._task_results[0], "pending")
+        self.assertEqual(w._task_progress_values[0], 100)
+        self.assertEqual(w._current_task_index, -1)
 
     def test_merge_task_table_has_batch_total_progress(self):
         w = self.w
