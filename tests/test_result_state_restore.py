@@ -91,6 +91,23 @@ class ResultStateRestoreTest(unittest.TestCase):
         self.assertEqual(w._task_results[0], "completed")
         self.assertEqual(w._task_results[1], "completed")
 
+    def test_other_set_shows_its_finished_status_not_waiting_for_background(self):
+        w = self.w
+        w._active_paths = [os.path.join(self.tmp, "正在后台.mp4")]
+        w._jobs_running_in_other_set = [{"no": 1}]
+        w._task_results = {0: "completed"}
+        self.assertEqual(w._task_progress_text(0), "100%")
+        self.assertEqual(w._task_progress_text(1), "未开始")
+
+    def test_background_set_shows_finished_rows_and_only_unknown_row_waits(self):
+        w = self.w
+        w._active_paths = list(w.files)
+        w._jobs_running_in_other_set = list(w._jobs)
+        w._task_results = {0: "completed"}
+        w._current_task_index = -1
+        self.assertEqual(w._task_progress_text(0), "100%")
+        self.assertEqual(w._task_progress_text(1), "待核对")
+
 
 if __name__ == "__main__":
     unittest.main()

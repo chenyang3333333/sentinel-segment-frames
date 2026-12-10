@@ -18,8 +18,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.ffmpeg_bin import supervise                       # noqa: E402
-from src.proc_guard import (GATE, _Gate, auto_limit, compute_slots, encode_threads, kill_all,   # noqa: E402
-                            live_pids, register, resolve_low_spec,
+from src.proc_guard import (GATE, _Gate, auto_limit, compute_slots, encode_threads, is_paused, kill_all,   # noqa: E402
+                            live_pids, register, resolve_low_spec, resume_all, suspend_all,
                             set_encode_thread_cap, set_limit, unregister)
 
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -55,6 +55,27 @@ class WatchdogTest(unittest.TestCase):
         rc = supervise(proc, beat, None, 30.0, 0, time.monotonic())
         self.assertIsNone(rc)
         self.assertEqual(proc.returncode, 0)
+
+    def test_pause_time_does_not_trigger_stall_watchdog(self):
+        from unittest import mock
+
+        proc = _spawn("import time; time.sleep(0.8)")
+        calls = [0]
+
+        def paused() -> bool:
+            calls[0] += 1
+            return calls[0] <= 5
+
+        try:
+            with mock.patch("src.ffmpeg_bin.is_paused", side_effect=paused):
+                rc = supervise(proc, [time.monotonic()], None, 0.15, 0,
+                               time.monotonic())
+            self.assertIsNone(rc)
+            self.assertEqual(proc.wait(2), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
     def test_cancel_while_queued_stops_immediately(self):
         proc = _spawn("import time; time.sleep(30)")
@@ -190,6 +211,23 @@ class GateTest(unittest.TestCase):
         with mock.patch("src.proc_guard._kill_pid") as kill:
             self.assertEqual(kill_all(output_only=True), 1)
         kill.assert_called_once_with(231)
+
+    def test_suspend_and_resume_only_output_processes(self):
+        from unittest import mock
+
+        register(231, "分段")
+        register(232, "逐帧预览", cancel_with_output=False)
+        self.addCleanup(unregister, 231)
+        self.addCleanup(unregister, 232)
+        self.addCleanup(resume_all)
+        with mock.patch("src.proc_guard._set_process_suspended",
+                        return_value=True) as change:
+            self.assertEqual(suspend_all(output_only=True), 1)
+            self.assertTrue(is_paused())
+            change.assert_called_once_with(231, True)
+            self.assertEqual(resume_all(output_only=True), 1)
+            self.assertFalse(is_paused())
+            self.assertEqual(change.call_args_list[-1].args, (231, False))
 
     def test_cancelled_request_cannot_take_an_available_slot(self):
         gate = _Gate()

@@ -43,7 +43,7 @@ class JoinPlanTest(unittest.TestCase):
         reset_encoder_failures()
         self.addCleanup(reset_encoder_failures)
 
-    def test_file_time_order_skips_osd_and_reports_no_clock(self):
+    def test_file_name_number_order_skips_osd_and_reports_no_clock(self):
         with tempfile.TemporaryDirectory() as folder:
             names = ("镜头10.mp4", "镜头2.mp4", "镜头1.mp4")
             files = [os.path.join(folder, name) for name in names]
@@ -55,7 +55,7 @@ class JoinPlanTest(unittest.TestCase):
             result = plan_join(files, probe=lambda path: _info(path, 3), clock=read,
                                boundaries=read, file_order=True)
             read.assert_not_called()
-            # 按文件名编号自然排序：镜头1 → 镜头2 → 镜头10，不依赖修改时间。
+            # 按文件名编号自然排序：镜头1 → 镜头2 → 镜头10。
             self.assertEqual([os.path.basename(clip.path) for clip in result.clips],
                              [names[2], names[1], names[0]])
             self.assertEqual(result.duration, 9)

@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from .paths import app_dir, long_path, resource_dir
 from .proc_guard import (DEFAULT_HARD_SECONDS, DEFAULT_STALL_SECONDS, GATE, STALLS,
                          acquire_volumes, attach_media_process, register,
-                         release_volumes, unregister, wait_for_memory)
+                         is_paused, release_volumes, unregister, wait_for_memory)
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 # 子进程一律降到「低于正常」优先级：切段/抽帧都是长跑，别跟界面抢 CPU，
@@ -240,6 +240,7 @@ def supervise(proc: subprocess.Popen, beat: list[float],
       · 总耗时超过 hard 秒                    → 慢到没意义，掐掉，返回 -4
     ffmpeg 带 -progress pipe:1 时每 0.5s 必有一行，所以 beat 停住就是真卡了。
     """
+    paused_at = 0.0
     while True:
         if proc.poll() is not None:
             return None
@@ -247,6 +248,17 @@ def supervise(proc: subprocess.Popen, beat: list[float],
             _stop(proc)
             return -2
         now = time.monotonic()
+        if is_paused():
+            if paused_at <= 0.0:
+                paused_at = now
+            time.sleep(0.2)
+            continue
+        if paused_at > 0.0:
+            # 进程挂起期间没有进度输出，恢复后把这段时间从心跳和硬上限中扣除。
+            paused_seconds = now - paused_at
+            beat[0] += paused_seconds
+            started += paused_seconds
+            paused_at = 0.0
         idle = now - beat[0]
         if stall and idle > stall:
             _stop(proc)

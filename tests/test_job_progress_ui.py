@@ -86,6 +86,51 @@ class JobProgressUiTest(unittest.TestCase):
         w._on_tab_changed(0)
         self.assertTrue(w.btn_join.isEnabled())
 
+    def test_switch_set_allowed_while_only_merge_runs(self):
+        w = self.w
+        w.worker = None
+        w._task_progress_active = False
+        merge_task = object()
+        w._merge_active["合并中"] = merge_task
+        w._join_task = merge_task
+        w._merge_paused = True
+        self.assertTrue(w._can_switch_source_set())
+        w._merge_active.clear()
+        w._join_task = None
+        w._merge_paused = False
+
+    def test_switch_set_allowed_while_background_scan_runs(self):
+        w = self.w
+        w.worker = object()
+        w._task_progress_active = False
+        w._active_set_scan = object()
+        self.assertTrue(w._can_switch_source_set())
+        w._active_set_scan = None
+        w.worker = None
+
+    def test_delete_job_and_outputs_allowed_while_only_merge_runs(self):
+        w = self.w
+        w.worker = None
+        w._task_progress_active = False
+        w._task_run_rows.clear()
+        w._pending_job_rows.clear()
+        merge_task = object()
+        w._merge_active["合并中"] = merge_task
+        w._join_task = merge_task
+        w._merge_paused = True
+        w.tbl_jobs.selectRow(1)
+        with mock.patch.object(
+                QMessageBox, "question",
+                return_value=QMessageBox.StandardButton.Yes), \
+                mock.patch("src.ui.main_window.collect_task_outputs",
+                           return_value=([], [])), \
+                mock.patch.object(w, "_remove_saved_job_rows"):
+            w.del_job()
+        self.assertEqual([job["no"] for job in w._jobs], [1])
+        w._merge_active.clear()
+        w._join_task = None
+        w._merge_paused = False
+
     def test_failed_terminal_result_still_counts_queue_task_done(self):
         w = self.w
         w._task_progress_active = False

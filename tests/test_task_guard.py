@@ -398,6 +398,18 @@ class TaskGuardTest(unittest.TestCase):
         self.assertNotIn(os.path.join(self.tmp, "已删除.mp4"), data["scan_records"])
         self.assertEqual(data["scan_records"][a]["jumps"][0]["delta"], 2.0)
 
+    def test_set_snapshot_can_use_background_files_instead_of_visible_files(self):
+        visible = os.path.join(self.tmp, "099.mp4")
+        background = os.path.join(self.tmp, "101.mp4")
+        self.w.files = [visible]
+        with mock.patch("src.ui.main_window.save_session_snapshot",
+                        return_value=(True, "")) as save, \
+                mock.patch.object(self.w, "_remember_source_set"), \
+                mock.patch.object(self.w, "_refresh_source_set_header"):
+            self.assertTrue(self.w._save_set_tasks(
+                os.path.join(self.tmp, "101"), [{"no": 1}], [background]))
+        self.assertEqual(save.call_args.args[2], [background])
+
     def test_parallel_scan_starts_while_output_running_when_enabled(self):
         source = os.path.join(self.tmp, "前.mp4")
         with open(source, "wb") as f:
@@ -523,7 +535,7 @@ class TaskGuardTest(unittest.TestCase):
         self.assertTrue(w._track_data[str(right)]["clock_done"])
         self.assertEqual(load_session_snapshot(batch_dir=roots[0])["jobs"][0]["name"], "旧套正在处理")
         w._set_task_progress(0, 60)
-        self.assertEqual(w.tbl_jobs.item(0, 5).text(), "待核对")
+        self.assertEqual(w.tbl_jobs.item(0, 5).text(), "未开始")
         self.assertIn("旧套正在处理", w.progress.toolTip())
         w.start_job_one(0)
         self.assertEqual(list(w._pending_job_rows), [1])
@@ -648,6 +660,17 @@ class TaskGuardTest(unittest.TestCase):
             button.click()
             launch.assert_called_once_with("both", only_row=1)
 
+    def test_worker_pause_suspends_and_resumes_current_processes(self):
+        worker = JobWorker([], Settings(), self.tmp)
+        with mock.patch("src.worker.suspend_all", return_value=2) as suspend:
+            worker.pause()
+        suspend.assert_called_once_with(output_only=True)
+        self.assertFalse(worker._pause.is_set())
+        with mock.patch("src.worker.resume_all", return_value=2) as resume:
+            worker.resume()
+        resume.assert_called_once_with(output_only=True)
+        self.assertTrue(worker._pause.is_set())
+
     def test_paused_batch_can_manually_start_a_queued_row(self):
         w = self.w
         w._jobs = [{"no": 1}, {"no": 2}]
@@ -665,10 +688,14 @@ class TaskGuardTest(unittest.TestCase):
     def test_merge_pause_requires_current_task_then_resumes_queue(self):
         self.w._merge_queue = ["a", "b"]
         self.w._join_task = mock.Mock()
-        self.w.toggle_merge_pause()
+        with mock.patch("src.ui.main_window.suspend_all", return_value=2) as suspend:
+            self.w.toggle_merge_pause()
+        suspend.assert_called_once_with(output_only=True)
         self.assertTrue(self.w._merge_paused)
         self.assertEqual(self.w.btn_merge_pause.text(), "继续")
-        self.w.toggle_merge_pause()
+        with mock.patch("src.ui.main_window.resume_all", return_value=2) as resume:
+            self.w.toggle_merge_pause()
+        resume.assert_called_once_with(output_only=True)
         self.assertFalse(self.w._merge_paused)
         self.assertEqual(self.w.btn_merge_pause.text(), "暂停")
 

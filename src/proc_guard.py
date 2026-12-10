@@ -13,6 +13,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import os
+import signal
 import threading
 import time
 from collections import deque
@@ -61,6 +62,9 @@ class _Waiter:
 
 _LIVE: dict[int, tuple[str, float, bool]] = {}   # pid → (标签, 启动时间, 随输出取消)
 _LIVE_LOCK = threading.Lock()
+_PAUSED = threading.Event()
+_PAUSE_LOCK = threading.Lock()
+_SUSPENDED: set[int] = set()
 _THREAD_CAP: int | None = None
 _THREAD_CAP_LOCK = threading.Lock()
 
@@ -1074,11 +1078,15 @@ def limit() -> int:
 def register(pid: int, tag: str = "", *, cancel_with_output: bool = True) -> None:
     with _LIVE_LOCK:
         _LIVE[pid] = (tag or "ffmpeg", time.time(), cancel_with_output)
+    if _PAUSED.is_set() and cancel_with_output:
+        _suspend_pid(pid)
 
 
 def unregister(pid: int) -> None:
     with _LIVE_LOCK:
         _LIVE.pop(pid, None)
+    with _PAUSE_LOCK:
+        _SUSPENDED.discard(pid)
 
 
 def live_pids() -> list[tuple[int, str, float]]:
@@ -1106,6 +1114,78 @@ def _kill_pid(pid: int) -> None:
             os.kill(pid, 9)
         except OSError:
             pass
+
+
+def _set_process_suspended(pid: int, suspended: bool) -> bool:
+    """暂停或恢复一个仍在运行的子进程。"""
+    if os.name != "nt":
+        try:
+            os.kill(pid, signal.SIGSTOP if suspended else signal.SIGCONT)
+            return True
+        except OSError:
+            return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    ntdll = ctypes.WinDLL("ntdll")
+    fn = ntdll.NtSuspendProcess if suspended else ntdll.NtResumeProcess
+    fn.argtypes = [ctypes.c_void_p]
+    fn.restype = ctypes.c_long
+    handle = kernel.OpenProcess(0x0800, False, pid)  # PROCESS_SUSPEND_RESUME
+    if not handle:
+        return False
+    try:
+        return fn(handle) == 0
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _suspend_pid(pid: int) -> bool:
+    with _PAUSE_LOCK:
+        if pid in _SUSPENDED:
+            return False
+        if not _set_process_suspended(pid, True):
+            return False
+        _SUSPENDED.add(pid)
+        return True
+
+
+def _resume_pid(pid: int) -> bool:
+    with _PAUSE_LOCK:
+        if pid not in _SUSPENDED:
+            return False
+        if not _set_process_suspended(pid, False):
+            return False
+        _SUSPENDED.discard(pid)
+        return True
+
+
+def is_paused() -> bool:
+    return _PAUSED.is_set()
+
+
+def suspend_all(*, output_only: bool = False) -> int:
+    """立即挂起当前媒体进程，保留进程现场供继续时恢复。"""
+    _PAUSED.set()
+    with _LIVE_LOCK:
+        pids = [pid for pid, (_, _, output) in _LIVE.items() if output or not output_only]
+    return sum(1 for pid in pids if _suspend_pid(pid))
+
+
+def resume_all(*, output_only: bool = False) -> int:
+    """恢复由 suspend_all 挂起的进程。"""
+    _PAUSED.clear()
+    with _PAUSE_LOCK:
+        pids = list(_SUSPENDED)
+    resumed = 0
+    for pid in pids:
+        with _LIVE_LOCK:
+            output = _LIVE.get(pid, ("", 0.0, True))[2]
+        if output_only and not output:
+            continue
+        resumed += int(_resume_pid(pid))
+    return resumed
 
 
 def kill_all(*, output_only: bool = False) -> int:

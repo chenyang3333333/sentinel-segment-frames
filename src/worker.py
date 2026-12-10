@@ -40,7 +40,7 @@ from .planner import (PlanStats, Segment, parse_ranges, plan, plan_ranges,
                       resolve_targets)
 from .preflight import PreflightError, check_writable, free_gb
 from .proc_guard import (GATE, STALLS, kill_all,
-                         live_pids, resolve_low_spec,
+                         live_pids, resolve_low_spec, resume_all, suspend_all,
                          available_memory_gb as _available_memory_gb,
                          set_encode_thread_cap)
 from .probe import keyframe_stats, list_keyframes, probe_media, verify_segment
@@ -307,15 +307,19 @@ class JobWorker(QThread):
     # ---------- 控制 ----------
     def pause(self) -> None:
         self._pause.clear()
-        self.log_signal.emit("info", "已暂停：当前段结束后不再启动新段")
+        count = suspend_all(output_only=True)
+        self.log_signal.emit(
+            "info", f"已暂停：{count} 个当前进程已立即挂起，继续时从原位置接着跑")
 
     def resume(self) -> None:
+        count = resume_all(output_only=True)
         self._pause.set()
-        self.log_signal.emit("info", "已继续")
+        self.log_signal.emit("info", f"已继续：恢复 {count} 个进程")
 
     def cancel(self) -> None:
         self._cancel.set()
         self._pause.set()
+        resume_all(output_only=True)
         self.log_signal.emit("warn", "正在停止，等待当前 ffmpeg 退出…")
         threading.Thread(target=self._force_stop, daemon=True).start()
 
