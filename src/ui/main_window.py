@@ -55,6 +55,7 @@ from ..probe import keyframe_stats, list_keyframes, probe_media
 from ..preview_proxy import build as build_proxy, ready as proxy_ready
 from ..preview_proxy import clear_cache as clear_proxy_cache
 from ..ffmpeg_bin import preview_media_commands
+from ..holiday import christmas_egg_active, milliseconds_until_next_day
 from ..proc_guard import (GATE, available_memory_gb, compute_slots, disk_kind, encode_threads,
                           kill_all, resolve_low_spec, set_resource_policy, total_memory_gb)
 from ..quality import pct_to_qv
@@ -70,6 +71,7 @@ from ..verify import (audit_batch_output, audit_report_markdown,
                       manifest_dirs, verify_task)
 from ..worker import JobWorker
 from .resource_policy import configure_thread_pools, release_idle_resources
+from .holiday_overlay import SnowOverlay
 from .styles import dark_qss
 from .task_geometry import TaskGeometryCache
 from .update_controls import UpdateControls
@@ -963,6 +965,7 @@ class MainWindow(QMainWindow):
         # 这个字段必须在 _build_ui/_apply_settings 之前就存在。
         self._preview_priority_until = 0.0
         self._build_ui()
+        self._install_christmas_egg()
         self._apply_settings()
         self._activate_phase("idle", log=False)
         self._resource_timer = QTimer(self)
@@ -2974,6 +2977,7 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._place_christmas_egg()
         compact = event.size().height() < 820 or event.size().width() < 1250
         if hasattr(self, "_log_fold") and compact != getattr(self, "_compact_folds", None):
             self._compact_folds = compact
@@ -3934,9 +3938,18 @@ class MainWindow(QMainWindow):
                         == os.path.normcase(set_name)):
                     raise OSError(
                         f"有不同来源同名的素材套「{set_name}」，请分开选择输出根目录")
+            def allowed_merge_entry(entry: str) -> bool:
+                path = os.path.join(output_dir, entry)
+                if not os.path.isfile(path):
+                    return False
+                return bool(
+                    re.fullmatch(r"[左右前后]_merged\.mp4", entry, re.IGNORECASE)
+                    or re.fullmatch(
+                        r"\.(?:join_video_.*\.part\.mp4|join_.*\.ffconcat)",
+                        entry, re.IGNORECASE))
+
             if os.path.isdir(output_dir) and any(
-                    not re.fullmatch(r"[左右前后]_merged\.mp4", entry, re.IGNORECASE)
-                    or not os.path.isfile(os.path.join(output_dir, entry))
+                    not allowed_merge_entry(entry)
                     for entry in os.listdir(output_dir)):
                 raise OSError(f"同名输出目录已有其他内容，请选择空目录：{output_dir}")
             input_signature = []
@@ -6951,6 +6964,33 @@ class MainWindow(QMainWindow):
         track_h = max(70, inner_total - video_h)
         self.split_right_inner.setSizes([video_h, track_h])
         self.split_right.setSizes([inner_total, log_h])
+
+    def _install_christmas_egg(self) -> None:
+        """仅当程序在 12 月 25 日启动时触发的本地彩蛋。"""
+        parent = self.centralWidget()
+        self._christmas_overlay = SnowOverlay(parent)
+        self._christmas_expiry_timer = QTimer(self)
+        self._christmas_expiry_timer.setSingleShot(True)
+        self._christmas_expiry_timer.timeout.connect(self._expire_christmas_egg)
+        QTimer.singleShot(900, self._check_christmas_egg)
+
+    def _check_christmas_egg(self) -> None:
+        if not christmas_egg_active():
+            return
+        self.setWindowTitle(f"{APP_NAME} {TOOL_VERSION} 🎄")
+        self._place_christmas_egg()
+        self._christmas_overlay.start_effect(6_000)
+        self._christmas_expiry_timer.start(milliseconds_until_next_day())
+
+    def _expire_christmas_egg(self) -> None:
+        self.setWindowTitle(f"{APP_NAME} {TOOL_VERSION}")
+        self._christmas_overlay.stop_effect()
+
+    def _place_christmas_egg(self) -> None:
+        overlay = getattr(self, "_christmas_overlay", None)
+        if overlay is None:
+            return
+        overlay.resize_to_parent()
 
     # ------------------------------------------------------------ 轨道滚动条
     def _sync_hscroll(self) -> None:
