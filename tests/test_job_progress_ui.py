@@ -77,6 +77,14 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertGreaterEqual(table.viewport().height(), row_height * 4)
         self.assertLess(table.viewport().height(), row_height * 5)
 
+    def test_entering_merge_tab_reenables_start_button(self):
+        w = self.w
+        w._merge_queue = []
+        w._merge_active.clear()
+        w.btn_join.setEnabled(False)
+        w._on_tab_changed(0)
+        self.assertTrue(w.btn_join.isEnabled())
+
     def test_merge_task_table_has_batch_total_progress(self):
         w = self.w
         w._merge_tasks = [

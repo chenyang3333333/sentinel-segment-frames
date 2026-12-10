@@ -4096,6 +4096,7 @@ class MainWindow(QMainWindow):
         if index == 0:
             self.refresh_merge_tasks()
             self.refresh_merge_results()
+            self._refresh_merge_start_button()
         elif index == 2:
             self.refresh_frame_jobs()
 
@@ -6262,6 +6263,7 @@ class MainWindow(QMainWindow):
         self.log("info", f"{summary}：{file_total} 个视频"
                          f"（画面时钟跳变 {n_jump} 处，码流异常 {n_def} 处）")
         self._activate_phase("idle", log=False)
+        self._refresh_merge_start_button()
         QTimer.singleShot(0, self._continue_work_queue)
 
     def _on_rescan_clock(self, path: str, anchor) -> None:
