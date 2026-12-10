@@ -12,6 +12,7 @@
 - 101 的错误快照已备份并修复为四路 101 成品路径。
 - 111 项回归通过；两个最终 EXE 自检通过，`dist` 已替换：单文件 233265071 字节，SHA256 `D9E156CB25CAE4AFE9761116C12A12CA32ECCBCFF44D1B9ED2A33EE4834FF350`；目录版 EXE 7935590 字节，SHA256 `3C22CF338EE89968BC42321D48CF3FED60196F268410633858C482C4D02EA587`。
 - 旧 2.0.0 程序文件备份在 `build/local-release-2.0.1/previous-dist-2.0.0`；配置、任务快照、缓存、日志和输出保留。
+- 源码 `main` 与标签 `v2.0.1` 已同步 GitHub；Release `v2.0.1` 已上传 `SentinelSegmentFrames-2.0.1.exe`，233265071 字节，SHA256 `D9E156CB25CAE4AFE9761116C12A12CA32ECCBCFF44D1B9ED2A33EE4834FF350`，GitHub 附件状态为 `uploaded`。
 
 ## 2026-12-10 2.0.0
 
