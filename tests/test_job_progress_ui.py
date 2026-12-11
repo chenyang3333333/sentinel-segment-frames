@@ -259,6 +259,27 @@ class JobProgressUiTest(unittest.TestCase):
         worker.cancel.assert_called_once_with()
         w.worker = None
 
+    def test_segment_activity_refreshes_phase_watchdog(self):
+        w = self.w
+        w._active_phase = "segment"
+        w._phase_progress_at["segment"] = time.monotonic() - 31.0
+        w._phase_watchdog_empty_since = time.monotonic() - 3.0
+        w._on_segment_activity()
+        self.assertGreater(w._phase_progress_at["segment"], time.monotonic() - 1.0)
+        self.assertEqual(w._phase_watchdog_empty_since, 0.0)
+
+    def test_cancelled_file_is_not_recorded_as_failure_issue(self):
+        w = self.w
+        w.worker = mock.Mock(cancelled=True)
+        w._problems = []
+        w._task_issues.clear()
+        w._current_task_index = -1
+        w._on_task_started(0, 1)
+        w._on_file_done(0, False, "已停止")
+        self.assertFalse(w._task_issues.get(0))
+        self.assertFalse(any(kind == "失败" for kind, _ in w._problems))
+        w.worker = None
+
     def test_completion_notification_uses_tray_when_window_in_background(self):
         w = self.w
         tray = mock.Mock()
@@ -283,6 +304,76 @@ class JobProgressUiTest(unittest.TestCase):
         w._merge_active.clear()
         w._join_task = None
         w._merge_paused = False
+
+    def test_merge_runtime_limit_pauses_and_resumes_immediately(self):
+        class Runner:
+            def __init__(self):
+                self.paused = False
+
+            def pause(self):
+                self.paused = True
+
+            def resume(self):
+                self.paused = False
+
+        w = self.w
+        runners = {f"out{i}": Runner() for i in range(4)}
+        w._merge_active = runners
+
+        w._balance_merge_runtime(2)
+        self.assertEqual(
+            [runner.paused for runner in runners.values()],
+            [False, False, True, True])
+
+        w._balance_merge_runtime(4)
+        self.assertEqual(
+            [runner.paused for runner in runners.values()],
+            [False, False, False, False])
+        w._merge_active.clear()
+
+    def test_custom_merge_change_updates_all_queued_set_snapshots(self):
+        w = self.w
+        w.settings.performance_mode = "custom"
+        w.settings.merge_concurrency = 4
+        w.settings.merge_scan_concurrency = 4
+        w.sp_merge_conc.setValue(2)
+        w.sp_merge_scan.setValue(3)
+        w._merge_run_settings = replace(
+            w.collect_settings(), merge_concurrency=4,
+            merge_scan_concurrency=4)
+        w.settings.merge_concurrency = 4
+        w.settings.merge_scan_concurrency = 4
+        w._merge_active = {"active": SimpleNamespace(paused=False)}
+        queued = [
+            _SetMerge((), f"set{i}", [], [], replace(w.settings),
+                      self.tmp, w.cmb_merge_mode.currentData() or "",
+                      w.cmb_merge_encoder.currentData() or "")
+            for i in range(2)
+        ]
+        w._set_work = list(queued)
+        with mock.patch.object(w, "_run_next_merge") as run:
+            w._on_runtime_concurrency_changed()
+        self.assertTrue(all(
+            work.settings.merge_concurrency == 2
+            and work.settings.merge_scan_concurrency == 3
+            for work in queued))
+        self.assertEqual(w._merge_run_settings.merge_concurrency, 2)
+        self.assertEqual(w._merge_dispatch_cap, 2)
+        run.assert_called_once_with()
+        w._merge_active.clear()
+        w._set_work.clear()
+        w._merge_run_settings = None
+
+    def test_single_merge_task_can_pause_late_process_without_restart(self):
+        task = _JoinTask([], os.path.join(self.tmp, "out.mp4"))
+        with mock.patch("src.ui.main_window.suspend_pid") as suspend, \
+                mock.patch("src.ui.main_window.resume_pid") as resume:
+            task.pause()
+            task._on_process(1234)
+            suspend.assert_called_once_with(1234)
+            task.resume()
+            resume.assert_called_once_with(1234)
+            self.assertFalse(task.paused)
 
     def test_switch_set_allowed_while_background_scan_runs(self):
         w = self.w
@@ -1066,7 +1157,7 @@ class JobProgressUiTest(unittest.TestCase):
                         return_value=20.0):
             self.assertEqual(w._memory_limited_workers(4), 4)
 
-    def test_running_custom_merge_concurrency_ramps_after_change(self):
+    def test_running_custom_merge_concurrency_applies_immediately(self):
         w = self.w
         w.settings.performance_mode = "custom"
         w.settings.merge_concurrency = 2
@@ -1075,12 +1166,11 @@ class JobProgressUiTest(unittest.TestCase):
         w._merge_active["active"] = object()
         w._merge_dispatch_cap = 2
         w.sp_merge_conc.setValue(2)
-        with mock.patch("src.ui.main_window.QTimer.singleShot") as later:
+        with mock.patch.object(w, "_run_next_merge") as run:
             w.sp_merge_conc.setValue(4)
-        self.assertEqual(w._merge_dispatch_cap, 2)
+        self.assertEqual(w._merge_dispatch_cap, 4)
         self.assertEqual(w.settings.merge_concurrency, 4)
-        later.assert_called_once()
-        self.assertEqual(later.call_args.args[0], 8000)
+        run.assert_called_once_with()
         w._merge_active.clear()
 
     def test_auto_profile_aggressively_fills_page_concurrency(self):

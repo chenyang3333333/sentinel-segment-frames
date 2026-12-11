@@ -17,7 +17,8 @@ from contextvars import ContextVar
 from .paths import app_dir, long_path, resource_dir
 from .proc_guard import (DEFAULT_HARD_SECONDS, DEFAULT_STALL_SECONDS, GATE, STALLS,
                          acquire_volumes, attach_media_process, register,
-                         is_paused, release_volumes, unregister, wait_for_memory)
+                         is_paused, pid_is_suspended, release_volumes, unregister,
+                         wait_for_memory)
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 # 子进程一律降到「低于正常」优先级：切段/抽帧都是长跑，别跟界面抢 CPU，
@@ -310,7 +311,7 @@ def supervise(proc: subprocess.Popen, beat: list[float],
             _stop(proc)
             return -2
         now = time.monotonic()
-        if is_paused():
+        if is_paused() or pid_is_suspended(proc.pid):
             if paused_at <= 0.0:
                 paused_at = now
             time.sleep(0.2)
@@ -341,6 +342,7 @@ def supervise(proc: subprocess.Popen, beat: list[float],
 def run_ffmpeg(
     args: list[str],
     on_progress: Callable[[float], None] | None = None,
+    on_process: Callable[[int], None] | None = None,
     cancel: threading.Event | None = None,
     log_path: str | None = None,
     stall_timeout: float | None = None,
@@ -398,6 +400,8 @@ def run_ffmpeg(
         )
         attach_media_process(proc)
         register(proc.pid, tag or (args[-1] if args else "ffmpeg"))
+        if on_process is not None:
+            on_process(proc.pid)
         beat = [time.monotonic()]
 
         def _read_progress() -> None:

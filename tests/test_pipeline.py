@@ -116,6 +116,33 @@ class PipelineTest(unittest.TestCase):
         self.assertLess(min(t for _, t in frame_starts), max(cut_ends),
                         "抽帧没有和切段重叠，还是两段式")
 
+    def test_segment_progress_emits_phase_heartbeat(self):
+        """长段编码期间必须持续发心跳，不能等整段完成才通知界面。"""
+        seg, row = _seg(1), _row(1, self.tmp)
+        out = os.path.join(self.tmp, "seg0001.mp4")
+        heartbeats: list[float] = []
+        self.w.segment_activity.connect(
+            lambda: heartbeats.append(time.monotonic()),
+            Qt.ConnectionType.DirectConnection)
+
+        def _fake_seg(info, sg, out_path, ext, settings, **kwargs):
+            progress = kwargs.get("on_progress")
+            self.assertIsNotNone(progress)
+            progress(0.5)
+            with open(out_path, "wb") as f:
+                f.write(b"x")
+            return 0, ""
+
+        with mock.patch("src.worker.run_segment", _fake_seg):
+            self.w._run_pipeline(
+                0, SimpleNamespace(fps_float=30.0), [row],
+                [(seg, out, "seg0001.mp4", row)], {1: seg},
+                self.tmp, "copy", self.tmp, os.path.join(self.tmp, "img"),
+                self.tmp, self.tmp, False)
+
+        self.assertEqual(len(heartbeats), 1)
+        self.assertEqual(row.status, "done")
+
     def test_following_cameras_run_in_parallel_after_master(self):
         """主镜头先处理，其余三路对应镜头随后并行，峰值不超过总额度。"""
         paths = [os.path.join(self.tmp, name) for name in (

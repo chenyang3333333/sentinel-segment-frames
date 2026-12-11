@@ -60,7 +60,8 @@ from ..ffmpeg_bin import preview_media_commands, volume_cap_override
 from ..holiday import christmas_egg_active, milliseconds_until_next_day
 from ..proc_guard import (GATE, available_memory_gb, compute_slots, disk_kind, encode_threads,
                           clear_volume_throughput_cache, kill_all, resolve_low_spec,
-                          resume_all, set_resource_policy, suspend_all, total_memory_gb)
+                          resume_all, resume_pid, set_resource_policy, suspend_all,
+                          suspend_pid, total_memory_gb)
 from ..quality import pct_to_qv
 from ..report import from_segments, write_report
 from ..segmenter import benchmark_auto_encoder, encoder_available
@@ -521,13 +522,49 @@ class _JoinTask(QRunnable):
         self.encoder = encoder
         self.cancel_event = threading.Event()
         self.signals = _TaskSignals()
+        self._process_lock = threading.Lock()
+        self._process_pid = 0
+        self._paused = False
 
     def cancel(self) -> None:
+        self.resume()
         self.cancel_event.set()
 
+    @property
+    def paused(self) -> bool:
+        with self._process_lock:
+            return self._paused
+
+    def pause(self) -> None:
+        """挂起本路当前 FFmpeg；尚未启动时等进程登记后立即挂起。"""
+        with self._process_lock:
+            self._paused = True
+            pid = self._process_pid
+        if pid:
+            suspend_pid(pid)
+
+    def resume(self) -> None:
+        """恢复本路已挂起的 FFmpeg，不重跑也不丢当前进度。"""
+        with self._process_lock:
+            self._paused = False
+            pid = self._process_pid
+        if pid:
+            resume_pid(pid)
+
+    def _on_process(self, pid: int) -> None:
+        with self._process_lock:
+            self._process_pid = int(pid)
+            paused = self._paused
+        if paused:
+            suspend_pid(pid)
+
     def run(self) -> None:
-        with volume_cap_override(self.volume_cap, owner=self):
-            self._run()
+        try:
+            with volume_cap_override(self.volume_cap, owner=self):
+                self._run()
+        finally:
+            with self._process_lock:
+                self._process_pid = 0
 
     def _run(self) -> None:
         try:
@@ -548,6 +585,7 @@ class _JoinTask(QRunnable):
                 self.paths, self.output,
                 on_progress=_phase,
                 on_ffmpeg_progress=_ffmpeg,
+                on_process=self._on_process,
                 preset=self.preset, crf=self.crf, threads=self.threads,
                 settings=self.settings, cancel=self.cancel_event,
                 direct=self.direct, file_order=self.file_order,
@@ -4856,6 +4894,34 @@ class MainWindow(QMainWindow):
             return min(2, value)
         return value
 
+    def _merge_running_count(self) -> int:
+        return sum(1 for runner in self._merge_active.values()
+                   if not getattr(runner, "paused", False))
+
+    def _balance_merge_runtime(self, target: int) -> None:
+        """立即把活动合并收敛到目标：先恢复缺口，再从最后启动的路挂起。"""
+        target = max(1, min(4, int(target)))
+        items = list(self._merge_active.items())
+        running = [(key, runner) for key, runner in items
+                   if not getattr(runner, "paused", False)]
+        if len(running) > target:
+            for _key, runner in reversed(running[target:]):
+                pause = getattr(runner, "pause", None)
+                if callable(pause):
+                    pause()
+            return
+        need = target - len(running)
+        if need <= 0:
+            return
+        for _key, runner in items:
+            if need <= 0:
+                break
+            if getattr(runner, "paused", False):
+                resume = getattr(runner, "resume", None)
+                if callable(resume):
+                    resume()
+                    need -= 1
+
     def _merge_threads_per_task(self, workers: int, profile=None) -> int:
         """CPU 重编码时把逻辑线程均分给并发方向，避免多个 x264 互相超订。"""
         encoder = self._resolved_encoder_key() if hasattr(self, "cmb_encoder") else "cpu"
@@ -4982,14 +5048,18 @@ class MainWindow(QMainWindow):
                     f"合并队列已暂停：{len(self._merge_queue)} 路等待继续")
             return
         target_limit = self._merge_worker_target()
+        self._balance_merge_runtime(target_limit)
         worker_limit = min(target_limit, self._merge_dispatch_cap or target_limit)
         self._maintenance_pool.setMaxThreadCount(worker_limit)
+        running = self._merge_running_count()
         while (self._merge_queue and not self._merge_stopped
-               and len(self._merge_active) < worker_limit):
+               and running < worker_limit):
             folder = self._merge_queue.pop(0)
-            self._start_merge_folder(folder)
+            if self._start_merge_folder(folder):
+                running += 1
         if self._merge_queue or self._merge_active:
-            active = len(self._merge_active)
+            active = self._merge_running_count()
+            paused = len(self._merge_active) - active
             queued = len(self._merge_queue)
             self._refresh_merge_start_button()
             self.btn_merge_pause.setEnabled(True)
@@ -4997,7 +5067,9 @@ class MainWindow(QMainWindow):
             self.btn_merge_queue_pause.setEnabled(bool(self._merge_queue))
             self.btn_merge_stop.setEnabled(True)
             self.status_label.setText(
-                f"合并中：运行 {active} 路，排队 {queued} 路")
+                f"合并中：运行 {active} 路"
+                + (f"｜挂起 {paused} 路" if paused else "")
+                + f"｜排队 {queued} 路｜目标 {target_limit} 路")
             return
         if self._merge_queue:
             return
@@ -5210,12 +5282,17 @@ class MainWindow(QMainWindow):
                 f"合并已暂停：{count} 个当前进程已立即挂起")
         else:
             count = resume_all(output_only=True)
+            # 全局暂停恢复后，重新执行当前的自定义路数限制。
+            for runner in self._merge_active.values():
+                if getattr(runner, "paused", False):
+                    pause = getattr(runner, "pause", None)
+                    if callable(pause):
+                        pause()
             self.btn_merge_pause.setText("暂停")
             if self._join_task is not None:
                 self.status_label.setText(
                     f"合并继续：已恢复 {count} 个进程")
-            else:
-                self._run_next_merge()
+            self._run_next_merge()
 
     def toggle_merge_queue_pause(self) -> None:
         """只暂停后续合并队列，当前正在写入的合并进程继续完成。"""
@@ -5290,9 +5367,13 @@ class MainWindow(QMainWindow):
             task["progress_detail"] = detail
             task["status"] = "处理中"
             self._schedule_merge_refresh()
-        if len(self._merge_active) > 1:
+        running = self._merge_running_count()
+        paused = len(self._merge_active) - running
+        if running > 1 or paused:
             self.status_label.setText(
-                f"{len(self._merge_active)} 路合并中｜"
+                f"{running} 路合并中"
+                + (f"｜挂起 {paused} 路" if paused else "")
+                + "｜"
                 f"{os.path.basename(output)}：{text}")
         else:
             self.status_label.setText(text)
@@ -5961,20 +6042,15 @@ class MainWindow(QMainWindow):
                     merge_concurrency=merge_target,
                     merge_scan_concurrency=merge_scan)
             for work in self._set_work:
-                if (isinstance(work, _SetMerge)
-                        and self._merge_set_key(work.folder)
-                        == self._merge_set_key(self._merge_view_set)):
+                if isinstance(work, _SetMerge):
                     work.settings = replace(
                         work.settings,
                         merge_concurrency=merge_target,
                         merge_scan_concurrency=merge_scan)
             if merge_target != old_merge:
-                self._merge_dispatch_cap = min(
-                    self._merge_dispatch_cap or merge_target, merge_target)
+                self._merge_dispatch_cap = merge_target
                 self._merge_ramp_generation += 1
-                generation = self._merge_ramp_generation
-                QTimer.singleShot(
-                    8000, lambda: self._ramp_merge_concurrency(generation))
+                self._run_next_merge()
 
         self.log(
             "info",
@@ -6009,21 +6085,6 @@ class MainWindow(QMainWindow):
         if next_value < target:
             QTimer.singleShot(
                 8000, lambda: self._ramp_scan_concurrency(generation))
-
-    def _ramp_merge_concurrency(self, generation: int) -> None:
-        if (generation != self._merge_ramp_generation
-                or not (self._merge_active or self._merge_queue)):
-            return
-        target = self._merge_worker_target()
-        current = self._merge_dispatch_cap or len(self._merge_active)
-        if current >= target:
-            self._merge_dispatch_cap = target
-            return
-        self._merge_dispatch_cap = min(target, current + 1)
-        self._run_next_merge()
-        if self._merge_dispatch_cap < target:
-            QTimer.singleShot(
-                8000, lambda: self._ramp_merge_concurrency(generation))
 
     def _set_performance_mode(self, mode: str) -> None:
         if mode not in ("auto", "custom"):
@@ -11157,6 +11218,7 @@ class MainWindow(QMainWindow):
         self.worker.file_started.connect(self._on_file_started)
         self.worker.plan_ready.connect(self._on_plan_ready)
         self.worker.seg_progress.connect(self._on_seg_progress)
+        self.worker.segment_activity.connect(self._on_segment_activity)
         self.worker.seg_done.connect(self._on_seg_done)
         self.worker.file_done.connect(self._on_file_done)
         self.worker.overall.connect(self._on_overall)
@@ -11314,6 +11376,7 @@ class MainWindow(QMainWindow):
         self.worker.preplan_progress.connect(self._on_preplan_progress)
         self.worker.plan_ready.connect(self._on_plan_ready)
         self.worker.seg_progress.connect(self._on_seg_progress)
+        self.worker.segment_activity.connect(self._on_segment_activity)
         self.worker.seg_done.connect(self._on_seg_done)
         self.worker.file_done.connect(self._on_file_done)
         self.worker.overall.connect(self._on_overall)
@@ -11454,8 +11517,14 @@ class MainWindow(QMainWindow):
             save_settings(self.settings)
         self._refresh_queue_progress()
 
+    def _on_segment_activity(self) -> None:
+        """分段阶段收到 FFmpeg 或日志活动时，给阶段看门狗续期。"""
+        if self._active_phase == "segment":
+            self._phase_progress_at["segment"] = time.monotonic()
+            self._phase_watchdog_empty_since = 0.0
+
     def _on_preplan_progress(self, current: int, total: int, text: str) -> None:
-        self._phase_progress_at["segment"] = time.monotonic()
+        self._on_segment_activity()
         if self.worker is not None and self.worker.cancelled:
             return
         if self._status_before_preplan is None:
@@ -11513,8 +11582,8 @@ class MainWindow(QMainWindow):
             self._refresh_queue_progress()
 
     def _on_seg_progress(self, row: int, done: int, total: int) -> None:
-        self._phase_progress_at["segment"] = time.monotonic()
         """当前文件的段进度：只往日志区那个数字上写，不碰右下角总体进度。"""
+        self._on_segment_activity()
         total = max(1, total)
         pct = min(100, int(done / total * 100))
         self._current_segment_done = max(0, min(total, int(done)))
@@ -11558,11 +11627,12 @@ class MainWindow(QMainWindow):
 
     def _on_file_done(self, row: int, ok: bool, message: str) -> None:
         self._advance_task_progress(row)
+        stopped = self.worker is not None and self.worker.cancelled
         if self._frames_only_root:
             name = os.path.basename(
                 self._frames_only_names.get(row, f"文件 {row + 1}"))
             self.lbl_seg_pct.setText("100%" if ok else self.lbl_seg_pct.text())
-            if not ok:
+            if not ok and not stopped:
                 why = str(message or "原因未记录").strip().splitlines()[0]
                 self._problems.append(
                     ("失败", f"{name} · 只抽帧 · {why[:160]}"))
@@ -11581,7 +11651,7 @@ class MainWindow(QMainWindow):
             summary_dir = self._run_meta_by_path.get(path, "")
             if summary_dir:
                 self._collect_summary(os.path.basename(path), summary_dir)
-        else:
+        elif not stopped:
             why = str(message or "原因未记录").strip().splitlines()[0]
             self._problems.append(("失败", f"{os.path.basename(path)} · 整文件 · {why[:160]}"))
             if self._task_progress_active and self._current_task_index >= 0:
@@ -11703,7 +11773,7 @@ class MainWindow(QMainWindow):
             self.log("warn", f"{i:02d}. [{kind}] {text}")
 
     def _on_overall(self, done: int, total: int, frac: float) -> None:
-        self._phase_progress_at["segment"] = time.monotonic()
+        self._on_segment_activity()
         if total <= 0:
             return
         if self._task_progress_active:
@@ -12012,6 +12082,7 @@ class MainWindow(QMainWindow):
 
     def _worker_log(self, level: str, message: str) -> None:
         """后台套的日志加套名前缀，避免和当前可见套混在一起。"""
+        self._on_segment_activity()
         if self._jobs_running_in_other_set is not None:
             name = os.path.basename(self._last_batch) or "后台套"
             message = f"[后台 {name}] {message}"

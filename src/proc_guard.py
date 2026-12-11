@@ -1199,6 +1199,21 @@ def _resume_pid(pid: int) -> bool:
         return True
 
 
+def suspend_pid(pid: int) -> bool:
+    """挂起指定媒体进程；供单路合并动态降并发使用。"""
+    return _suspend_pid(int(pid))
+
+
+def resume_pid(pid: int) -> bool:
+    """恢复指定媒体进程；已经在运行或已退出时返回 False。"""
+    return _resume_pid(int(pid))
+
+
+def pid_is_suspended(pid: int) -> bool:
+    with _PAUSE_LOCK:
+        return int(pid) in _SUSPENDED
+
+
 def is_paused() -> bool:
     return _PAUSED.is_set()
 

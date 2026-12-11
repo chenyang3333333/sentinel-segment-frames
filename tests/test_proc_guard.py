@@ -77,6 +77,28 @@ class WatchdogTest(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
+    def test_individual_pause_does_not_trigger_stall_watchdog(self):
+        from unittest import mock
+
+        proc = _spawn("import time; time.sleep(0.8)")
+        calls = [0]
+
+        def suspended(_pid: int) -> bool:
+            calls[0] += 1
+            return calls[0] <= 5
+
+        try:
+            with mock.patch("src.ffmpeg_bin.pid_is_suspended",
+                            side_effect=suspended):
+                rc = supervise(proc, [time.monotonic()], None, 0.15, 0,
+                               time.monotonic())
+            self.assertIsNone(rc)
+            self.assertEqual(proc.wait(2), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
     def test_cancel_while_queued_stops_immediately(self):
         proc = _spawn("import time; time.sleep(30)")
         ev = threading.Event()

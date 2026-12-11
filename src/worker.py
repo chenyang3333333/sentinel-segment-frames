@@ -180,6 +180,7 @@ class JobWorker(QThread):
     seg_started = pyqtSignal(int, int, str)      # row, seg_idx, name
     seg_done = pyqtSignal(int, int, dict)        # row, seg_idx, row_dict
     segment_issue = pyqtSignal(str, int, str, str, bool, float)  # 素材、段号、原因、目录、待调整、原片位置
+    segment_activity = pyqtSignal()               # 分段 FFmpeg 仍在正常输出，供阶段看门狗续期
     seg_progress = pyqtSignal(int, int, int)     # row, 已完成段数, 总段数
     frames_done = pyqtSignal(int, int, list)     # row, seg_idx, [paths]
     file_done = pyqtSignal(int, bool, str)       # row, ok, message
@@ -287,6 +288,8 @@ class JobWorker(QThread):
         self._pause = threading.Event()
         self._pause.set()                        # set 表示允许继续
         self._lock = threading.Lock()
+        self._segment_activity_lock = threading.Lock()
+        self._segment_activity_at = 0.0
         self._stats_lock = threading.Lock()
         self._verify_lock = threading.Lock()
         self._warm_lock = threading.Lock()
@@ -312,6 +315,15 @@ class JobWorker(QThread):
         self._last_extract_timings: dict[str, float] = {}
 
     # ---------- 控制 ----------
+    def _emit_segment_activity(self, _seconds: float | None = None) -> None:
+        """把 FFmpeg 实际进度低频转成阶段心跳，避免正常长段被看门狗误杀。"""
+        now = time.monotonic()
+        with self._segment_activity_lock:
+            if now - self._segment_activity_at < 0.75:
+                return
+            self._segment_activity_at = now
+        self.segment_activity.emit()
+
     def pause(self) -> None:
         self._pause.clear()
         count = suspend_all(output_only=True)
@@ -2192,6 +2204,10 @@ class JobWorker(QThread):
         self._run_pipeline(row, info, rows, pending, {seg.idx: seg for seg in segs},
                            log_dir, precision, meta_dir, frames_root, job_dir,
                            ctx["logs"], do_frames, self._phase_stats)
+        if self.cancelled:
+            self.file_done.emit(row, False, "已停止")
+            self.log_signal.emit("warn", f"{os.path.basename(path)}：已停止")
+            return False
 
         if do_frames:
             done_shots = [f"段 {r.seg_index:04d} {r.frames_extracted} 张"
@@ -3242,6 +3258,7 @@ class JobWorker(QThread):
                         info, seg, out_path, ext, s,
                         absolute_ts=s.keep_pts, cancel=self._cancel, log_path=log_path,
                         precision=precision, tag=f"段{seg.idx:04d}",
+                        on_progress=self._emit_segment_activity,
                         hard_scale=hard_scale,
                     )
                     if (rc in (-3, -4) and not self.cancelled
