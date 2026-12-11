@@ -8,6 +8,7 @@
 4. 自定义并发修改会同步更新所有合并排队套的快照，不再只修改当前显示套，避免下一个套又按旧路数启动。
 5. 合并状态明确显示实际运行、挂起和排队路数，以及当前目标路数。
 6. 相关回归 234 项通过；单文件和目录版 EXE 自检均为 2.0.4/OK。最终产物位于 `build/local-release-2.0.4-candidate/dist`：单文件 233333256 字节，SHA256 `0FF649866377681EA90081416ADDF493D24468C876C77AEB494CCC323FDC8244`；目录版 EXE 8001169 字节，SHA256 `78965B10F569A08521561D9238FBCE2780455B9F88FDDF74ECE34A5D3B8CCF7A`。`dist` 已替换并在替换后再次自检通过；旧产物备份在 `build/local-release-2.0.4-candidate/previous-dist`。
+7. GitHub 已同步源码提交 `c55da54`、标签 `v2.0.4` 和 Release 附件 `SentinelSegmentFrames-2.0.4.exe`。GitHub 返回附件大小 233333256 字节，SHA256 摘要 `0FF649866377681EA90081416ADDF493D24468C876C77AEB494CCC323FDC8244`，与本地最终包一致。
 
 ## 2026-12-11 2.0.3 分段心跳与取消分类
 

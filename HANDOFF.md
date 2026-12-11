@@ -12,6 +12,7 @@
 - 调整自定义并发时同步更新 `_merge_run_settings` 和所有 `_SetMerge` 排队快照，避免当前套结束后下一个套恢复旧路数。
 - 合并状态栏显示“运行 / 挂起 / 排队 / 目标”路数；全局暂停恢复后会重新执行单路限制，不会把为了降并发而挂起的分支一起放开。
 - 相关回归 234 项通过。2.0.4 最终包位于 `build/local-release-2.0.4-candidate/dist`，两个 EXE 自检均返回 0，自检记录为 2.0.4/frozen=True。单文件 233333256 字节，SHA256 `0FF649866377681EA90081416ADDF493D24468C876C77AEB494CCC323FDC8244`；目录版 EXE 8001169 字节，SHA256 `78965B10F569A08521561D9238FBCE2780455B9F88FDDF74ECE34A5D3B8CCF7A`。用户退出程序后，`dist` 已替换为这两个文件，替换后再次自检均返回 0；旧 2.0.2 产物移到 `build/local-release-2.0.4-candidate/previous-dist`。
+- GitHub 已同步源码提交 `c55da54`、标签 `v2.0.4` 和 Release 附件 `SentinelSegmentFrames-2.0.4.exe`。附件大小 233333256 字节，GitHub SHA256 摘要 `0FF649866377681EA90081416ADDF493D24468C876C77AEB494CCC323FDC8244`，与本地最终包一致。
 
 ## 2026-12-11 2.0.3 分段心跳与取消分类
 
