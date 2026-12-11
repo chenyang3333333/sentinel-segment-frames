@@ -93,6 +93,8 @@ class _Gate:
         self._wait_samples: deque[float] = deque(maxlen=200)
         self._job_limit: int | None = None       # 当前批次的作业额度，只压重任务
         self._policy_limit: int | None = None
+        self._adaptive_heavy_limit: int | None = None
+        self._adaptive_light_limit: int | None = None
         self._gpu_sessions = GPU_SESSIONS         # 硬件编码并发；按设备在运行时调整
         self._probe_cap = self.PROBE_CAP
         self.peak = 0                            # 观测用：跑到过的最大并发（含前台）
@@ -136,6 +138,17 @@ class _Gate:
                 self._gpu_sessions = value
                 self._dispatch_locked()
 
+    def set_adaptive_limits(self, heavy: int | None, light: int | None) -> None:
+        """运行期浮动额度；只收缩准入，不终止已在运行的进程。"""
+        heavy_value = None if heavy is None else max(1, min(4, int(heavy)))
+        light_value = None if light is None else max(1, min(4, int(light)))
+        with self._condition:
+            if (heavy_value != self._adaptive_heavy_limit
+                    or light_value != self._adaptive_light_limit):
+                self._adaptive_heavy_limit = heavy_value
+                self._adaptive_light_limit = light_value
+                self._dispatch_locked()
+
     def set_probe_cap(self, n: int) -> None:
         """轻量探测并发；合并前可临时放宽，编码阶段恢复保守值。"""
         value = max(1, min(16, int(n)))
@@ -162,7 +175,11 @@ class _Gate:
 
     def _heavy_capacity(self) -> int:
         cap = self._background_cap()
-        return min(cap, self._job_limit) if self._job_limit else cap
+        if self._job_limit:
+            cap = min(cap, self._job_limit)
+        if self._adaptive_heavy_limit:
+            cap = min(cap, self._adaptive_heavy_limit)
+        return cap
 
     def set_foreground_reserve(self, reserved: bool) -> None:
         """预览期间给前台留 1 个槽；停止预览后回收成后台额度。"""
@@ -219,9 +236,11 @@ class _Gate:
                 self._active + self._foreground < limit or limit <= 1)
         cap = self._background_cap()
         if waiter.kind in self.LIGHT_KINDS:
-            return (self._active < cap
+            light_cap = (min(cap, self._adaptive_light_limit)
+                         if self._adaptive_light_limit else cap)
+            return (self._active < light_cap
                     and self._kinds.get(waiter.kind, 0)
-                    < self._kind_cap(waiter.kind, cap))
+                    < self._kind_cap(waiter.kind, light_cap))
         if waiter.kind == "gpu" and self._kinds.get("gpu", 0) >= self._gpu_sessions:
             return False
         heavy_cap = self._heavy_capacity()
@@ -592,6 +611,22 @@ def volume_cap(path: str) -> int:
     return cap
 
 
+def clear_volume_throughput_cache(paths=()) -> None:
+    """清除卷吞吐缓存；空闲阶段重新测盘，避免忙时低值永久生效。"""
+    keys = {_volume_key(path) for path in (paths or ()) if path}
+    keys.discard("")
+    with _VOLUME_LOCK:
+        if not keys:
+            _THROUGHPUT_CACHE.clear()
+            _VOLUME_CAPS.clear()
+            _DISK_SLOW_CACHE.clear()
+            return
+        for key in keys:
+            _THROUGHPUT_CACHE.pop(key, None)
+            _VOLUME_CAPS.pop(key, None)
+            _DISK_SLOW_CACHE.pop(key, None)
+
+
 class _VolumeBudget:
     """按卷限制后台媒体的并发读写；多个卷按固定顺序申请，避免互相死锁。"""
 
@@ -599,14 +634,17 @@ class _VolumeBudget:
         self._condition = threading.Condition()
         self._counts: dict[str, int] = {}
 
-    def acquire(self, paths, cancel=None) -> list[str] | None:
+    def acquire(self, paths, cancel=None, cap_override: int | None = None) -> list[str] | None:
         entries: dict[str, int] = {}
         for path in paths:
             if not path:
                 continue
             key = _volume_key(path)
             if key:
-                entries[key] = volume_cap(path)
+                cap = volume_cap(path)
+                if cap_override is not None:
+                    cap = max(cap, max(1, min(4, int(cap_override))))
+                entries[key] = cap
         acquired: list[str] = []
         with self._condition:
             for key in sorted(entries):
@@ -639,8 +677,8 @@ class _VolumeBudget:
 _VOLUMES = _VolumeBudget()
 
 
-def acquire_volumes(paths, cancel=None) -> list[str] | None:
-    return _VOLUMES.acquire(paths, cancel)
+def acquire_volumes(paths, cancel=None, cap_override: int | None = None) -> list[str] | None:
+    return _VOLUMES.acquire(paths, cancel, cap_override)
 
 
 def release_volumes(keys: list[str]) -> None:

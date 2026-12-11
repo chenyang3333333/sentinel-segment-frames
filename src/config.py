@@ -89,13 +89,17 @@ class Settings:
     output_root: str = ""                 # 空表示 <程序目录>\output
     frames_output_root: str = ""           # 独立抽帧输出根；空表示写回各任务原目录
     container_mode: str = "mp4"           # 导出视频统一为 MP4
-    concurrency: int = 4                  # 并发段数；自定义模式固定为 4
+    concurrency: int = 4                  # 分段/抽帧输出路数
+    scan_concurrency: int = 2             # 分段页时钟/码流扫描路数
     gpu_sessions: int = 0                 # 硬件编码并发；0=按设备自动（核显1/独显2）
     crf: int = 18
     preset: str = "medium"
     encoder_profiles: dict[str, dict] = field(default_factory=default_encoder_profiles)
     hardware_encoder: str = "cpu"         # cpu | auto | h264_nvenc | h264_qsv | h264_amf | h264_mf
     merge_encoder: str = ""               # 老配置没有独立选项时沿用原编码器
+    merge_project_fps: float = 0.0        # 0=按四路多数自动；也可手动指定
+    merge_concurrency: int = 2            # 合并页实际合成路数
+    merge_scan_concurrency: int = 2       # 合并页帧率预检测路数
     auto_scan_after_merge: bool = False   # 整组合并完成后按素材套自动加入扫描队列
     auto_encoder_choice: str = ""          # 自动模式首次测速后持久化的实际编码器
     auto_encoder_signature: str = ""       # 硬件/驱动/FFmpeg签名，变化后重新测速
@@ -194,6 +198,18 @@ def load_settings() -> Settings:
         s.hardware_encoder = "cpu"
     if s.merge_encoder not in encoders:
         s.merge_encoder = s.hardware_encoder
+    try:
+        s.merge_project_fps = float(s.merge_project_fps)
+    except (TypeError, ValueError):
+        s.merge_project_fps = 30.0
+    if s.merge_project_fps < 0 or s.merge_project_fps > 240:
+        s.merge_project_fps = 0.0
+    try:
+        s.merge_concurrency = int(s.merge_concurrency)
+    except (TypeError, ValueError):
+        s.merge_concurrency = 0
+    if not 0 <= s.merge_concurrency <= 4:
+        s.merge_concurrency = 0
     s.container_mode = "mp4"
     return s
 

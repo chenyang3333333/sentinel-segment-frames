@@ -14,6 +14,7 @@ _probe/
 output/
 logs/
 cache/
+config/
 config/settings.json
 config/_ui/
 config/preview_cache/
@@ -31,6 +32,7 @@ config/clock_cache.json
 
 # 临时脚本与调试输出
 _tmp/
+_tmp_run/
 
 # 任务列表会话快照（运行时状态）
 config/tasks_snapshot.json

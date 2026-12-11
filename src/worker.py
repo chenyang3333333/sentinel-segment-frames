@@ -24,6 +24,7 @@ from .config import Settings, params_fingerprint, sampling_arg
 from .clock import (_Ocr, _frame_probe, clock_ranges_to_pts, clock_stamp,
                     find_pts_for_epoch, load_cached_clock, read_clock)
 from .extractor import extract_segment
+from .ffmpeg_bin import update_volume_cap_override, volume_cap_override
 from .joiner import overlaps_filled_gap, read_join_gaps
 from .landing_cache import LandingCache
 from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_META, DIR_PENDING, DIR_RECORD,
@@ -239,7 +240,8 @@ class JobWorker(QThread):
                  task: str = "both", batch_dir: str = "", master: str = "",
                  parent=None, jobs: list[dict] | None = None,
                  job_dirs: list[str] | None = None,
-                 frames_output_root: str = ""):
+                 frames_output_root: str = "",
+                 volume_cap: int | None = None):
         super().__init__(parent)
         self._file_state = threading.local()
         self.files = list(files)
@@ -251,6 +253,11 @@ class JobWorker(QThread):
         self.jobs = list(jobs or [])              # [{ranges, master, label}, ...]
         self.job_dirs = list(job_dirs or [])      # 兼容旧参数：主目录版不再按任务分目录
         self.frames_output_root = frames_output_root.strip()
+        self.volume_cap = volume_cap
+        self._runtime_lock = threading.Lock()
+        self._runtime_changed = threading.Event()
+        self._runtime_concurrency = max(
+            1, min(4, int(volume_cap or self.settings.concurrency or 1)))
         self._master: dict | None = None          # 当前任务主镜头算出的切分基准
         self._job_dir = ""                        # 当前主目录（所有任务共用）
         self._job_meta = {"idx": 1, "label": "", "master": ""}   # 当前任务（映射记录用）
@@ -540,7 +547,23 @@ class JobWorker(QThread):
         return True
 
     # ---------- 主流程 ----------
-    def run(self) -> None:  # noqa: C901
+    def run(self) -> None:
+        with volume_cap_override(self._runtime_concurrency, owner=self):
+            self._run()
+
+    def set_runtime_concurrency(self, value: int) -> None:
+        """运行中修改目标；新增线程在后续提交点逐步补入。"""
+        target = max(1, min(4, int(value)))
+        with self._runtime_lock:
+            changed = target != self._runtime_concurrency
+            self._runtime_concurrency = target
+        update_volume_cap_override(target, owner=self, step_seconds=0)
+        if changed:
+            self._runtime_changed.set()
+            GATE.set_job_limit(target)
+            self.log_signal.emit("info", f"分段并发运行中调整：目标 {target} 路")
+
+    def _run(self) -> None:  # noqa: C901
         ok_count, fail_count = 0, 0
         active_task = None
         resource_sampler = None
@@ -562,7 +585,11 @@ class JobWorker(QThread):
                 output_paths=[self.batch_dir or self.output_root],
                 logical_cores=cpu)
             GATE.set_probe_cap(min(4, self._phase_profile.follower_workers))
-            GATE.set_job_limit(self._phase_profile.segment_workers)
+            initial_job_limit = (
+                self._runtime_concurrency
+                if self.settings.performance_mode == "custom"
+                else self._phase_profile.segment_workers)
+            GATE.set_job_limit(initial_job_limit)
             base_limit = GATE.heavy_capacity
             self._base_limit = base_limit
             self._cpu_count = cpu
@@ -616,7 +643,11 @@ class JobWorker(QThread):
                 output_paths=[self.batch_dir or self.output_root],
                 logical_cores=cpu)
             GATE.set_probe_cap(min(4, self._phase_profile.follower_workers))
-            GATE.set_job_limit(self._phase_profile.segment_workers)
+            final_job_limit = (
+                self._runtime_concurrency
+                if self.settings.performance_mode == "custom"
+                else self._phase_profile.segment_workers)
+            GATE.set_job_limit(final_job_limit)
             base_limit = GATE.heavy_capacity
             self._base_limit = base_limit
             self.log_signal.emit(
@@ -3153,10 +3184,12 @@ class JobWorker(QThread):
         # 卷吞吐配额已在 ffmpeg_bin 里申请；这里不再按 USB/盘型二次压成 1 路。
         disk_limit = self._base_limit
         current_limit = GATE.heavy_capacity
+        with self._runtime_lock:
+            runtime_target = self._runtime_concurrency
         configured_workers = (
             self._phase_profile.segment_workers
             if getattr(s, "performance_mode", "auto") == "auto"
-            else s.concurrency)
+            else runtime_target)
         phase_cap = (
             self._phase_profile.segment_workers
             if getattr(s, "performance_mode", "auto") == "auto"
@@ -3181,7 +3214,7 @@ class JobWorker(QThread):
         # 阶段档位是当前阶段允许同时运行的媒体进程总数；抽帧窗口可以预排，
         # 但真正进入 ffmpeg 时也要服从同一个上限，不能再额外多开一路。
         pipeline_limit = min(disk_limit, workers)
-        window = workers + int(do_frames)
+        window = [workers + int(do_frames)]
         pipeline_stop = threading.Event()
 
         def _phase_add(name: str, seconds: float) -> None:
@@ -3271,7 +3304,7 @@ class JobWorker(QThread):
         done_segs = 0
         self.seg_progress.emit(row, 0, total_segs)   # 本文件开跑：界面百分比归零
 
-        pool = ThreadPoolExecutor(max_workers=max(1, workers))
+        pool = ThreadPoolExecutor(max_workers=4)
         queue = deque(sorted(pending, key=lambda item: item[0].idx))
         order = sorted(rows, key=lambda item: item.seg_index)
         arg = sampling_arg(s) if do_frames else 0.0
@@ -3279,7 +3312,12 @@ class JobWorker(QThread):
         previous_job_limit = GATE.job_limit
 
         def _submit_more() -> None:
-            while queue and len(inflight) < window and not self.cancelled:
+            with self._runtime_lock:
+                target = self._runtime_concurrency
+            live_workers = max(1, min(
+                target, phase_cap, 4, disk_limit, GATE.heavy_capacity))
+            window[0] = live_workers + int(do_frames)
+            while queue and len(inflight) < window[0] and not self.cancelled:
                 item = queue.popleft()
                 inflight[item[0].idx] = pool.submit(_cut, item)
 
@@ -3297,6 +3335,9 @@ class JobWorker(QThread):
                             r = future.result(timeout=0.2)
                             break
                         except TimeoutError:
+                            if self._runtime_changed.is_set():
+                                self._runtime_changed.clear()
+                                _submit_more()
                             pass
                     if not self._wait_if_paused():
                         break

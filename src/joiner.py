@@ -1,11 +1,12 @@
-"""合并拼接：固定按文件名编号顺序无损拼接（视频、音频都只做流复制）。
+"""合并拼接：固定按文件名编号顺序，并统一到项目帧率。
 
-不补黑帧、不读画面内置时间来排序、不做重编码；参数不一致时直接报错，
-由调用方决定怎么处理素材。
+不补黑帧、不读画面内置时间排序。没有指定项目帧率且片段参数一致时可无损
+流复制；指定项目帧率时必须统一 CFR 编码，参数不一致时直接报错。
 """
 from __future__ import annotations
 
 import csv
+import datetime
 import hashlib
 import math
 import os
@@ -58,10 +59,9 @@ class JoinPlan:
 
 
 def _file_order_key(path: str) -> tuple:
-    """按文件名中的编号自然排序；编号完全相同时再按修改时间兜底。
+    """文件名没有完整日期时间时的自然编号兜底顺序。
 
     例如 LOW_20261209_151544_F 排在 LOW_20261209_151625_F 之前。
-    合并页使用该顺序，不读取画面内置时间。
     """
     name = os.path.basename(path).casefold()
     parts = tuple((0, part) if i % 2 == 0 else (1, int(part))
@@ -69,17 +69,121 @@ def _file_order_key(path: str) -> tuple:
     return parts, os.stat(path).st_mtime_ns, os.path.normcase(path)
 
 
+_FILE_STAMP_RE = re.compile(r"(?<!\d)(20\d{6})[_-](\d{6})(?!\d)")
+_FILE_ORDER_CONFLICT_SECONDS = 2.0
+
+
+def _embedded_stamp(path: str) -> tuple[int, int, int, int, int, int] | None:
+    match = _FILE_STAMP_RE.search(os.path.basename(path))
+    if not match:
+        return None
+    raw = match.group(1) + match.group(2)
+    try:
+        return (int(raw[0:4]), int(raw[4:6]), int(raw[6:8]),
+                int(raw[8:10]), int(raw[10:12]), int(raw[12:14]))
+    except ValueError:
+        return None
+
+
+def _mtime_order_key(path: str) -> tuple:
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        mtime = 0
+    return mtime, os.path.normcase(path)
+
+
+def _resolve_file_order(
+    paths: list[str], *, probe: Callable[[str], MediaInfo],
+    boundaries: Callable[[str, float], tuple[float, float, str]],
+    max_workers: int, on_progress: Callable[[str], None] | None,
+) -> list[str]:
+    """完整文件名时间优先；mtime 一致时无需 OSD，冲突时并行读首尾帧校正。"""
+    stamps = {path: _embedded_stamp(path) for path in paths}
+    complete = bool(paths) and all(stamp is not None for stamp in stamps.values())
+    if not complete:
+        if on_progress:
+            on_progress("文件名没有完整日期时间，按自然编号排序")
+        return sorted(paths, key=_file_order_key)
+
+    by_stamp = sorted(paths, key=lambda path: (
+        stamps[path], _file_order_key(path)))
+    by_mtime = sorted(paths, key=_mtime_order_key)
+    mtime_stamp_seq = [datetime.datetime(*stamps[path]).timestamp()
+                       for path in by_mtime]
+    consistent = True
+    highest = mtime_stamp_seq[0] if mtime_stamp_seq else 0.0
+    for stamp in mtime_stamp_seq[1:]:
+        # 文件保存、复制会产生一两秒的时间抖动；只有明显逆序才说明冲突。
+        if highest - stamp > _FILE_ORDER_CONFLICT_SECONDS:
+            consistent = False
+            break
+        highest = max(highest, stamp)
+    if consistent:
+        if on_progress:
+            on_progress("文件顺序：文件名完整时间（修改时间顺序一致）")
+        return by_stamp
+
+    if on_progress:
+        on_progress(f"文件名时间与修改时间冲突，并行读取 {len(paths)} 段首尾内置时间…")
+    workers = max(1, min(8, int(max_workers), len(paths)))
+
+    def _one(path: str):
+        info = probe(path)
+        start, end_time, error = boundaries(path, info.duration)
+        return path, start, end_time, error
+
+    resolved: dict[str, tuple[float, float]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_one, path): path for path in paths}
+        done = 0
+        for future in as_completed(futures):
+            try:
+                path, start, end_time, error = future.result()
+            except Exception:  # noqa: BLE001
+                path, start, end_time, error = "", 0.0, 0.0, True
+            if not error and start > 0 and end_time >= start:
+                resolved[path] = (start, end_time)
+            done += 1
+            if on_progress:
+                on_progress(f"排序读取首尾内置时间 {done}/{len(paths)}")
+
+    if len(resolved) == len(paths):
+        if on_progress:
+            on_progress("文件顺序：已按首帧内置时间校正")
+        return sorted(paths, key=lambda path: (
+            resolved[path][0], _file_order_key(path)))
+
+    if resolved:
+        if on_progress:
+            on_progress("部分片段内置时间不可读，其余按文件名时间兜底")
+        return sorted(paths, key=lambda path: (
+            resolved[path][0] if path in resolved
+            else datetime.datetime(*stamps[path]).timestamp(),
+            stamps[path], _file_order_key(path)))
+
+    if on_progress:
+        on_progress("内置时间不可读，回退到文件名完整时间")
+    return by_stamp
+
+
 def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None,
               probe: Callable[[str], MediaInfo] = probe_media,
               clock: Callable | None = None,
               boundaries: Callable | None = None,
               max_workers: int = 4, *, direct: bool = False,
-              file_order: bool = False) -> JoinPlan:
+              file_order: bool = False,
+              project_fps: float | None = None) -> JoinPlan:
     """按来源排序，按所选方式拼接或处理接缝。"""
     if not paths:
         raise RuntimeError("没有可拼接的视频")
+    if project_fps is not None and (
+            not math.isfinite(float(project_fps)) or float(project_fps) <= 0):
+        raise RuntimeError("项目帧率必须大于 0")
     if file_order:
-        paths = sorted(paths, key=_file_order_key)
+        paths = _resolve_file_order(
+            list(paths), probe=probe, boundaries=boundaries or read_clock_boundaries,
+            max_workers=max_workers, on_progress=on_progress)
     clips: list[JoinClip] = []
     total = max(1, len(paths))
     infos: list[MediaInfo] = []
@@ -120,7 +224,8 @@ def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None
     if file_order:
         clips = [JoinClip(info.path, info, 0.0, 0.0, duration=info.duration) for info in infos]
         base = infos[0]
-        return JoinPlan(clips, [], base.width, base.height, base.fps_float or 25.0,
+        fps = float(project_fps) if project_fps else (base.fps_float or 25.0)
+        return JoinPlan(clips, [], base.width, base.height, fps,
                         all(info.has_audio for info in infos), has_osd=False)
     indices = {info.path: i for i, info in enumerate(infos, 1)}
 
@@ -178,7 +283,7 @@ def plan_join(paths: list[str], on_progress: Callable[[str], None] | None = None
 
     base = clips[0].info
     width, height = base.width, base.height
-    fps = base.fps_float or 25.0
+    fps = float(project_fps) if project_fps else (base.fps_float or 25.0)
     if direct:
         return JoinPlan(clips, [], width, height, fps,
                         all(c.info.has_audio for c in clips))
@@ -500,22 +605,30 @@ def run_join(paths: list[str], out_path: str,
              cancel: threading.Event | None = None,
              confirm_gap: Callable[[JoinClip], bool] | None = None,
              direct: bool = False, auto_fill_gaps: bool = False, file_order: bool = False,
-             encoder: str | None = None, private_report: bool = False) -> dict:
+             encoder: str | None = None, private_report: bool = False,
+             project_fps: float | None = None,
+             probe: Callable[[str], MediaInfo] | None = None,
+             volume_cap: int | None = None) -> dict:
     output_key = os.path.normcase(os.path.abspath(out_path))
     if any(os.path.normcase(os.path.abspath(p)) == output_key for p in paths):
         raise RuntimeError("输出文件不能覆盖任何一个输入视频，请换一个文件名")
     if os.path.lexists(out_path) or os.path.lexists(join_report_path(out_path)):
         raise RuntimeError(f"已有同名合并结果或记录，请更换输出目录：{out_path}")
-    plan = plan_join(paths, on_progress=on_progress, direct=direct, file_order=file_order)
+    plan = plan_join(paths, on_progress=on_progress,
+                     probe=probe or probe_media, direct=direct,
+                     file_order=file_order, project_fps=project_fps)
+    if project_fps:
+        plan.fps = float(project_fps)
     if cancel is not None and cancel.is_set():
         raise RuntimeError("已取消合并")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
     # 合并优先无损复制；只有帧率不一致时才统一帧率并重编码。
     blocker = _stream_copy_blocker(plan, out_path)
     first_fps = float(getattr(plan.clips[0].info, "fps_float", 0.0) or 0.0)
+    target_fps = float(project_fps or plan.fps or first_fps)
     mixed_timing = any(
-        abs(float(getattr(clip.info, "fps_float", 0.0) or 0.0) - first_fps) > 1e-6
-        for clip in plan.clips[1:])
+        abs(float(getattr(clip.info, "fps_float", 0.0) or 0.0) - target_fps) > 0.01
+        for clip in plan.clips)
     if blocker and not (mixed_timing and "帧率不一致" in blocker):
         raise RuntimeError(blocker)
     fd, part = tempfile.mkstemp(prefix=".join_video_", suffix=".part.mp4",
@@ -565,6 +678,7 @@ def run_join(paths: list[str], out_path: str,
                 log_path=log_path,
                 hard_timeout=max(1800.0, plan.duration * 20.0),
                 io_paths=tuple(paths) + (out_path,),
+                volume_cap=volume_cap,
                 tag=os.path.basename(out_path),
                 kind="encode" if candidate == "cpu" else "gpu",
             )
@@ -584,6 +698,7 @@ def run_join(paths: list[str], out_path: str,
             log_path=log_path,
             hard_timeout=max(1800.0, plan.duration * 20.0),
             io_paths=tuple(paths) + (out_path,),
+            volume_cap=volume_cap,
             tag=os.path.basename(out_path),
         )
     if list_path:

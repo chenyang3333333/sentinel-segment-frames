@@ -8,6 +8,8 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 from types import SimpleNamespace
 
@@ -20,7 +22,7 @@ from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton, QTa
 
 from src.config import Settings, load_settings            # noqa: E402
 from src.planner import Segment                            # noqa: E402
-from src.ui.main_window import MainWindow, _JoinTask      # noqa: E402
+from src.ui.main_window import MainWindow, _JoinTask, _SetMerge, _SetScan  # noqa: E402
 
 
 class JobProgressUiTest(unittest.TestCase):
@@ -85,6 +87,189 @@ class JobProgressUiTest(unittest.TestCase):
         w.btn_join.setEnabled(False)
         w._on_tab_changed(0)
         self.assertTrue(w.btn_join.isEnabled())
+
+    def test_toolbar_add_does_not_switch_current_tab(self):
+        """顶部添加素材不能打断用户当前所在页面。"""
+        w = self.w
+        w.tabs.setCurrentIndex(2)
+        with mock.patch("src.ui.main_window.QFileDialog.getExistingDirectory",
+                        return_value=self.tmp), \
+                mock.patch.object(w, "add_paths") as add:
+            w.add_folder()
+        add.assert_called_once()
+        self.assertEqual(w.tabs.currentIndex(), 2)
+
+        source = os.path.join(self.tmp, "前.mp4")
+        with mock.patch("src.ui.main_window.QFileDialog.getOpenFileNames",
+                        return_value=([source], "")), \
+                mock.patch.object(w, "add_paths") as add:
+            w.add_files()
+        add.assert_called_once_with([source])
+        self.assertEqual(w.tabs.currentIndex(), 2)
+
+    def test_add_paths_restores_original_auto_probe(self):
+        """分段页保留原来的添加后自动探测并选中第一路。"""
+        w = self.w
+        source = os.path.join(self.tmp, "a.mp4")
+        with mock.patch.object(w, "_start_probe") as probe, \
+                mock.patch.object(w, "_refresh_source_set_header"), \
+                mock.patch.object(w, "_refresh_master_combo"), \
+                mock.patch.object(w, "_refresh_scan_cells"):
+            w.add_paths([source])
+        probe.assert_any_call(os.path.abspath(source))
+        self.assertEqual(w.table.currentRow(), 0)
+
+    def test_new_job_waits_for_explicit_start(self):
+        """分段页新增任务不再因为之前点过开始而自动启动。"""
+        w = self.w
+        w._jobs = []
+        with mock.patch.object(w, "_sync_jobs"), \
+                mock.patch.object(w, "_select_job"), \
+                mock.patch.object(w, "start_job_one") as start:
+            self.assertTrue(w._push_job(
+                "00:00:01-00:00:02", snapshot=False))
+        start.assert_not_called()
+
+    def test_task_center_button_is_shared_and_clickable(self):
+        w = self.w
+        self.assertEqual(w.btn_task_center.text(), "运行 0 · 排队 0")
+        self.assertFalse(w.btn_task_center.isEnabled())
+        w.worker = object()
+        w._refresh_source_set_header()
+        self.assertIn("运行 1", w.btn_task_center.text())
+        self.assertTrue(w.btn_task_center.isEnabled())
+        w.worker = None
+
+    def test_scan_priority_modes_are_explicit(self):
+        w = self.w
+        self.assertIn("扫描优先", w.ck_parallel_scan.text())
+        w.ck_parallel_scan.setChecked(True)
+        w.ck_parallel_scan.setChecked(False)
+        self.assertIn("输出优先", w.status_label.text())
+        w.ck_parallel_scan.setChecked(True)
+        self.assertIn("扫描优先", w.status_label.text())
+        self.assertTrue(w.settings.parallel_scan)
+
+    def test_runtime_adaptive_limits_raise_scan_pool_when_output_is_idle(self):
+        from src.adaptive_load import AdaptiveConcurrency
+        from src.proc_guard import GATE
+        self.addCleanup(GATE.set_adaptive_limits, None, None)
+        w = self.w
+        w.worker = None
+        w._task_progress_active = False
+        w._batch_run_active = False
+        w._active_phase = "scan"
+        w._phase_profile = SimpleNamespace(segment_workers=3, scan_workers=4)
+        w._adaptive_limits = AdaptiveConcurrency(1, 1)
+        w._system_cpu_sampler = mock.Mock()
+        w._system_cpu_sampler.sample.return_value = 40.0
+        with mock.patch("src.ui.main_window.available_memory_gb", return_value=12.0), \
+                mock.patch.object(w, "_pump_rescan"), \
+                mock.patch.object(w, "_refresh_scan_cells"), \
+                mock.patch.object(w, "_refresh_scan_buttons"), \
+                mock.patch.object(w, "_sync_resource_budget"):
+            w._refresh_adaptive_limits()
+        self.assertEqual(w._scan_pool.maxThreadCount(), 4)
+        self.assertEqual(w._adaptive_limits.scan, 4)
+
+    def test_output_batch_keeps_scan_limit_low_between_jobs(self):
+        """一批输出尚未结束时，即使当前进程交接的空档也不能恢复扫描 3 路。"""
+        w = self.w
+        w.worker = None
+        w._batch_run_active = True
+        self.assertTrue(w._segmentation_output_busy())
+        w._batch_run_active = False
+        self.assertFalse(w._segmentation_output_busy())
+
+    def test_scan_queue_keeps_its_own_worker_snapshot(self):
+        """扫描任务按入队时的扫描路数启动，不读取后来页面上的新值。"""
+        w = self.w
+        work = _SetScan(
+            (str(Path(self.tmp, "a.mp4")),), self.tmp, {},
+            force=False, scan_workers=1)
+        with mock.patch.object(w, "_activate_phase"), \
+                mock.patch.object(w, "_start_batch") as start, \
+                mock.patch.object(w, "_refresh_scan_cells"), \
+                mock.patch.object(w, "_refresh_source_set_header"):
+            w._begin_set_scan(work)
+        self.assertEqual(w._rescan_limit, 1)
+        start.assert_called_once_with(
+            list(work.files), "both", force=False, limit=1)
+
+    def test_worker_is_waited_and_deleted_before_next_unit(self):
+        w = self.w
+        old = mock.Mock()
+        old.isRunning.return_value = True
+        w.worker = old
+        w._retire_worker()
+        old.wait.assert_called_once_with(5000)
+        old.deleteLater.assert_called_once()
+        self.assertIsNone(w.worker)
+
+    def test_next_merge_is_scheduled_after_runner_returns(self):
+        w = self.w
+        with mock.patch("src.ui.main_window.QTimer.singleShot") as later:
+            w._schedule_next_merge()
+        later.assert_called_once_with(80, w._run_next_merge)
+
+    def test_phase_start_remeasures_disk_and_resets_adaptive_limits(self):
+        w = self.w
+        w.worker = None
+        w._merge_active.clear()
+        w._join_task = None
+        w._active_set_scan = None
+        w._rescan_inflight.clear()
+        w._rescan_queue.clear()
+        profile = w._phase_profile
+        with mock.patch("src.ui.main_window.clear_volume_throughput_cache") as clear, \
+                mock.patch.object(w, "_refresh_phase_profile", return_value=profile), \
+                mock.patch("src.ui.main_window.QTimer.singleShot"):
+            w._activate_phase("scan", log=False)
+        clear.assert_called_once()
+        self.assertEqual(
+            w._adaptive_limits.heavy, max(1, profile.segment_workers))
+        self.assertEqual(
+            w._adaptive_limits.scan,
+            max(1, min(4, profile.scan_workers)))
+
+    def test_phase_watchdog_releases_empty_stale_phase(self):
+        w = self.w
+        w._active_phase = "merge"
+        w._merge_active.clear()
+        w._merge_queue.clear()
+        w._set_work.clear()
+        w._phase_watchdog_empty_since = time.monotonic() - 3.0
+        with mock.patch.object(w, "_activate_phase") as activate, \
+                mock.patch.object(w, "_refresh_scan_buttons"), \
+                mock.patch.object(w, "_refresh_merge_start_button"), \
+                mock.patch.object(w, "_sync_job_buttons"), \
+                mock.patch("src.ui.main_window.QTimer.singleShot") as later:
+            w._phase_watchdog()
+        activate.assert_called_once_with("idle", log=False)
+        later.assert_called_once_with(40, w._continue_work_queue)
+
+    def test_phase_watchdog_cancels_segment_after_30s_without_progress(self):
+        w = self.w
+        worker = mock.Mock()
+        w.worker = worker
+        w._active_phase = "segment"
+        w._phase_progress_at["segment"] = time.monotonic() - 31.0
+        with mock.patch.object(w, "log"):
+            w._phase_watchdog()
+        worker.cancel.assert_called_once_with()
+        w.worker = None
+
+    def test_completion_notification_uses_tray_when_window_in_background(self):
+        w = self.w
+        tray = mock.Mock()
+        w._tray_icon = tray
+        with mock.patch.object(w, "isVisible", return_value=False), \
+                mock.patch("src.ui.main_window.QApplication.alert"), \
+                mock.patch("src.ui.main_window.QSystemTrayIcon.isSystemTrayAvailable",
+                           return_value=True):
+            w._notify_completion("扫描完成", "4 个视频")
+        tray.show.assert_called_once()
+        tray.showMessage.assert_called_once()
 
     def test_switch_set_allowed_while_only_merge_runs(self):
         w = self.w
@@ -158,19 +343,26 @@ class JobProgressUiTest(unittest.TestCase):
     def test_merge_task_table_has_batch_total_progress(self):
         w = self.w
         w._merge_tasks = [
-            {"folder": "a", "status": "完成", "progress": "100%"},
-            {"folder": "b", "status": "处理中", "progress": "50%"},
+            {"folder": r"F:\素材\113\前", "source_root": r"F:\素材\113",
+             "status": "完成", "progress": "100%"},
+            {"folder": r"F:\素材\114\右", "source_root": r"F:\素材\114",
+             "status": "处理中", "progress": "50%"},
         ]
         with mock.patch.object(w, "_videos_in_folder", return_value=["x.mp4", "y.mp4"]):
             w.refresh_merge_tasks()
         self.assertEqual(w.tbl_merge_tasks.columnCount(), 5)
+        self.assertEqual(w.tbl_merge_tasks.horizontalHeaderItem(0).text(),
+                         "素材套 / 任务文件夹")
+        self.assertEqual(w.tbl_merge_tasks.item(0, 0).text(), "113｜前")
+        self.assertEqual(w.tbl_merge_tasks.item(1, 0).text(), "114｜右")
         self.assertEqual(w.tbl_merge_tasks.horizontalHeaderItem(4).text(), "总进度")
         self.assertEqual(w.tbl_merge_tasks.item(0, 4).text(), "100%")
         self.assertEqual(w.tbl_merge_tasks.item(1, 4).text(), "75%")
 
-    def test_merge_queue_fills_phase_profile_worker_slots(self):
+    def test_merge_queue_uses_detected_worker_slots(self):
         w = self.w
-        w._phase_profile = mock.Mock(merge_workers=3)
+        w.settings.merge_concurrency = 3
+        w._phase_profile = replace(w._phase_profile, merge_workers=3)
         w._active_phase = "merge"
         w._merge_queue = ["前", "左", "右", "后"]
         started = []
@@ -185,13 +377,45 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertEqual(started, ["前", "左", "右"])
         self.assertEqual(w._merge_queue, ["后"])
 
+    def test_merge_concurrency_uses_detected_profile(self):
+        w = self.w
+        w.settings.merge_concurrency = 0
+        profile = SimpleNamespace(physical_cores=6, logical_cores=12,
+                                  io_cap=1, main_encoder_threads=8)
+        with mock.patch.object(w, "_resolved_encoder_key", return_value="cpu"), \
+                mock.patch.object(w, "_performance_disk_paths",
+                                  return_value=[self.tmp]), \
+                mock.patch("src.ui.main_window.disk_kind", return_value="ssd"), \
+                mock.patch("src.ui.main_window.available_memory_gb",
+                           return_value=20.0):
+            self.assertEqual(w._merge_worker_target(profile), 2)
+            self.assertEqual(w._merge_threads_per_task(2, profile), 6)
+
+        w.settings.merge_concurrency = 3
+        self.assertEqual(w._merge_worker_target(profile), 2)
+        self.assertEqual(
+            w._merge_worker_target(SimpleNamespace(merge_workers=1)), 1)
+
+    def test_merge_preflight_scales_from_four_with_safe_floor(self):
+        w = self.w
+        normal = replace(w._phase_profile, merge_probe_workers=6)
+        small = replace(w._phase_profile, merge_probe_workers=2)
+        low = replace(w._phase_profile, merge_probe_workers=1)
+        w._phase_profile = normal
+        self.assertEqual(w._merge_preflight_workers(4), 4)
+        w._phase_profile = small
+        self.assertEqual(w._merge_preflight_workers(4), 2)
+        w._phase_profile = low
+        self.assertEqual(w._merge_preflight_workers(4), 1)
+
     def test_merge_task_reports_percent_after_duration_is_known(self):
-        task = _JoinTask([], "out.mp4")
+        task = _JoinTask([], "out.mp4", project_fps=30)
         messages = []
         task.signals.progress.connect(
             lambda _path, text: messages.append(text))
 
         def fake_join(*_args, **kwargs):
+            self.assertEqual(kwargs["project_fps"], 30)
             kwargs["on_progress"]("预计 100.0s｜开始统一帧率重编码")
             kwargs["on_ffmpeg_progress"](25.0)
             return {"output": "out.mp4", "mode": "encode", "encoder": "cpu"}
@@ -199,6 +423,19 @@ class JobProgressUiTest(unittest.TestCase):
         with mock.patch("src.ui.main_window.run_join", side_effect=fake_join):
             task.run()
         self.assertIn("拼接 25%", messages)
+
+    def test_merge_order_progress_is_not_displayed_as_generic_detecting(self):
+        w = self.w
+        output = str(Path(self.tmp, "out.mp4"))
+        task = {"status": "处理中", "progress": "检测中"}
+        w._merge_task_by_output[os.path.normcase(os.path.abspath(output))] = task
+        with mock.patch.object(w, "_schedule_merge_refresh"), \
+                mock.patch.object(w, "log"):
+            w._on_merge_progress(
+                output, "排序读取首尾内置时间 5/63")
+        self.assertEqual(task["progress"], "排序 5/63")
+        self.assertEqual(
+            task["progress_detail"], "排序读取首尾内置时间 5/63")
 
     def test_returning_to_background_set_reloads_completed_outputs(self):
         w = self.w
@@ -800,6 +1037,75 @@ class JobProgressUiTest(unittest.TestCase):
         # 自动档不再改预览画质，自定义时选的 720p 保持不变。
         self.assertEqual(w.vplayer.quality_height(), 720)
 
+    def test_page_concurrency_controls_are_independent(self):
+        w = self.w
+        w.settings.performance_mode = "custom"
+        w.sp_conc.setValue(3)
+        w.sp_scan_conc.setValue(1)
+        w.sp_merge_scan.setValue(4)
+        w.sp_merge_conc.setValue(2)
+        s = w.collect_settings()
+        self.assertEqual(
+            (s.concurrency, s.scan_concurrency,
+             s.merge_scan_concurrency, s.merge_concurrency),
+            (3, 1, 4, 2))
+        self.assertEqual(w._configured_scan_workers(), 1)
+        w._merge_run_settings = s
+        self.assertEqual(w._merge_preflight_workers(4), 4)
+        self.assertEqual(w._merge_worker_target(), 2)
+
+    def test_memory_safety_caps_custom_concurrency(self):
+        w = self.w
+        with mock.patch("src.ui.main_window.available_memory_gb",
+                        return_value=1.5):
+            self.assertEqual(w._memory_limited_workers(4), 1)
+        with mock.patch("src.ui.main_window.available_memory_gb",
+                        return_value=3.0):
+            self.assertEqual(w._memory_limited_workers(4), 2)
+        with mock.patch("src.ui.main_window.available_memory_gb",
+                        return_value=20.0):
+            self.assertEqual(w._memory_limited_workers(4), 4)
+
+    def test_running_custom_merge_concurrency_ramps_after_change(self):
+        w = self.w
+        w.settings.performance_mode = "custom"
+        w.settings.merge_concurrency = 2
+        w._merge_run_settings = replace(
+            w.settings, merge_concurrency=2, merge_scan_concurrency=2)
+        w._merge_active["active"] = object()
+        w._merge_dispatch_cap = 2
+        w.sp_merge_conc.setValue(2)
+        with mock.patch("src.ui.main_window.QTimer.singleShot") as later:
+            w.sp_merge_conc.setValue(4)
+        self.assertEqual(w._merge_dispatch_cap, 2)
+        self.assertEqual(w.settings.merge_concurrency, 4)
+        later.assert_called_once()
+        self.assertEqual(later.call_args.args[0], 8000)
+        w._merge_active.clear()
+
+    def test_auto_profile_aggressively_fills_page_concurrency(self):
+        w = self.w
+        phase = replace(
+            w._phase_profile, segment_workers=3, scan_workers=1,
+            merge_probe_workers=6, merge_workers=2)
+        profile = {
+            "slots": 3, "phase": phase, "encoder": "cpu", "gpu": 0,
+            "cores": 12, "memory": 32.0, "disks": ["ssd"],
+        }
+        w.settings.hardware_encoder = "cpu"
+        w._apply_auto_profile(profile, log=False)
+        self.assertEqual(w.settings.concurrency, 4)
+        self.assertEqual(w.settings.scan_concurrency, 3)
+        self.assertEqual(w.settings.merge_scan_concurrency, 4)
+        self.assertEqual(w.settings.merge_concurrency, 2)
+        self.assertEqual(
+            (w.sp_conc.value(), w.sp_scan_conc.value(),
+             w.sp_merge_scan.value(), w.sp_merge_conc.value()),
+            (4, 3, 4, 2))
+        self.assertFalse(w.sp_scan_conc.isEnabled())
+        self.assertFalse(w.sp_merge_scan.isEnabled())
+        self.assertFalse(w.sp_merge_conc.isEnabled())
+
     def test_old_low_mode_migrates_to_custom(self):
         path = os.path.join(self.tmp, "settings.json")
         with open(path, "w", encoding="utf-8") as f:
@@ -808,6 +1114,58 @@ class JobProgressUiTest(unittest.TestCase):
             loaded = load_settings()
         self.assertEqual(loaded.performance_mode, "custom")
         self.assertEqual(loaded.concurrency, 4)
+
+    def test_merge_project_fps_defaults_to_auto_and_invalid_value_falls_back(self):
+        self.assertEqual(Settings().merge_project_fps, 0.0)
+        path = os.path.join(self.tmp, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"merge_project_fps": -1}, f)
+        with mock.patch("src.config.config_path", return_value=path):
+            loaded = load_settings()
+        self.assertEqual(loaded.merge_project_fps, 0.0)
+
+    def test_merge_project_fps_uses_direction_majority_and_higher_tie(self):
+        w = self.w
+        base = Path(self.tmp, "123")
+        tasks = []
+        rates = {"前": 30.0, "右": 30.0, "后": 29.97, "左": 29.97}
+        for direction, rate in rates.items():
+            folder = base / direction
+            folder.mkdir(parents=True)
+            video = folder / "clip.mp4"
+            video.touch()
+            tasks.append({"folder": str(folder), "source_root": str(base),
+                          "files": [str(video)]})
+        w._merge_tasks = tasks
+        w.cache = {}
+        reports = []
+        with mock.patch("src.ui.main_window.probe_media",
+                        side_effect=lambda path: SimpleNamespace(
+                            fps_float=rates[Path(path).parent.name])):
+            self.assertEqual(
+                w._merge_set_project_fps(
+                    str(base),
+                    on_progress=lambda done, total: reports.append((done, total))),
+                30.0)
+        self.assertEqual(reports[0], (0, 4))
+        self.assertEqual(reports[-1], (4, 4))
+
+        rates["右"] = 29.97
+        w._merge_preflight_cache.clear()
+        w.cache = {}
+        with mock.patch("src.ui.main_window.probe_media",
+                        side_effect=lambda path: SimpleNamespace(
+                            fps_float=rates[Path(path).parent.name])):
+            self.assertEqual(w._merge_set_project_fps(str(base)), 29.97)
+
+        rates["后"] = 30.0
+        rates["左"] = 30.0
+        w._merge_preflight_cache.clear()
+        w.cache = {}
+        with mock.patch("src.ui.main_window.probe_media",
+                        side_effect=lambda path: SimpleNamespace(
+                            fps_float=rates[Path(path).parent.name])):
+            self.assertEqual(w._merge_set_project_fps(str(base)), 30.0)
 
     def test_legacy_crf_and_preset_migrate_to_cpu_profile(self):
         path = os.path.join(self.tmp, "settings.json")
@@ -818,21 +1176,308 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertEqual(loaded.encoder_profiles["cpu"]["quality"], 17)
         self.assertEqual(loaded.encoder_profiles["cpu"]["preset"], "fast")
 
-    def test_merge_switch_set_appends_tasks_to_queue(self):
-        """合并页切套：新套的镜头文件夹加进列表并排到队列后面。"""
+    def test_merge_switch_set_before_first_start_only_switches_view(self):
+        """首次点开始前，切套只载入并显示该套，不自动启动。"""
         w = self.w
         w.cmb_merge_mode.setCurrentIndex(0)
         w.ed_merge_root.setText(self.tmp)
-        os.makedirs(os.path.join(self.tmp, "062_前"), exist_ok=True)
-        os.makedirs(os.path.join(self.tmp, "062_后"), exist_ok=True)
+        source = Path(self.tmp, "113")
+        for direction in ("前", "后"):
+            (source / direction).mkdir(parents=True)
         with mock.patch.object(w, "_videos_in_folder", return_value=["x.mp4"]), \
-                mock.patch("src.ui.main_window.QFileDialog.getExistingDirectory",
-                           return_value=self.tmp), \
+                mock.patch.object(w, "_pick_merge_set_folder",
+                                  return_value=str(source)) as pick, \
                 mock.patch.object(w, "_run_next_merge") as run:
             w.switch_merge_set()
+        pick.assert_called_once()
         self.assertEqual(len(w._merge_tasks), 2)
-        self.assertEqual(len(w._merge_queue), 2)
+        self.assertEqual(w._merge_queue, [])
+        self.assertEqual(len(w._set_work), 0)
+        self.assertEqual(w.tbl_merge_tasks.rowCount(), 2)
+        self.assertEqual(w.tbl_merge_tasks.item(0, 0).text(), "113｜前")
+        run.assert_not_called()
+
+    def test_merge_set_view_and_start_are_isolated_per_set(self):
+        """切到哪套只显示哪套，开始处理也只提交当前显示套。"""
+        w = self.w
+        base = Path(self.tmp, "素材")
+        tasks = []
+        for set_name in ("113", "114"):
+            for direction in ("前", "右"):
+                folder = base / set_name / direction
+                folder.mkdir(parents=True)
+                tasks.append({
+                    "folder": str(folder), "source_root": str(base / set_name),
+                    "status": "待处理", "progress": "0%",
+                })
+        w._merge_tasks = tasks
+        w.ed_merge_root.setText(self.tmp)
+        w.cmb_merge_mode.setCurrentIndex(0)
+        with mock.patch.object(w, "_videos_in_folder", return_value=["x.mp4"]):
+            w._show_merge_set(str(base / "113"))
+            self.assertEqual(w.tbl_merge_tasks.rowCount(), 2)
+            self.assertTrue(all(
+                w.tbl_merge_tasks.item(row, 0).text().startswith("113｜")
+                for row in range(2)))
+            w._show_merge_set(str(base / "114"))
+            self.assertEqual(w.tbl_merge_tasks.rowCount(), 2)
+            self.assertTrue(all(
+                w.tbl_merge_tasks.item(row, 0).text().startswith("114｜")
+                for row in range(2)))
+            with mock.patch.object(w, "_run_next_merge") as run:
+                w.start_merge_all()
         run.assert_called_once()
+        self.assertEqual(len(w._merge_queue), 2)
+        self.assertTrue(all(
+            os.path.basename(os.path.dirname(path)) == "114"
+            for path in w._merge_queue))
+
+    def test_merge_switch_to_other_set_releases_start_button(self):
+        """后台 113 合并时切到 114，114 的开始处理按钮仍应可用。"""
+        w = self.w
+        base = Path(self.tmp, "素材")
+        tasks = []
+        for set_name in ("113", "114"):
+            folder = base / set_name / "前"
+            folder.mkdir(parents=True)
+            tasks.append({
+                "folder": str(folder), "source_root": str(base / set_name),
+                "status": "待处理", "progress": "0%",
+            })
+        w._merge_tasks = tasks
+        w._merge_queue = [tasks[0]["folder"]]
+        w._show_merge_set(str(base / "114"))
+        self.assertEqual(w.btn_join.text(), "开始处理")
+        self.assertTrue(w.btn_join.isEnabled())
+
+    def test_merge_new_set_never_preloads_before_explicit_start(self):
+        """切套只更新输入列表，下一套必须再次点开始才预检测。"""
+        w = self.w
+        base = Path(self.tmp, "素材")
+        first = base / "113"
+        second = base / "114"
+        for source in (first, second):
+            for direction in ("前", "后"):
+                (source / direction).mkdir(parents=True)
+        w.cmb_merge_mode.setCurrentIndex(0)
+        w.ed_merge_root.setText(self.tmp)
+        with mock.patch.object(w, "_videos_in_folder", return_value=["x.mp4"]), \
+                mock.patch.object(w, "_pick_merge_set_folder",
+                                  return_value=str(first)), \
+                mock.patch.object(w, "_run_next_merge"):
+            w.switch_merge_set()
+            w.start_merge_all()
+        self.assertEqual(len(w._merge_queue), 2)
+
+        with mock.patch.object(w, "_videos_in_folder", return_value=["x.mp4"]), \
+                mock.patch.object(w, "_pick_merge_set_folder",
+                                  return_value=str(second)), \
+                mock.patch.object(w, "_save_set_queue"), \
+                mock.patch.object(w, "_refresh_source_set_header"), \
+                mock.patch.object(w, "_run_next_merge") as run:
+            w.switch_merge_set()
+        self.assertEqual(len(w._merge_queue), 2)
+        self.assertEqual(len(w._set_work), 0)
+        run.assert_not_called()
+        self.assertEqual(w.tbl_merge_tasks.rowCount(), 2)
+        self.assertTrue(all(w.tbl_merge_tasks.item(row, 2).text() == "待处理"
+                            for row in range(2)))
+
+    def test_merge_armed_set_queues_files_added_later(self):
+        """同一套点过一次开始后，再添加的文件才自动进入本套队列。"""
+        w = self.w
+        source = Path(self.tmp, "素材", "113")
+        front = source / "前"
+        right = source / "右"
+        front.mkdir(parents=True)
+        right.mkdir()
+        (front / "a.mp4").touch()
+        (right / "b.mp4").touch()
+        w._merge_tasks = [
+            {"folder": str(front), "source_root": str(source),
+             "files": [str(front / "a.mp4")], "status": "待处理"},
+            {"folder": str(right), "source_root": str(source),
+             "files": [str(right / "b.mp4")], "status": "待处理"},
+        ]
+        w._merge_view_set = str(source)
+        w.ed_merge_root.setText(self.tmp)
+        w.cmb_merge_mode.setCurrentIndex(0)
+        with mock.patch.object(w, "_run_next_merge"):
+            w.start_merge_all()
+        self.assertTrue(w._merge_set_is_armed(str(source)))
+
+        added = source / "后"
+        added.mkdir()
+        (added / "c.mp4").touch()
+        w._merge_tasks.append({
+            "folder": str(added), "source_root": str(source),
+            "files": [str(added / "c.mp4")], "status": "待处理",
+        })
+        with mock.patch.object(w, "_save_set_queue"), \
+                mock.patch.object(w, "_refresh_source_set_header"):
+            w._follow_merge_set_after_add([str(added)], str(source))
+        self.assertIn(str(added), w._merge_queue)
+
+    def test_merge_add_files_to_new_set_waits_for_start(self):
+        """添加文件形成新套时只切到该套页面，不启动预检测。"""
+        w = self.w
+        source = Path(self.tmp, "素材", "114")
+        front = source / "前"
+        front.mkdir(parents=True)
+        video = front / "a.mp4"
+        video.touch()
+        with mock.patch("src.ui.main_window.QFileDialog.getOpenFileNames",
+                        return_value=([str(video)], "")), \
+                mock.patch.object(w, "_start_merge_folder") as start, \
+                mock.patch.object(w, "_enqueue_merge_work") as enqueue:
+            w.add_merge_files()
+        self.assertEqual(os.path.normcase(w._merge_view_set),
+                         os.path.normcase(str(source)))
+        self.assertFalse(w._merge_set_is_armed(str(source)))
+        start.assert_not_called()
+        enqueue.assert_not_called()
+
+    def test_background_merge_set_does_not_replace_visible_set(self):
+        """后台启动114时保留113记录，当前页面仍只显示113。"""
+        w = self.w
+        base = Path(self.tmp, "素材")
+        tasks = []
+        for set_name in ("113", "114"):
+            for direction in ("前", "后"):
+                folder = base / set_name / direction
+                folder.mkdir(parents=True)
+                tasks.append({
+                    "folder": str(folder), "source_root": str(base / set_name),
+                    "status": "待处理", "progress": "0%",
+                })
+        w._merge_tasks = [dict(task) for task in tasks]
+        w._merge_view_set = str(base / "113")
+        incoming = [
+            dict(task, status="已排队", progress="等待")
+            for task in tasks if task["source_root"] == str(base / "114")
+        ]
+        work = _SetMerge(
+            (), str(base / "114"), incoming, [], replace(w.collect_settings()),
+            self.tmp, w.cmb_merge_mode.currentData() or "",
+            w.cmb_merge_encoder.currentData() or "")
+        w._set_work.append(work)
+        with mock.patch.object(w, "_videos_in_folder", return_value=["x.mp4"]), \
+                mock.patch.object(w, "_save_set_queue"), \
+                mock.patch.object(w, "_run_next_merge"):
+            self.assertTrue(w._start_next_set_work())
+        self.assertEqual(len(w._merge_tasks), 4)
+        self.assertEqual(w.tbl_merge_tasks.rowCount(), 2)
+        self.assertTrue(all(
+            w.tbl_merge_tasks.item(row, 0).text().startswith("113｜")
+            for row in range(2)))
+        self.assertTrue(all(
+            os.path.basename(os.path.dirname(path)) == "114"
+            for path in w._merge_queue))
+
+    def test_merge_existing_results_follow_current_set_view(self):
+        """已有合并结果也只显示当前套，不混入其他编号。"""
+        w = self.w
+        root = Path(self.tmp, "输出")
+        for set_name in ("113", "114"):
+            folder = root / set_name
+            folder.mkdir(parents=True)
+            (folder / "前_merged.mp4").touch()
+        w.ed_merge_root.setText(str(root))
+        w._merge_view_set = str(Path(self.tmp, "素材", "113"))
+        w.refresh_merge_results()
+        self.assertEqual(w.tbl_merge_results.rowCount(), 1)
+        self.assertIn("113", w.tbl_merge_results.item(0, 1).text())
+
+    def test_merge_set_candidates_list_numbered_sets_newest_first(self):
+        """合并切套弹窗应识别编号套，并按编号从新到旧排列。"""
+        w = self.w
+        for set_name in ("113", "114", "120"):
+            for direction in ("前", "后"):
+                folder = os.path.join(self.tmp, set_name, direction)
+                os.makedirs(folder)
+                with open(os.path.join(folder, "clip.mp4"), "wb") as f:
+                    f.write(b"fixture")
+        candidates = w._merge_set_candidates(self.tmp)
+        self.assertEqual(
+            [os.path.basename(folder) for folder, _count in candidates],
+            ["120", "114", "113"])
+        self.assertEqual([count for _folder, count in candidates], [2, 2, 2])
+
+        w.settings.last_input_dir = os.path.join(self.tmp, "120")
+        self.assertEqual(os.path.normcase(w._merge_set_root()), os.path.normcase(self.tmp))
+        w.settings.last_input_dir = self.tmp
+        self.assertEqual(os.path.normcase(w._merge_set_root()), os.path.normcase(self.tmp))
+
+    def test_merge_targets_ignore_join_temp_artifacts(self):
+        """失败合并留下的隐藏临时目录不能冒充镜头任务。"""
+        w = self.w
+        source = Path(self.tmp, "114")
+        front = source / "前"
+        front.mkdir(parents=True)
+        (front / "HIG_20261209_161328_F.mp4").touch()
+        temp = source / "114"
+        temp.mkdir()
+        (temp / ".join_video_5oe2ude9.part.mp4").touch()
+        (temp / ".join_6_kv54d9.ffconcat").touch()
+        self.assertEqual(
+            [os.path.basename(path) for path in w._merge_targets(str(source))],
+            ["前"])
+
+    def test_merge_start_uses_saved_output_root_without_folder_dialog(self):
+        """合并输出根为空时使用当前输出根，点开始不再弹目录选择窗口。"""
+        w = self.w
+        output = Path(self.tmp, "合并输出")
+        w.ed_out.setText(str(output))
+        w.ed_merge_root.clear()
+        w._merge_tasks = [{
+            "folder": str(Path(self.tmp, "114", "前")),
+            "source_root": str(Path(self.tmp, "114")),
+        }]
+        w._merge_view_set = str(Path(self.tmp, "114"))
+        with mock.patch("src.ui.main_window.QFileDialog.getExistingDirectory") as pick, \
+                mock.patch.object(w, "_run_next_merge"):
+            w.start_merge_all()
+        pick.assert_not_called()
+        self.assertEqual(os.path.normcase(w.ed_merge_root.text()),
+                         os.path.normcase(str(output)))
+        self.assertTrue(output.is_dir())
+
+    def test_merge_output_cannot_overlap_source_set(self):
+        """合并输出目录不能落在原素材套内部，避免生成物被再次识别为镜头。"""
+        w = self.w
+        source = Path(self.tmp, "114")
+        self.assertTrue(w._paths_overlap(source / "114", source))
+        self.assertFalse(w._paths_overlap(Path(self.tmp, "输出", "114"), source))
+
+    def test_merge_set_dialog_state_distinguishes_queue_and_existing_output(self):
+        w = self.w
+        root = Path(self.tmp, "素材")
+        queued = root / "113"
+        complete = root / "114"
+        available = root / "120"
+        for folder in (queued, complete, available):
+            folder.mkdir(parents=True)
+        w.ed_merge_root.setText(self.tmp)
+        w._merge_tasks = [{"folder": str(queued / "前"), "source_root": str(queued),
+                           "status": "已排队"}]
+        self.assertEqual(w._merge_set_queue_state(str(queued)),
+                         ("已加入队列", False))
+        direction_queued = root / "121"
+        (direction_queued / "前").mkdir(parents=True)
+        w._merge_tasks = []
+        w._merge_queue = [str(direction_queued / "前")]
+        self.assertEqual(w._merge_set_queue_state(str(direction_queued)),
+                         ("已加入队列", False))
+        w._merge_queue = []
+
+        output = Path(self.tmp, "114")
+        output.mkdir()
+        for direction in ("前", "右", "后", "左"):
+            (output / f"{direction}_merged.mp4").touch()
+        self.assertEqual(w._merge_set_queue_state(str(complete)),
+                         ("已有四路成品", False))
+        self.assertEqual(w._merge_set_queue_state(str(available)),
+                         ("未加入", True))
 
     def test_marks_starts_background_endpoint_warmup(self):
         w = self.w

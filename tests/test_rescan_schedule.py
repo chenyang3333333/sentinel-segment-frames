@@ -80,6 +80,29 @@ class RescanScheduleTest(unittest.TestCase):
         self.assertEqual(len(self.win._rescan_queue), 8 - RESCAN_LIMIT)
         self.assertEqual(self.win._rescan_total, 8)
 
+    def test_扫描批次并发额度不会因分段结束而中途变化(self):
+        self.win._scan_pool.setMaxThreadCount(1)
+        self._queue_all(_paths(4))
+        self.assertEqual(self.win._rescan_limit, 1)
+        self.assertEqual(len(self.win._rescan_inflight), 1)
+        self.assertEqual(len(self.win._rescan_queue), 3)
+
+        # 模拟分段结束触发阶段切换，把线程池从 1 调到 4。
+        self.win._scan_pool.setMaxThreadCount(4)
+        self._finish(next(iter(self.win._rescan_inflight)))
+        self.assertEqual(len(self.win._rescan_inflight), 1)
+        self.assertEqual(len(self.win._rescan_queue), 2)
+
+    def test_分段运行时明确显示一路扫描和三路等待(self):
+        self.win._scan_pool.setMaxThreadCount(1)
+        self.win.worker = object()
+        self._queue_all(_paths(4))
+        self.assertIn("扫描中 1 路", self.win.btn_scan.text())
+        self.assertIn("排队 3 路", self.win.btn_scan.text())
+        self.assertIn("低优先级，最多 1 路并发", self.win.status_label.text())
+        self.assertIn("分段输出继续", self.win.status_label.text())
+        self.win.worker = None
+
     def test_完成一条立刻补位(self):
         self._queue_all(_paths(6))
         first = self.launched[0]

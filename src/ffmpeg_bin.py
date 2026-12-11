@@ -25,6 +25,65 @@ _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _BELOW_NORMAL = 0x00004000 if os.name == "nt" else 0
 _CACHE: dict[str, str | None] = {}
 _PREVIEW_COMMANDS: ContextVar[bool] = ContextVar("preview_media_commands", default=False)
+_VOLUME_OVERRIDE_LOCK = threading.Lock()
+_VOLUME_OVERRIDE_OWNERS: dict[int, tuple[int, float, float, int]] = {}
+
+
+def _active_volume_cap(explicit: int | None) -> int | None:
+    if explicit is not None:
+        return max(1, min(6, int(explicit)))
+    with _VOLUME_OVERRIDE_LOCK:
+        values = [
+            min(target, start_at + (
+                int(max(0.0, time.monotonic() - begun) / step)
+                if step > 0 else target - start_at))
+            for target, begun, step, start_at in _VOLUME_OVERRIDE_OWNERS.values()
+        ]
+    return max(values) if values else None
+
+
+def _owner_volume_cap(entry: tuple[int, float, float, int]) -> int:
+    target, begun, step, start_at = entry
+    return min(target, start_at + (
+        int(max(0.0, time.monotonic() - begun) / step)
+        if step > 0 else target - start_at))
+
+
+@contextmanager
+def volume_cap_override(cap: int | None, *, owner=None,
+                        start_at: int | None = None, step_seconds: float = 8.0):
+    """让页面任务的子进程共享该任务的卷并发覆盖值。"""
+    if cap is None or int(cap) <= 0:
+        yield
+        return
+    token = id(owner) if owner is not None else id(object())
+    target = max(1, min(6, int(cap)))
+    initial = target if start_at is None else max(1, min(target, int(start_at)))
+    with _VOLUME_OVERRIDE_LOCK:
+        _VOLUME_OVERRIDE_OWNERS[token] = (
+            target,
+            time.monotonic(),
+            max(0.0, float(step_seconds)),
+            initial,
+        )
+    try:
+        yield
+    finally:
+        with _VOLUME_OVERRIDE_LOCK:
+            _VOLUME_OVERRIDE_OWNERS.pop(token, None)
+
+
+def update_volume_cap_override(cap: int, *, owner=None,
+                               step_seconds: float = 8.0) -> None:
+    """运行中修改目标：增加时逐级放开，减少时立即停止新增。"""
+    token = id(owner) if owner is not None else id(object())
+    target = max(1, min(6, int(cap)))
+    with _VOLUME_OVERRIDE_LOCK:
+        previous = _VOLUME_OVERRIDE_OWNERS.get(token)
+        current = _owner_volume_cap(previous) if previous is not None else target
+        start = target if target <= current else current
+        _VOLUME_OVERRIDE_OWNERS[token] = (
+            target, time.monotonic(), max(0.0, float(step_seconds)), start)
 
 
 def _first_existing(paths) -> str | None:
@@ -150,6 +209,7 @@ def _guess_io_paths(cmd: list[str]) -> tuple[str, ...]:
 def media_process(cmd: list[str], *, foreground: bool = False,
                   cancel: threading.Event | None = None, kind: str = "heavy",
                   io_paths: tuple[str, ...] | None = None,
+                  volume_cap: int | None = None,
                   **options):
     """在共享预算内启动并回收一个 ffmpeg 或 ffprobe。
 
@@ -170,7 +230,8 @@ def media_process(cmd: list[str], *, foreground: bool = False,
                 raise InterruptedError("媒体操作已取消")
             if kind != "probe":
                 keys = acquire_volumes(
-                    io_paths if io_paths is not None else _guess_io_paths(cmd), cancel)
+                    io_paths if io_paths is not None else _guess_io_paths(cmd),
+                    cancel, _active_volume_cap(volume_cap))
                 if keys is None:
                     raise InterruptedError("媒体操作已取消")
                 volume_keys = keys
@@ -196,12 +257,13 @@ def media_process(cmd: list[str], *, foreground: bool = False,
 def run_media(cmd: list[str], *, timeout: float, foreground: bool = False,
               cancel: threading.Event | None = None, capture_output: bool = False,
               kind: str = "heavy", io_paths: tuple[str, ...] | None = None,
+              volume_cap: int | None = None,
               **options) -> subprocess.CompletedProcess:
     """同步媒体命令，超时从实际启动开始计时。"""
     if capture_output:
         options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     with media_process(cmd, foreground=foreground, cancel=cancel, kind=kind,
-                       io_paths=io_paths, **options) as proc:
+                       io_paths=io_paths, volume_cap=volume_cap, **options) as proc:
         if cancel is None:
             try:
                 out, err = proc.communicate(timeout=timeout)
@@ -286,6 +348,7 @@ def run_ffmpeg(
     tag: str = "",
     kind: str = "encode",
     io_paths: tuple[str, ...] | None = None,
+    volume_cap: int | None = None,
 ) -> tuple[int, str]:
     """执行 ffmpeg，带看门狗，返回 (退出码, stderr 全文)。
 
@@ -317,7 +380,8 @@ def run_ffmpeg(
             return -2, ""
         if kind != "probe":
             keys = acquire_volumes(
-                io_paths if io_paths is not None else _guess_io_paths(cmd), cancel)
+                io_paths if io_paths is not None else _guess_io_paths(cmd),
+                cancel, _active_volume_cap(volume_cap))
             if keys is None:
                 return -2, ""
             volume_keys = keys

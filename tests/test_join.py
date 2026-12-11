@@ -65,6 +65,81 @@ class JoinPlanTest(unittest.TestCase):
                 self.assertTrue(all(not row["画面起点"] and not row["画面终点"]
                                     for row in csv.DictReader(stream)))
 
+    def test_file_order_uses_fixed_project_fps_instead_of_first_clip(self):
+        """合并页可指定统一项目帧率，不能沿用第一条片段的 29.x/25。"""
+        with tempfile.TemporaryDirectory() as folder:
+            files = [os.path.join(folder, "镜头1.mp4"),
+                     os.path.join(folder, "镜头2.mp4")]
+            for path in files:
+                with open(path, "wb"):
+                    pass
+            result = plan_join(
+                files,
+                probe=lambda path: _info(path, 3, fps=29.97 if path == files[0] else 25),
+                direct=True, file_order=True, project_fps=30)
+        self.assertEqual(result.fps, 30)
+
+    def test_file_order_uses_complete_filename_time_before_high_low_prefix(self):
+        """HIG/LOW 前缀不能压过文件名里的完整日期时间。"""
+        with tempfile.TemporaryDirectory() as folder:
+            names = (
+                "HIG_20261209_152038_F.mp4",
+                "LOW_20261209_151544_F.mp4",
+                "LOW_20261209_152132_F.mp4",
+            )
+            files = [os.path.join(folder, name) for name in names]
+            for path, mtime in zip(files, (200, 100, 300)):
+                with open(path, "wb"):
+                    pass
+                os.utime(path, (mtime, mtime))
+            boundaries = mock.Mock(side_effect=AssertionError("顺序一致时不应读 OSD"))
+            result = plan_join(
+                files, probe=lambda path: _info(path, 3), boundaries=boundaries,
+                file_order=True)
+        self.assertEqual(
+            [os.path.basename(clip.path) for clip in result.clips],
+            [names[1], names[0], names[2]])
+        boundaries.assert_not_called()
+
+    def test_file_order_conflict_falls_back_to_first_frame_osd(self):
+        """文件名时间与 mtime 顺序冲突时，按首帧内置时间重新排序。"""
+        with tempfile.TemporaryDirectory() as folder:
+            first = os.path.join(folder, "HIG_20261209_152038_F.mp4")
+            second = os.path.join(folder, "LOW_20261209_151544_F.mp4")
+            for path in (first, second):
+                with open(path, "wb"):
+                    pass
+            os.utime(first, (100, 100))
+            os.utime(second, (300, 300))
+            starts = {first: 300.0, second: 100.0}
+            result = plan_join(
+                [first, second], probe=lambda path: _info(path, 3),
+                boundaries=lambda path, _duration: (starts[path], starts[path] + 3, ""),
+                file_order=True)
+        self.assertEqual(
+            [os.path.basename(clip.path) for clip in result.clips],
+            [os.path.basename(second), os.path.basename(first)])
+
+    def test_small_mtime_inversion_uses_filename_time_without_osd(self):
+        """一两秒的文件系统时间抖动不应触发全量 OSD 读取。"""
+        with tempfile.TemporaryDirectory() as folder:
+            first = os.path.join(folder, "LOW_20261209_151544_F.mp4")
+            second = os.path.join(folder, "HIG_20261209_151546_F.mp4")
+            for path in (first, second):
+                with open(path, "wb"):
+                    pass
+            # mtime 顺序轻微相反，但文件名开始时间只差 2 秒。
+            os.utime(first, (200, 200))
+            os.utime(second, (199, 199))
+            boundaries = mock.Mock(side_effect=AssertionError("小抖动不应读 OSD"))
+            result = plan_join(
+                [second, first], probe=lambda path: _info(path, 3),
+                boundaries=boundaries, file_order=True)
+        self.assertEqual(
+            [os.path.basename(clip.path) for clip in result.clips],
+            [os.path.basename(first), os.path.basename(second)])
+        boundaries.assert_not_called()
+
     def _plan(self, specs, audio=True, *, direct=False):
         infos = {name: _info(name, dur, audio=audio) for name, dur, _start in specs}
         anchors = {name: _Anchor(start) for name, _dur, start in specs}
@@ -303,6 +378,79 @@ class JoinPlanTest(unittest.TestCase):
         self.assertIn("libx264", text)
         self.assertNotIn("+faststart", text)
 
+    def test_forced_project_fps_reencodes_even_when_clips_match(self):
+        """固定项目帧率必须强制执行 CFR，不能因各片段同为 29.97 就流复制。"""
+        plan = self._plan([
+            ("a.mp4", 10.0, 100.0),
+            ("b.mp4", 10.0, 110.0),
+        ], audio=False)
+        for clip in plan.clips:
+            clip.info.format_name = "mov,mp4"
+            clip.info.vcodec = "h264"
+            clip.info.pix_fmt = "yuv420p"
+            clip.info.fps = 30
+            clip.info.fps_float = 29.97
+            clip.info.time_base = 1 / 90000
+            clip.info.rotation = 0
+        with tempfile.TemporaryDirectory(prefix="join_forced_fps_") as folder:
+            output = os.path.join(folder, "out.mp4")
+            calls = []
+
+            def fake_ffmpeg(args, **kwargs):
+                calls.append(args)
+                with open(args[-1], "wb") as stream:
+                    stream.write(b"encoded")
+                return 0, ""
+
+            with mock.patch("src.joiner.plan_join", return_value=plan), \
+                    mock.patch("src.joiner.run_ffmpeg", side_effect=fake_ffmpeg), \
+                    mock.patch("src.joiner.probe_media",
+                               return_value=SimpleNamespace(duration=20.0)), \
+                    mock.patch("src.joiner.write_join_report",
+                               return_value="report.csv"):
+                result = run_join(
+                    ["a.mp4", "b.mp4"], output,
+                    settings=Settings(hardware_encoder="cpu"), project_fps=30)
+        self.assertEqual(result["mode"], "encode")
+        self.assertIn("fps=30.000000", " ".join(calls[0]))
+
+    def test_matching_project_fps_keeps_stream_copy(self):
+        """所有片段已经在项目帧率时，不得因为统一目标而重复编码。"""
+        plan = self._plan([
+            ("a.mp4", 10.0, 100.0),
+            ("b.mp4", 10.0, 110.0),
+        ], audio=False)
+        for clip in plan.clips:
+            clip.info.format_name = "mov,mp4"
+            clip.info.vcodec = "h264"
+            clip.info.pix_fmt = "yuv420p"
+            clip.info.fps = 30
+            clip.info.fps_float = 29.97
+            clip.info.time_base = 1 / 90000
+            clip.info.rotation = 0
+        with tempfile.TemporaryDirectory(prefix="join_same_fps_") as folder:
+            output = os.path.join(folder, "out.mp4")
+            calls = []
+
+            def fake_ffmpeg(args, **kwargs):
+                calls.append(args)
+                with open(args[-1], "wb") as stream:
+                    stream.write(b"copied")
+                return 0, ""
+
+            with mock.patch("src.joiner.plan_join", return_value=plan), \
+                    mock.patch("src.joiner.run_ffmpeg", side_effect=fake_ffmpeg), \
+                    mock.patch("src.joiner.probe_media",
+                               return_value=SimpleNamespace(duration=20.0)), \
+                    mock.patch("src.joiner.write_join_report",
+                               return_value="report.csv"):
+                result = run_join(
+                    ["a.mp4", "b.mp4"], output,
+                    settings=Settings(hardware_encoder="cpu"), project_fps=29.97)
+        self.assertEqual(result["mode"], "copy")
+        self.assertIn("-c:v", calls[0])
+        self.assertIn("copy", calls[0])
+
     def test_mixed_fps_run_join_reencode_smoke(self):
         with tempfile.TemporaryDirectory(prefix="join_uniform_fps_") as folder:
             files = []
@@ -322,7 +470,7 @@ class JoinPlanTest(unittest.TestCase):
             output = os.path.join(folder, "uniform.mp4")
             result = run_join(
                 files, output, threads=1, file_order=True,
-                settings=Settings(hardware_encoder="cpu"))
+                settings=Settings(hardware_encoder="cpu"), project_fps=30)
             self.assertEqual(result["mode"], "encode")
             info = probe_media(output)
             self.assertAlmostEqual(info.fps_float, 30.0, delta=0.05)

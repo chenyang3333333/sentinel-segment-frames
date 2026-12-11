@@ -567,13 +567,13 @@ class MiscTest(HotkeyBase):
                 self.w.add_merge_folder()
             self.assertEqual(len(self.w._merge_tasks), 2)
             self.assertEqual(self.w.tbl_merge_tasks.rowCount(), 2)
-            out = os.path.join(root, "输出", "前", "前_合并.mp4")
+            out = os.path.join(root, "输出", "源", "前_merged.mp4")
             os.makedirs(os.path.dirname(out))
             open(out, "wb").close()
             self.w.ed_merge_root.setText(os.path.dirname(os.path.dirname(out)))
             self.w.refresh_merge_results()
             self.assertEqual(self.w.tbl_merge_results.rowCount(), 1)
-            self.assertIn("前_合并.mp4",
+            self.assertIn("前_merged.mp4",
                           self.w.tbl_merge_results.item(0, 1).text())
 
 

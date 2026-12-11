@@ -487,6 +487,30 @@ class GateTest(unittest.TestCase):
             budget.release(["D:"])
             budget.release(["E:"])
 
+    def test_volume_budget_cap_override_allows_user_concurrency(self):
+        from unittest import mock
+        from src.proc_guard import _VolumeBudget
+
+        budget = _VolumeBudget()
+        with mock.patch("src.proc_guard._volume_key",
+                        side_effect=lambda p: p.split("\\")[0]), \
+                mock.patch("src.proc_guard.volume_cap", return_value=1):
+            self.assertEqual(
+                budget.acquire([r"F:\a.mp4"], cap_override=2), ["F:"])
+            self.assertEqual(
+                budget.acquire([r"F:\b.mp4"], cap_override=2), ["F:"])
+            budget.release(["F:", "F:"])
+
+    def test_task_volume_override_scope_is_visible_to_media_calls(self):
+        from src.ffmpeg_bin import _active_volume_cap, volume_cap_override
+
+        with volume_cap_override(3, owner=object()):
+            self.assertEqual(_active_volume_cap(None), 3)
+        with volume_cap_override(3, owner=object(), step_seconds=0):
+            self.assertEqual(_active_volume_cap(None), 3)
+            self.assertEqual(_active_volume_cap(2), 2)
+        self.assertIsNone(_active_volume_cap(None))
+
     def test_wait_for_memory_returns_after_recovery(self):
         from unittest import mock
         from src.proc_guard import wait_for_memory
@@ -697,6 +721,16 @@ class VolumeCapTest(unittest.TestCase):
             self.assertEqual(self.guard.volume_cap(r"F:\media\a.mp4"), 4)
             self.assertEqual(self.guard.volume_cap(r"F:\media\b.mp4"), 4)
         self.assertEqual(measure.call_count, 1)
+
+    def test_clear_throughput_cache_reprobes_after_busy_measurement(self):
+        path = r"F:\media\a.mp4"
+        with self.mock.patch.object(self.guard, "measure_volume_mbps",
+                                    side_effect=[20.0, 220.0]) as measure:
+            self.assertEqual(self.guard.volume_cap(path), 1)
+            self.guard.clear_volume_throughput_cache([path])
+            self.assertEqual(self.guard.volume_cap(path), 4)
+        self.assertEqual(measure.call_count, 2)
+
     def test_disk_is_slow_uses_throughput(self):
         """USB 3.0 硬盘实测够快就不算慢盘；实测很慢才算。"""
         root = r"F:\media\a.mp4"

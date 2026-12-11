@@ -787,6 +787,13 @@ def read_clock_boundaries(path: str, duration: float,
                     cached.osd_epoch_at(max(0.0, duration)), "")
         except (OSError, OverflowError, ValueError):
             pass
+    cached_boundary = _cached_anchor_data(_boundary_cache_key(path))
+    if isinstance(cached_boundary, dict) and cached_boundary.get("boundary"):
+        try:
+            return (float(cached_boundary["start"]),
+                    float(cached_boundary["end"]), "")
+        except (KeyError, TypeError, ValueError):
+            pass
     try:
         reader = _Ocr()
     except RuntimeError as exc:
@@ -827,6 +834,7 @@ def read_clock_boundaries(path: str, duration: float,
     start, end = first.timestamp(), last.timestamp()
     if end < start:
         return 0.0, 0.0, "尾帧画面时间早于首帧"
+    _save_boundary_cache(path, start, end)
     return start, end, ""
 
 
@@ -1717,6 +1725,30 @@ def _save_cache(key: str, anchor: ClockAnchor) -> None:
             with open(temp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
             os.replace(temp, path)
+        except OSError:
+            pass
+
+
+def _boundary_cache_key(path: str) -> str:
+    return "boundary|" + _cache_key(path)
+
+
+def _save_boundary_cache(path: str, start: float, end: float) -> None:
+    key = _boundary_cache_key(path)
+    payload = {"boundary": True, "start": float(start), "end": float(end)}
+    memory_key = os.path.normcase(os.path.abspath(_cache_path())) + "|" + key
+    with _anchor_memory_lock:
+        _anchor_memory[memory_key] = payload
+    with _anchor_disk_lock:
+        try:
+            data = _load_cache()
+            data[key] = payload
+            os.makedirs(config_dir(), exist_ok=True)
+            target = _cache_path()
+            temp = target + ".tmp"
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(temp, target)
         except OSError:
             pass
 

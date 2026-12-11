@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox        # noqa: E402
 from src.config import Settings                            # noqa: E402
 from src.paths import source_set_dir                        # noqa: E402
 from src.task_outputs import task_output_ref                # noqa: E402
-from src.ui.main_window import MainWindow, _SetMerge                  # noqa: E402
+from src.ui.main_window import MainWindow, _SetMerge, _SetScan        # noqa: E402
 from src.clock import ClockAnchor                          # noqa: E402
 from src.session_backup import load_session_snapshot, save_session_snapshot  # noqa: E402
 from src.set_queue import load_queue as load_set_queue              # noqa: E402
@@ -230,6 +230,118 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual(self.w._merge_queue, [])
         self.assertTrue(any(isinstance(work, _SetMerge) for work in self.w._set_work))
 
+    def test_merge_button_stays_available_then_shows_queued_during_segmentation(self):
+        """分段运行时合并按钮应稳定可点；入队后明确变成“合并已排队”。"""
+        w = self.w
+        w.cmb_merge_mode.setCurrentIndex(0)
+        w.ed_merge_root.setText(self.tmp)
+        w._merge_tasks = [{"folder": self.tmp, "source_root": self.tmp}]
+        w.worker = object()
+        w._refresh_merge_start_button()
+        self.assertTrue(w.btn_join.isEnabled())
+        self.assertEqual(w.btn_join.text(), "开始处理")
+
+        with mock.patch.object(w, "_save_set_queue"), \
+                mock.patch.object(w, "_refresh_source_set_header"):
+            w.start_merge_all()
+
+        self.assertEqual(w.btn_join.text(), "合并已排队")
+        self.assertFalse(w.btn_join.isEnabled())
+        self.assertIn("等待当前任务完成", w.status_label.text())
+        self.assertTrue(any(isinstance(work, _SetMerge) for work in w._set_work))
+
+        # 程序化重复点击也不能再排入第二份。
+        count = len(w._set_work)
+        with mock.patch.object(w, "_save_set_queue"):
+            w.start_merge_all()
+        self.assertEqual(len(w._set_work), count)
+
+        w.worker = None
+        w._set_work.clear()
+        w._refresh_merge_start_button()
+        self.assertTrue(w.btn_join.isEnabled())
+        self.assertEqual(w.btn_join.text(), "开始处理")
+
+    def test_task_center_lists_running_and_pending_and_can_reorder(self):
+        """统一任务中心应包含运行任务、来源套、预计等待并支持队列排序。"""
+        w = self.w
+        source_a = Path(self.tmp, "113", "前.mp4")
+        source_b = Path(self.tmp, "114", "前.mp4")
+        source_a.parent.mkdir()
+        source_b.parent.mkdir()
+        source_a.touch()
+        source_b.touch()
+        w.files = [str(source_a)]
+        w._active_paths = [str(source_a)]
+        w._last_batch = str(source_a.parent)
+        w.worker = object()
+        first = _SetScan((str(source_a),), str(source_a.parent), {})
+        second = _SetScan((str(source_b),), str(source_b.parent), {})
+        w._set_work.extend([first, second])
+        with mock.patch.object(w, "_save_set_queue"):
+            self.assertTrue(w._move_set_work(1, -1))
+        self.assertIs(w._set_work[0], second)
+        active, pending = w._task_center_counts()
+        self.assertEqual((active, pending), (1, 2))
+        rows = w._task_center_rows()
+        self.assertEqual(rows[0]["kind"], "分段/抽帧")
+        self.assertIn("扫描", [row["kind"] for row in rows])
+        self.assertIn("113", [row["set"] for row in rows])
+        self.assertTrue(all(row["eta"] for row in rows))
+        w.worker = None
+
+    def test_merge_duplicate_is_classified_and_safe_cleanup_keeps_failure(self):
+        w = self.w
+        output = str(Path(self.tmp, "113", "前_merged.mp4"))
+        task = {"folder": str(Path(self.tmp, "113", "前")), "status": "处理中",
+                "output": output, "progress": "0%"}
+        w._merge_tasks = [
+            {"folder": str(Path(self.tmp, "完成", "前")), "status": "完成"},
+            task,
+            {"folder": str(Path(self.tmp, "失败", "前")), "status": "失败",
+             "error": "真实错误"},
+        ]
+        key = os.path.normcase(os.path.abspath(output))
+        w._merge_task_by_output[key] = task
+        w._merge_active[key] = mock.Mock()
+        with mock.patch.object(w, "_run_next_merge"), \
+                mock.patch.object(w, "_notify_completion"):
+            w._on_merge_error(output, "已有同名合并结果或记录，请更换输出目录")
+        self.assertEqual(task["status"], "重复")
+        removed = w._clean_safe_merge_tasks()
+        self.assertEqual(removed, 2)
+        self.assertEqual(len(w._merge_tasks), 1)
+        self.assertEqual(w._merge_tasks[0]["status"], "失败")
+
+    def test_merge_queue_pause_keeps_current_running(self):
+        w = self.w
+        w._merge_queue = [str(Path(self.tmp, "114", "前"))]
+        w._merge_active["active"] = mock.Mock()
+        w.toggle_merge_queue_pause()
+        self.assertTrue(w._merge_queue_paused)
+        self.assertIn("当前 1 路继续", w.status_label.text())
+        with mock.patch.object(w, "_run_next_merge") as run:
+            w.toggle_merge_queue_pause()
+        self.assertFalse(w._merge_queue_paused)
+        run.assert_called_once()
+        w._merge_active.clear()
+        w._merge_queue.clear()
+
+    def test_batch_queue_pause_keeps_current_worker_running(self):
+        w = self.w
+        w.worker = mock.Mock(cancelled=False)
+        w._pending_job_rows.append(1)
+        w.toggle_batch_queue_pause()
+        self.assertTrue(w._batch_queue_paused)
+        w.worker.pause.assert_not_called()
+        self.assertIn("当前任务继续", w.status_label.text())
+        with mock.patch.object(w, "_continue_work_queue") as resume:
+            w.toggle_batch_queue_pause()
+        self.assertFalse(w._batch_queue_paused)
+        resume.assert_called_once()
+        w.worker = None
+        w._pending_job_rows.clear()
+
     def test_merge_mode_is_fixed_to_lossless_time_order(self):
         """合并方式固定为按视频时间顺序无损拼接，界面不显示、也不需要用户选择。"""
         w = self.w
@@ -378,6 +490,38 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual(self.w._jobs[0]["master"], new)
         self.assertEqual(load_session_snapshot(batch_dir=batch)["files"], [new])
 
+    def test_switch_skips_saving_current_set_after_its_files_are_deleted(self):
+        """当前套文件被删除后，不应因保存失效路径而阻止切换到其他套。"""
+        base = Path(self.tmp)
+        old_source = base / "旧" / "前_merged.mp4"
+        target_source = base / "新" / "前_merged.mp4"
+        old_source.parent.mkdir()
+        target_source.parent.mkdir()
+        old_source.write_bytes(b"old")
+        target_source.write_bytes(b"new")
+        output = base / "输出"
+        output.mkdir()
+        old_batch = source_set_dir(str(output), [str(old_source)], create=True)
+        target_batch = source_set_dir(str(output), [str(target_source)], create=True)
+        self.assertTrue(save_session_snapshot(
+            [{"no": 1, "name": "旧任务", "master": str(old_source)}],
+            {}, [str(old_source)], batch_dir=old_batch)[0])
+        self.assertTrue(save_session_snapshot(
+            [], {}, [str(target_source)], batch_dir=target_batch)[0])
+
+        self.w.ed_out.setText(str(output))
+        self.w.files = [str(old_source)]
+        self.w._jobs = [{"no": 1, "name": "旧任务", "master": str(old_source)}]
+        os.remove(old_source)
+        with mock.patch.object(self.w, "_start_probe"), \
+                mock.patch.object(self.w, "_prefetch_siblings"), \
+                mock.patch.object(QMessageBox, "warning") as warning:
+            self.w._switch_source_set(target_batch, str(output))
+
+        warning.assert_not_called()
+        self.assertEqual(self.w.files, [str(target_source)])
+        self.assertEqual(self.w._jobs, [])
+
     def test_scan_completion_merges_results_when_set_files_changed(self):
         """扫描期间套里增删了素材，已扫到的路径仍要写回快照。"""
         a = os.path.join(self.tmp, "前.mp4")
@@ -444,7 +588,7 @@ class TaskGuardTest(unittest.TestCase):
                 mock.patch.object(self.w, "_continue_work_queue"):
             self.w.scan_all_queue()
         self.w.worker = None
-        self.assertIn("排队 1", self.w.btn_set_queue.text())
+        self.assertIn("任务 2", self.w.btn_set_queue.text())
         items = load_set_queue()
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["type"], "scan")
