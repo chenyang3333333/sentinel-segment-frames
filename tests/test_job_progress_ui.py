@@ -62,6 +62,25 @@ class JobProgressUiTest(unittest.TestCase):
         self.load_patch.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_each_page_keeps_its_own_frame_source(self):
+        w = self.w
+        w.ck_combined_frames_segment.setChecked(False)
+        w.ck_dense_segment.setChecked(True)
+        saved = w._session_context()["settings"]
+        w.ck_combined_frames_segment.setChecked(True)
+        w.ck_dense_segment.setChecked(False)
+        w._apply_set_settings(saved)
+        self.assertFalse(w.ck_combined_frames_segment.isChecked())
+        self.assertTrue(w.ck_dense_segment.isChecked())
+        w.ck_extract.setChecked(False)
+        self.assertFalse(w.ck_combined_frames_segment.isEnabled())
+        self.assertTrue(w.ck_dense_segment.isEnabled())
+        settings = w.collect_settings()
+        self.assertFalse(settings.frames_from_segment(standalone=False))
+        self.assertTrue(settings.frames_from_segment(standalone=True))
+        w._apply_set_settings({"dense_frames_from_segment": True})
+        self.assertTrue(w.ck_combined_frames_segment.isChecked())
+
     def test_task_table_has_progress_column(self):
         self.assertEqual(self.w.tbl_jobs.columnCount(), 7)
         self.assertEqual(
@@ -610,6 +629,17 @@ class JobProgressUiTest(unittest.TestCase):
             self.assertTrue(buttons["定位预览"].isEnabled())
             buttons["定位预览"].click()
         seek.assert_called_once_with(source, 2.5)
+
+    def test_pending_result_opens_while_other_set_runs(self):
+        w = self.w
+        w._task_results[0] = "pending"
+        w._background_session = SimpleNamespace(
+            files=[os.path.join(self.tmp, "后台.mp4")], jobs=[{"no": 1}],
+            settings=Settings(), marks={}, context={})
+        with mock.patch.object(w, "_show_job_result") as show:
+            w._preview_job_row(0, 5)
+        show.assert_called_once_with(0)
+        w._background_session = None
 
     def test_row_and_total_progress_follow_task_processing(self):
         self.w._on_task_started(0, 2)

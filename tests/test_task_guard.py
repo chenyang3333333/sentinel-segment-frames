@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox        # noqa: E402
 from src.config import Settings                            # noqa: E402
 from src.paths import source_set_dir                        # noqa: E402
 from src.task_outputs import task_output_ref                # noqa: E402
-from src.ui.main_window import MainWindow, _SetMerge, _SetScan        # noqa: E402
+from src.ui.main_window import MainWindow, _SetMerge, _SetOutput, _SetScan  # noqa: E402
 from src.clock import ClockAnchor                          # noqa: E402
 from src.session_backup import load_session_snapshot, save_session_snapshot  # noqa: E402
 from src.set_queue import load_queue as load_set_queue              # noqa: E402
@@ -290,6 +290,67 @@ class TaskGuardTest(unittest.TestCase):
         self.assertTrue(all(row["eta"] for row in rows))
         w.worker = None
 
+    def test_starting_a_set_claims_duplicate_queue_instead_of_running_twice(self):
+        """前台开始应认领同套原排队任务，重复点开始也不能把队列翻倍。"""
+        w = self.w
+        folder = Path(self.tmp) / "输出" / "114"
+        folder.mkdir(parents=True)
+        files = [str(Path(self.tmp) / "114" / "前_merged.mp4")]
+        Path(files[0]).parent.mkdir(parents=True)
+        Path(files[0]).touch()
+        jobs = [
+            {"no": 1, "name": "任务一", "ranges": "00:00:01-00:00:02",
+             "master": files[0]},
+            {"no": 2, "name": "任务二", "ranges": "00:00:03-00:00:04",
+             "master": files[0]},
+        ]
+        work = _SetOutput(
+            tuple(files), str(folder), jobs,
+            [(jobs[0], False), (jobs[0], False), (jobs[1], False)],
+            Settings(), batch=True)
+        w.files = files
+        w._set_work.append(work)
+
+        with mock.patch.object(w, "_save_set_queue"), \
+                mock.patch.object(w, "_refresh_source_set_header"):
+            self.assertEqual(w._dedupe_output_requested(work), 1)
+            self.assertEqual(
+                [job["no"] for job, _retry in work.requested], [1, 2])
+            self.assertEqual(w._claim_queued_output(
+                str(folder), files, [jobs[0]]), 1)
+        self.assertEqual(
+            [job["no"] for job, _retry in work.requested], [2])
+
+        with mock.patch.object(w, "_save_set_queue"), \
+                mock.patch.object(w, "_refresh_source_set_header"):
+            self.assertEqual(w._claim_queued_output(
+                str(folder), files, [jobs[1]]), 1)
+        self.assertFalse(w._set_work)
+
+    def test_duplicate_output_batches_for_same_set_are_merged(self):
+        """同一套即使恢复出两个 output 批次，也只能保留一个顶层排队。"""
+        w = self.w
+        folder = str(Path(self.tmp) / "输出" / "114")
+        files = [str(Path(self.tmp) / "114" / "前_merged.mp4")]
+        jobs = [
+            {"no": 1, "name": "任务一", "ranges": "00:00:01-00:00:02",
+             "master": files[0]},
+            {"no": 2, "name": "任务二", "ranges": "00:00:03-00:00:04",
+             "master": files[0]},
+        ]
+        first = _SetOutput(
+            tuple(files), folder, jobs, [(jobs[0], False)], Settings())
+        second = _SetOutput(
+            tuple(files), folder, jobs, [(jobs[1], False)], Settings())
+        w._set_work.extend([first, second])
+        with mock.patch.object(w, "_refresh_source_set_header"):
+            self.assertEqual(w._normalize_set_work_queue(), 1)
+        self.assertEqual(len(w._set_work), 1)
+        merged = w._set_work[0]
+        self.assertIsInstance(merged, _SetOutput)
+        self.assertEqual(
+            [job["no"] for job, _retry in merged.requested], [1, 2])
+
     def test_merge_duplicate_is_classified_and_safe_cleanup_keeps_failure(self):
         w = self.w
         output = str(Path(self.tmp, "113", "前_merged.mp4"))
@@ -554,7 +615,7 @@ class TaskGuardTest(unittest.TestCase):
                 os.path.join(self.tmp, "101"), [{"no": 1}], [background]))
         self.assertEqual(save.call_args.args[2], [background])
 
-    def test_parallel_scan_starts_while_output_running_when_enabled(self):
+    def test_priority_scan_waits_for_output_boundary_and_releases_worker(self):
         source = os.path.join(self.tmp, "前.mp4")
         with open(source, "wb") as f:
             f.write(b"fixture")
@@ -565,11 +626,19 @@ class TaskGuardTest(unittest.TestCase):
         self.w.settings.parallel_scan = True
         self.w.worker = mock.Mock(cancelled=False)
         try:
+            self.w.worker.scan_priority_waiting.is_set.return_value = False
             with mock.patch.object(self.w, "_start_batch") as start:
                 self.w.scan_all_queue()
+                start.assert_not_called()
+                self.w.worker.scan_priority_hold.set.assert_called()
+                self.w.worker.scan_priority_waiting.is_set.return_value = True
+                self.assertTrue(self.w._service_priority_scan())
             start.assert_called_once()
             self.assertIsNotNone(self.w._active_set_scan)
             self.assertFalse(self.w._set_work)
+            self.w._active_set_scan = None
+            self.w._service_priority_scan()
+            self.w.worker.scan_priority_hold.clear.assert_called()
         finally:
             self.w.worker = None
             self.w._active_set_scan = None
@@ -617,7 +686,8 @@ class TaskGuardTest(unittest.TestCase):
         batch1 = source_set_dir(str(out1), [str(a)], create=True)
         batch2 = source_set_dir(str(out2), [str(b)], create=True)
         s1 = Settings(sampling_mode="time", frame_interval=1.0, output_root=str(out1))
-        s2 = Settings(sampling_mode="count", sampling_value=5, output_root=str(out2))
+        s2 = Settings(sampling_mode="count", sampling_value=5, output_root=str(out2),
+                      gpu_sessions=1, verify_after=False)
         self.assertTrue(save_session_snapshot(
             [], {}, [str(a)], batch_dir=batch1,
             context={"settings": {f.name: getattr(s1, f.name) for f in fields(Settings)},
@@ -627,6 +697,7 @@ class TaskGuardTest(unittest.TestCase):
             context={"settings": {f.name: getattr(s2, f.name) for f in fields(Settings)},
                      "output_root": str(out2)})[0])
         self.w.files = [str(a)]
+        self.w.sp_gpu.setValue(4)
         self.w.ed_out.setText(str(out1))
         with mock.patch.object(self.w, "_start_probe"), \
                 mock.patch.object(self.w, "_prefetch_siblings"):
@@ -635,6 +706,8 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual(self.w.settings.sampling_mode, "count")
         self.assertEqual(self.w.settings.sampling_value, 5)
         self.assertEqual(self.w.ed_out.text(), str(out2))
+        self.assertEqual(self.w.sp_gpu.value(), 4)
+        self.assertTrue(self.w.ck_verify.isChecked())
 
     def test_switch_during_processing_keeps_run_and_new_set_separate(self):
         w = self.w

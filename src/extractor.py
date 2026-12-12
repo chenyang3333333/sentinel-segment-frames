@@ -439,12 +439,12 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
                     seq_start: int = 0,
                     on_note=None,
                     sampling_duration: float | None = None,
-                    dense_source: str = "",
-                    dense_start: float | None = None) -> ExtractResult:
+                    segment_source: str = "") -> ExtractResult:
     """抽一段的帧，返回 ExtractResult（含失败清单），并写 _index.csv。
 
     alt_source 传本段已切好的段文件路径：源视频某张抽不出来时，退回段文件取，
     保证张数与画面都不缺（备注列会标明这一张来自段文件）。
+    segment_source 指定优先读取的分段视频，文件内从零计时，清单仍使用原视频时间。
     seq_start 是动作文件夹里已占的序号数（本段从 seq_start+1 接着排），
     让同一动作文件夹里的序号连续；缺省 0 = 从 0001 数起。
     index_dir 是清单/失败清单的落盘目录（缺省与图片同目录）；主目录版把段级
@@ -485,13 +485,10 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
     if use_dense:
         offs = [o for _, o in pairs]
         seqs = [s for s, _ in pairs]
-        dense_source = dense_source or source
-        dense_seg = seg
-        if dense_start is not None:
-            dense_seg = replace(
-                seg, start=float(dense_start), end=float(dense_start) + seg.dur,
-                target_start=float(dense_start),
-                target_end=float(dense_start) + seg.dur)
+        dense_source = segment_source or source
+        dense_seg = (replace(seg, start=0.0, end=seg.dur,
+                             target_start=0.0, target_end=seg.dur)
+                     if segment_source else seg)
         dense_started = time.monotonic()
         dense = extract_segment_dense(dense_source, dense_seg, frames_dir, offs, quality, scale,
                                       ext, fps, log_path, cancel, span)
@@ -539,9 +536,18 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
         if cancel is not None and cancel.is_set():
             return None
         seq, abs_sec, path = job
-        ok, err = grab_frame(source, abs_sec, path, quality, scale, log_path, retries,
-                             cancel=cancel)
         note = ""
+        ok = False
+        if segment_source:
+            ok, _ = grab_frame(segment_source, abs_sec - seg.start, path, quality,
+                               scale, log_path, retries, cancel=cancel)
+        if ok:
+            err = ""
+        else:
+            ok, err = grab_frame(source, abs_sec, path, quality, scale, log_path, retries,
+                                 cancel=cancel)
+            if ok and segment_source:
+                note = "分段取帧失败，回读原视频"
         if not ok and not (cancel is not None and cancel.is_set()):
             ok, note = _rescue_frame(source, abs_sec, path, seg, quality, scale,
                                      log_path, fps, alt_source, cancel=cancel)

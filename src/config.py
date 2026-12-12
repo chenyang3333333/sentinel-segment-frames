@@ -83,6 +83,8 @@ class Settings:
     quality_pct: int = 92                 # 图片质量 1~100，越大越清晰（内部换算 -q:v）
     image_format: str = "jpg"             # jpg | png
     dense_threshold: int = 240            # 单段张数超过该值时改用密集采样
+    dense_frames_from_segment: bool = True  # 保留旧配置键，供独立抽帧使用
+    combined_frames_from_segment: bool | None = None  # 分段时同时抽帧；旧配置沿用原选择
     frame_retries: int = 2                # 单张失败同参数重试次数（之后还有换 seek 口径与邻近帧/段文件兜底）
     scale_long: int = 0                   # 长边缩放像素，0 表示原始尺寸
     # 输出
@@ -107,6 +109,7 @@ class Settings:
     eta_samples: int = 0
     base_wallclock: str = ""              # 视频 0 点对应的墙钟时间，可空
     verify_after: bool = True
+    strict_end_osd: bool = False          # 成品验收读取末帧 OSD；默认仅验起始时间
     parallel_scan: bool = False           # 输出/合并运行时是否允许同时扫描
     detect_freezes: bool = False          # 深度扫描：检测画面冻结/卡顿
     freeze_min_duration: float = 0.5      # 冻结最短持续秒数
@@ -132,6 +135,11 @@ class Settings:
         self.encoder_profiles = normalize_encoder_profiles(self.encoder_profiles)
         self.encoder_profiles["cpu"]["quality"] = max(1, min(100, int(self.crf)))
         self.encoder_profiles["cpu"]["preset"] = str(self.preset or "medium")
+
+    def frames_from_segment(self, *, standalone: bool) -> bool:
+        if standalone or self.combined_frames_from_segment is None:
+            return self.dense_frames_from_segment
+        return self.combined_frames_from_segment
 
 
 def config_path() -> str:

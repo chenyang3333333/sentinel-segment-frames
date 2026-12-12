@@ -48,6 +48,22 @@ class OutputOsdVerificationTest(unittest.TestCase):
         self.assertFalse(self._run("17:13:46", "17:14:27")["ok"])
         self.assertFalse(self._run("17:13:47", "17:14:29")["ok"])
 
+    def test_start_only_skips_media_probe_and_last_frame(self) -> None:
+        with mock.patch("src.verify.probe_media") as media, \
+                mock.patch("src.clock._Ocr", return_value=SimpleNamespace(
+                    read=lambda _: dt.datetime.strptime(
+                        "2026-11-09 17:13:47", "%Y-%m-%d %H:%M:%S"))), \
+                mock.patch("src.clock.grab_head_frames",
+                           return_value=([0.0], [b"first"])), \
+                mock.patch("src.clock._frame_probe") as frame_probe:
+            result = verify_output_osd(
+                "segment.mp4", "2026-11-09 17:13:47",
+                "2026-11-09 17:14:28", start_only=True,
+                duration=40.0, fps=30.0)
+        self.assertTrue(result["ok"])
+        media.assert_not_called()
+        frame_probe.assert_not_called()
+
     def test_worker_marks_wrong_output_as_failed(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             video = os.path.join(folder, "segment.mp4")
@@ -73,6 +89,7 @@ class OutputOsdVerificationTest(unittest.TestCase):
         self.assertIn("OSD验收失败", row.error)
 
     def _follow_rows(self, folder: str, worker, last_values: list[str]):
+        worker.settings.strict_end_osd = True
         video = os.path.join(folder, "segment.mp4")
         with open(video, "wb"):
             pass
@@ -179,6 +196,44 @@ class OutputOsdVerificationTest(unittest.TestCase):
         self.assertEqual(failed, set())
         self.assertEqual(worker._master.get("end_offsets", {}), {})
         self.assertIn(1, master)
+
+    def test_fast_mode_still_rejects_four_route_frame_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            worker = JobWorker([], Settings(), folder, batch_dir=folder)
+            self.addCleanup(worker.deleteLater)
+            worker.settings.strict_end_osd = False
+            worker._master = {"fps": 30}
+            video = os.path.join(folder, "segment.mp4")
+            with open(video, "wb"):
+                pass
+            master_row = SegmentRow(
+                plan_id="p", source_file="master.mp4", seg_index=1,
+                duration=10.0, frames=300, packets=300,
+                rel_path="segment.mp4", status="done",
+                clock_start="2026-11-09 17:00:00",
+                clock_end="2026-11-09 17:00:10")
+            follower_row = SegmentRow(
+                plan_id="p", source_file="follow.mp4", seg_index=1,
+                duration=10.0, frames=299, packets=299,
+                rel_path="segment.mp4", status="done",
+                clock_start="2026-11-09 17:00:00",
+                clock_end="2026-11-09 17:00:10")
+            checked = {
+                "ok": True, "actual_start": "2026-11-09 17:00:00",
+                "actual_last": "", "expected_start": "2026-11-09 17:00:00",
+                "expected_last": "2026-11-09 17:00:09", "duration": 10.0,
+            }
+            master_outputs = {}
+            with mock.patch("src.worker.verify_output_osd", return_value=checked):
+                self.assertEqual(
+                    worker._verify_output_rows(
+                        [master_row], folder, master_outputs=master_outputs,
+                        start_only=True), set())
+                failed = worker._verify_output_rows(
+                    [follower_row], folder, master_outputs=master_outputs,
+                    follow=True, start_only=True)
+        self.assertEqual(failed, {1})
+        self.assertIn("帧数", follower_row.error)
 
     def test_low_spec_keeps_output_osd_verification(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

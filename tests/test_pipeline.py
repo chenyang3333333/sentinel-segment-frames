@@ -143,6 +143,83 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(len(heartbeats), 1)
         self.assertEqual(row.status, "done")
 
+    def test_detail_settings_take_effect_at_next_task_boundary(self):
+        self.w.queue_detail_settings({"hardware_encoder": "h264_nvenc", "keep_pts": True})
+        self.assertFalse(self.w.settings.keep_pts)
+        self.assertTrue(self.w._take_detail_settings())
+        self.assertTrue(self.w.settings.keep_pts)
+        self.assertEqual(self.w.settings.hardware_encoder, "h264_nvenc")
+        self.assertFalse(self.w._take_detail_settings())
+
+    def test_dense_extraction_prefers_verified_segment_source(self):
+        seg, row = _seg(1), _row(1, self.tmp)
+        row.status = "done"
+        seg_path = os.path.join(self.tmp, row.rel_path)
+        with open(seg_path, "wb") as f:
+            f.write(b"segment")
+        frames_dir = os.path.join(self.tmp, "images")
+        os.makedirs(frames_dir)
+        image = os.path.join(frames_dir, "frame_0001.jpg")
+        with open(image, "wb") as f:
+            f.write(b"image")
+        calls = []
+
+        class Result:
+            timings = {"密集解码": 1.0}
+            failures = []
+            rescued = []
+            strategy = "dense"
+            items = [(image, 0.0)]
+
+            def __len__(self):
+                return 1
+
+        def fake_extract(*_args, **kwargs):
+            calls.append(kwargs["segment_source"])
+            return Result()
+
+        self.settings.dense_frames_from_segment = True
+        info = SimpleNamespace(path=self.source, width=1920, height=1080,
+                               fps_float=30.0)
+        with mock.patch("src.worker.extract_segment", fake_extract):
+            self.w._extract_one(
+                0, info, seg, row, frames_dir, self.tmp, self.tmp,
+                self.tmp, force=True)
+        self.assertEqual(calls, [seg_path])
+        self.assertTrue(any("抽帧来源：分段视频优先" in m for m in self.logs))
+
+    def test_single_frame_source_switch_keeps_original_timing_and_filename(self):
+        seg, row = _seg(2), _row(2, self.tmp)
+        row.status = "done"
+        seg_path = os.path.join(self.tmp, row.rel_path)
+        with open(seg_path, "wb") as f:
+            f.write(b"segment")
+        frames_dir = os.path.join(self.tmp, "images")
+        info = SimpleNamespace(path=self.source, width=1920, height=1080,
+                               fps_float=30.0)
+        calls = []
+
+        def grab(source, seconds, filename, *_args, **_kwargs):
+            calls.append((source, seconds))
+            if source == seg_path:
+                return False, "模拟分段抽帧失败"
+            with open(filename, "wb") as f:
+                f.write(b"image")
+            return True, ""
+
+        with mock.patch("src.extractor.grab_frame", grab):
+            self.settings.combined_frames_from_segment = False
+            self.settings.dense_frames_from_segment = True
+            self.w._extract_one(0, info, seg, row, frames_dir, self.tmp)
+            self.assertEqual(calls, [(self.source, seg.start)])
+            names = os.listdir(frames_dir)
+            self.assertEqual(len(names), 1)
+            calls.clear()
+            self.w.task = "frames"
+            self.w._extract_one(0, info, seg, row, frames_dir, self.tmp)
+            self.assertEqual(calls, [(seg_path, 0.0), (self.source, seg.start)])
+            self.assertEqual(os.listdir(frames_dir), names)
+
     def test_following_cameras_run_in_parallel_after_master(self):
         """主镜头先处理，其余三路对应镜头随后并行，峰值不超过总额度。"""
         paths = [os.path.join(self.tmp, name) for name in (
@@ -182,16 +259,48 @@ class PipelineTest(unittest.TestCase):
         profile = self.w._phase_profile
         self.assertEqual(
             hints,
-            [profile.main_encoder_threads]
-            + [profile.follower_encoder_threads] * 3)
-        self.assertGreater(profile.main_encoder_threads,
-                           profile.follower_encoder_threads)
+            [profile.follower_encoder_threads] * 4)
         master_end = events.index(("end", paths[0]))
         follower_starts = [events.index(("start", path)) for path in paths[1:]]
         self.assertTrue(all(index > master_end for index in follower_starts))
         prefetch_index = events.index(("prefetch", ""))
         self.assertGreater(prefetch_index, master_end)
         self.assertLess(prefetch_index, min(follower_starts))
+
+    def test_followers_start_after_master_planning_before_master_finishes(self):
+        paths = [os.path.join(self.tmp, name) for name in (
+            "096前.mp4", "096左.mp4", "096右.mp4", "096后.mp4")]
+        events = []
+        lock = threading.Lock()
+
+        def fake_process(_row, path, **_kwargs):
+            is_master = path == paths[0]
+            with lock:
+                events.append(("start", os.path.basename(path)))
+            if is_master:
+                self.w._master = {"fps": Fraction(30), "ranges": [(0.0, 1.0)],
+                                  "frames": [30], "pairs": [(0.0, 1.0)],
+                                  "sample_spans": [1.0], "day0": 0.0}
+                self.w._master_plan_ready.set()
+                time.sleep(0.25)
+            else:
+                time.sleep(0.05)
+            with lock:
+                events.append(("end", os.path.basename(path)))
+            return True
+
+        with mock.patch.object(self.w, "_apply_dynamic_load"), \
+                mock.patch.object(self.w, "_process_file", side_effect=fake_process):
+            self.w._process_camera_files(
+                list(enumerate(paths)), job_dir=self.tmp, ranges_text="",
+                master=paths[0], lens_master=paths[0],
+                cpu=12, base_limit=4, total=4, done_start=0)
+
+        master_end = events.index(("end", "096前.mp4"))
+        follower_starts = [
+            events.index(("start", os.path.basename(path)))
+            for path in paths[1:]]
+        self.assertTrue(all(index < master_end for index in follower_starts))
 
     def test_worker_announces_each_task_row(self):
         """任务分别报告失败、完成和停止，后续未启动的任务不发结果。"""
@@ -341,7 +450,7 @@ class PipelineTest(unittest.TestCase):
                         0, SimpleNamespace(path=self.source, fps_float=30.0),
                         rows, list(reversed(pending)), {s.idx: s for s in segs},
                         self.tmp, "encode", self.tmp, self.tmp, self.tmp, self.tmp, True)
-                executor.assert_called_once_with(max_workers=expected_workers)
+                executor.assert_called_once_with(max_workers=4)
                 self.assertEqual(consumed, list(range(1, 9)))
                 self.assertEqual(
                     set(budgets),

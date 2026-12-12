@@ -169,7 +169,19 @@ def main() -> int:
         QTimer.singleShot(300, acknowledge_update)
     elif update_failed:
         window.statusBar().showMessage("更新失败，已保留原版本。", 12000)
-    return app.exec()
+    exit_code = app.exec()
+    # closeEvent 已经取消任务并等待关键线程。这里再做一次进程级收尾：
+    # 冻结版如果仍有 Qt 多媒体/线程池线程没被解释器释放，直接结束当前
+    # 进程，避免窗口已关闭但 EXE 留在后台；单文件引导进程会随子进程退出。
+    try:
+        from src.proc_guard import kill_all
+
+        kill_all()
+    except Exception:  # noqa: BLE001
+        pass
+    if getattr(sys, "frozen", False):
+        os._exit(int(exit_code))
+    return int(exit_code)
 
 
 def clean_update_helper(ready: Path) -> None:

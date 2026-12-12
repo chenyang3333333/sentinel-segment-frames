@@ -257,6 +257,9 @@ class JobWorker(QThread):
         self.volume_cap = volume_cap
         self._runtime_lock = threading.Lock()
         self._runtime_changed = threading.Event()
+        self._pending_detail_settings: dict | None = None
+        self.scan_priority_hold = threading.Event()
+        self.scan_priority_waiting = threading.Event()
         self._runtime_concurrency = max(
             1, min(4, int(volume_cap or self.settings.concurrency or 1)))
         self._master: dict | None = None          # 当前任务主镜头算出的切分基准
@@ -292,6 +295,9 @@ class JobWorker(QThread):
         self._segment_activity_at = 0.0
         self._stats_lock = threading.Lock()
         self._verify_lock = threading.Lock()
+        self._master_plan_ready = threading.Event()
+        self._master_verify_ready = threading.Event()
+        self._parallel_followers = False
         self._warm_lock = threading.Lock()
         self._warm_inflight: dict[tuple[str, object], Future] = {}
         self._warm_stop = threading.Event()
@@ -575,6 +581,30 @@ class JobWorker(QThread):
             GATE.set_job_limit(target)
             self.log_signal.emit("info", f"分段并发运行中调整：目标 {target} 路")
 
+    def queue_detail_settings(self, changes: dict) -> None:
+        """四路同一任务使用同一份输出参数，在下一条任务启动前更新。"""
+        with self._runtime_lock:
+            self._pending_detail_settings = changes.copy()
+
+    def _take_detail_settings(self) -> bool:
+        with self._runtime_lock:
+            changes = self._pending_detail_settings
+            self._pending_detail_settings = None
+        if not changes:
+            return False
+        self.settings = replace(self.settings, **changes)
+        return True
+
+    def _yield_to_priority_scan(self) -> bool:
+        if self.scan_priority_hold.is_set():
+            self.scan_priority_waiting.set()
+            try:
+                while self.scan_priority_hold.is_set() and not self.cancelled:
+                    self._cancel.wait(0.1)
+            finally:
+                self.scan_priority_waiting.clear()
+        return not self.cancelled
+
     def _run(self) -> None:  # noqa: C901
         ok_count, fail_count = 0, 0
         active_task = None
@@ -672,8 +702,25 @@ class JobWorker(QThread):
                 "info", f"运行 {run_id}｜主目录 {self.batch_dir}｜{len(jobs)} 条任务"
                         f"（视频/照片按镜头直接铺在主目录里）")
             for ji, job in enumerate(jobs, 1):
-                if self.cancelled:
+                if not self._yield_to_priority_scan():
                     break
+                if self._take_detail_settings():
+                    if self.settings.hardware_encoder == "auto":
+                        benchmark_auto_encoder(self.settings, self.files[0] if self.files else "")
+                    encoder = selected_encoder(self.settings)
+                    GATE.set_gpu_sessions(self.settings.gpu_sessions or (
+                        1 if encoder in ("h264_qsv", "h264_mf") else 2))
+                    self._phase_profile = detect_phase_profile(
+                        encoder=encoder, gpu_sessions=GATE.gpu_sessions,
+                        io_bound=io_bound, source_paths=self.files,
+                        output_paths=[self.batch_dir or self.output_root],
+                        logical_cores=cpu)
+                    GATE.set_probe_cap(min(4, self._phase_profile.follower_workers))
+                    if self.settings.performance_mode == "auto":
+                        GATE.set_job_limit(self._phase_profile.segment_workers)
+                    base_limit = GATE.heavy_capacity
+                    self._base_limit = base_limit
+                    self.log_signal.emit("info", "已应用新的详细设置，本任务四路使用同一套参数")
                 active_task = ji - 1
                 self.task_started.emit(active_task, len(jobs))
                 self._apply_dynamic_load(cpu, base_limit)
@@ -1238,8 +1285,9 @@ class JobWorker(QThread):
                 "info", f"只抽帧：发现 {len(jobs)} 个镜头清单，不重新切段")
             ok_count, fail_count = 0, 0
             for i, (row, path, meta_dir, payload) in enumerate(jobs):
-                if self.cancelled:
+                if not self._yield_to_priority_scan():
                     break
+                self._take_detail_settings()
                 self.overall.emit(i, len(jobs), 0.0)
                 try:
                     ok = self._process_manifest_frames(row, path, meta_dir, payload)
@@ -1839,6 +1887,11 @@ class JobWorker(QThread):
                 if not _is_disk_full(msg) and not isinstance(exc, OsdUnreadableError):
                     self.log_signal.emit("error", traceback.format_exc(limit=3))
                 self.file_done.emit(row, False, msg)
+            finally:
+                if (master and os.path.normcase(os.path.abspath(path))
+                        == os.path.normcase(os.path.abspath(master))):
+                    self._master_plan_ready.set()
+                    self._master_verify_ready.set()
             file_elapsed = time.monotonic() - file_started_at
             with state_lock:
                 if file_ok:
@@ -1870,37 +1923,52 @@ class JobWorker(QThread):
             return state
 
         main_row, main_path = items[0]
-        main_ok = run_one(main_row, main_path,
-                          self._phase_profile.main_encoder_threads)
-        if not main_ok and self._master is None:
-            with state_lock:
-                state["master_failed"] = bool(
-                    self.settings.time_base == "clock"
-                    and self.settings.segment_mode == "ranges")
-            return state
         followers = items[1:]
-        if not followers or self.cancelled:
-            return state
-        workers = max(1, min(
-            self._phase_profile.follower_workers, len(followers), base_limit))
-        self.log_signal.emit(
-            "info",
-            f"主镜头规划完成，{len(followers)} 个对应镜头并行处理"
-            f"（{workers} 路×{self._phase_profile.follower_encoder_threads} 线程，"
-            f"总媒体额度 {base_limit} 路）")
-        if callable(on_followers_started):
-            on_followers_started()
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        self._master_plan_ready.clear()
+        self._master_verify_ready.clear()
+        self._parallel_followers = True
+        parallel_threads = max(
+            2, min(self._phase_profile.follower_encoder_threads,
+                   self._cpu_count // max(2, len(items))))
+        pool = ThreadPoolExecutor(max_workers=max(2, len(items)))
+        try:
+            main_future = pool.submit(run_one, main_row, main_path, parallel_threads)
+            while not self._master_plan_ready.wait(timeout=0.2):
+                if self.cancelled or main_future.done():
+                    break
+            if self._master is None and main_future.done():
+                main_ok = main_future.result()
+            else:
+                main_ok = True
+            if not main_ok and self._master is None:
+                with state_lock:
+                    state["master_failed"] = bool(
+                        self.settings.time_base == "clock"
+                        and self.settings.segment_mode == "ranges")
+                return state
+            if not followers or self.cancelled:
+                main_future.result()
+                return state
+            self.log_signal.emit(
+                "info",
+                f"主镜头规划完成，四路立即并行处理"
+                f"（每路 {parallel_threads} 线程，总媒体额度 {base_limit} 路）")
+            if callable(on_followers_started):
+                on_followers_started()
             futures = [
-                pool.submit(run_one, row, path,
-                            self._phase_profile.follower_encoder_threads)
+                pool.submit(run_one, row, path, parallel_threads)
                 for row, path in followers
             ]
-            for future in futures:
+            for future in [main_future, *futures]:
                 try:
                     future.result()
                 except Exception as exc:  # noqa: BLE001
                     self.log_signal.emit("error", f"并行镜头调度异常：{exc}")
+        finally:
+            self._parallel_followers = False
+            self._master_plan_ready.set()
+            self._master_verify_ready.set()
+            pool.shutdown(wait=True, cancel_futures=self.cancelled)
         return state
 
     def _process_file(self, row: int, path: str, job_dir: str = "",
@@ -2073,6 +2141,7 @@ class JobWorker(QThread):
                                         (seg.ts_offset, seg.ts_offset + seg.dur))
                           for seg in segs],
             }
+            self._master_plan_ready.set()
             self.log_signal.emit(
                 "ok", f"主镜头 {self._master['tag']} 已定下 {len(segs)} 段的切点，"
                       f"其余镜头将按此切分")
@@ -2224,13 +2293,21 @@ class JobWorker(QThread):
         osd_failed: set[int] = set()
         osd_started_at = time.monotonic()
         aligned = bool(master and self._master is not None and clock_sec)
+        if follow and self._parallel_followers:
+            while not self._master_verify_ready.wait(timeout=0.2):
+                if self.cancelled:
+                    self.file_done.emit(row, False, "已停止")
+                    return False
         if aligned or self._should_verify_output_osd():
             with self._verify_lock:
                 master_outputs = (self._master.setdefault("verified_outputs", {})
                                   if aligned else None)
                 osd_failed = self._verify_output_rows(
                     rows, job_dir, master_outputs=master_outputs,
-                    follow=follow, meta_dir=meta_dir)
+                    follow=follow, meta_dir=meta_dir,
+                    start_only=not s.strict_end_osd)
+        if is_master:
+            self._master_verify_ready.set()
         self._phase_stats["OSD验收"] = time.monotonic() - osd_started_at
 
         report_started_at = time.monotonic()
@@ -2335,7 +2412,8 @@ class JobWorker(QThread):
 
     def _verify_output_rows(self, rows: list[SegmentRow],
                             job_dir: str, *, master_outputs: dict | None = None,
-                            follow: bool = False, meta_dir: str = "") -> set[int]:
+                            follow: bool = False, meta_dir: str = "",
+                            start_only: bool = False) -> set[int]:
         """逐段核验正式视频首末 OSD；返回验收失败段号。"""
         failed: set[int] = set()
         for r in rows:
@@ -2351,10 +2429,16 @@ class JobWorker(QThread):
             reference = master_outputs.get(r.seg_index) if follow and master_outputs is not None else None
             master_last = reference["actual_last"] if reference else ""
             def verify(candidate):
-                return verify_output_osd(candidate, r.clock_start, r.clock_end, master_last=master_last)
+                return verify_output_osd(
+                    candidate, r.clock_start, r.clock_end,
+                    start_only=start_only, master_last=master_last,
+                    duration=r.duration,
+                    fps=(float(self._master.get("fps", 30.0))
+                         if self._master else None))
 
             checked = verify(video)
-            if checked["ok"] and reference and int(checked["duration"]) != int(reference["duration"]):
+            if (checked["ok"] and reference and not start_only
+                    and int(checked["duration"]) != int(reference["duration"])):
                 try:
                     adjusted = retime_segment(video, checked["duration"], reference["duration"],
                                               verify, self._cancel)
@@ -2371,7 +2455,7 @@ class JobWorker(QThread):
                             packets=r.packets, verify_ok=1, error="")
                     self.log_signal.emit("info", f"段 {r.seg_index:04d} 已微调，成品为 {int(checked['duration'])} 秒")
             offset_mismatch = None
-            if (checked["ok"] and reference and master_last
+            if (checked["ok"] and reference and master_last and not start_only
                     and checked.get("actual_last") and self._master is not None):
                 offset = self._osd_offset_seconds(master_last, checked["actual_last"])
                 if offset is not None:
@@ -2404,14 +2488,27 @@ class JobWorker(QThread):
                     f"{last_rule}")
             elif follow and reference is None:
                 r.error = "主镜头对应段未通过验收，无法核对成品视频时长"
-            elif reference and int(checked["duration"]) != int(reference["duration"]):
-                r.error = (f"成品视频时长 {int(checked['duration'])} 秒，"
-                           f"主镜头 {int(reference['duration'])} 秒")
+            elif reference and int(r.frames) != int(reference.get("frames", r.frames)):
+                r.error = (f"成品视频帧数 {int(r.frames)}，"
+                           f"主镜头 {int(reference.get('frames', r.frames))}")
+            elif (reference and r.packets >= 0
+                  and int(reference.get("packets", r.packets)) >= 0
+                  and abs(int(r.packets) - int(reference.get("packets", r.packets))) > 0):
+                r.error = (f"成品视频包数 {int(r.packets)}，"
+                           f"主镜头 {int(reference['packets'])}")
+            elif (reference and abs(float(checked["duration"])
+                                    - float(reference["duration"]))
+                  > 1.0 / max(1.0, float(
+                      self._master.get("fps", 30.0) if self._master else 30.0)) + 0.01):
+                r.error = (f"成品视频时长 {checked['duration']:.3f} 秒，"
+                           f"主镜头 {reference['duration']:.3f} 秒")
             else:
                 if "duration" in checked:
                     r.duration = round(checked["duration"], 3)
                 if master_outputs is not None and not follow:
-                    master_outputs[r.seg_index] = {**checked, "photos": r.frames_extracted}
+                    master_outputs[r.seg_index] = {
+                        **checked, "photos": r.frames_extracted,
+                        "frames": int(r.frames), "packets": int(r.packets)}
                 continue
             r.status = "failed"
             failed.add(r.seg_index)
@@ -3497,8 +3594,10 @@ class JobWorker(QThread):
         prefix = build_frame_prefix(photo_prefix or self._task_name or self._storage_name or "任务")
         arg = sampling_arg(s)
         ext = "." + (s.image_format or "jpg")
+        prefer_segment = s.frames_from_segment(standalone=self.task == "frames")
         # 换个模式 / 参数 / 格式就得重抽，但只认「上次也是同一套口径」的完成记录
-        mode_key = f"{s.sampling_mode}:{arg:g}:{ext}"
+        mode_key = (f"{s.sampling_mode}:{arg:g}:{ext}:"
+                    f"{'segment' if prefer_segment else 'source'}")
         want = seg.photo_limit if seg.photo_limit >= 0 else sampling.expected_count(
             s.sampling_mode, arg, self._sampling_span(seg), r.frames,
             info.fps_float, s.skip_first_frame)
@@ -3520,31 +3619,56 @@ class JobWorker(QThread):
                     return
 
             r.frames_extracted = 0
-            # 从源视频按绝对时间抽帧：段文件带非零 start_time 与 edit list，
-            # 滤镜链内部时间轴会被重定位，直接用源视频 seek 才能保证时间准确。
-            res = extract_segment(
-                info.path, seg, frames_dir, s.frame_interval,
-                pct_to_qv(s.quality_pct),
-                info.width, info.height, s.scale_long, s.skip_first_frame,
-                s.base_wallclock, prefix=prefix,
-                cancel=self._cancel,
-                sampling_duration=self._sampling_span(seg),
-                log_path=os.path.join(frame_log_dir, f"seg_{seg.idx:04d}_frames.log"),
-                fps=info.fps_float, mode=s.sampling_mode, quantity=arg,
-                ext=ext, retries=s.frame_retries,
-                dense_threshold=s.dense_threshold,
-                alt_source=seg_path,
-                index_name=f"_index_seg{seg.idx:04d}.csv",
-                failures_name=f"_failures_seg{seg.idx:04d}.csv",
-                index_dir=meta_dir,
-                workers=max(1, min(4, GATE.heavy_capacity)),
-                seq_start=max(self._next_seq(frames_dir, prefix, ext),
-                              self._next_seq(frames_dir, self._cam_name, ext)
-                              if self._cam_name else 0),
-                on_note=lambda msg: self.log_signal.emit("info", msg),
-                dense_source=info.path,
-                dense_start=seg.start,
-            )
+            segment_source = seg_path if prefer_segment else ""
+            source_label = "分段视频优先" if segment_source else "原视频"
+            seq_start = max(self._next_seq(frames_dir, prefix, ext),
+                            self._next_seq(frames_dir, self._cam_name, ext)
+                            if self._cam_name else 0)
+            # 仅切换来源时复用本段的原编号，避免同一段追加一套同样张数的图片。
+            previous_mode = str(prev.get("mode") or "")
+            if (previous_mode != mode_key
+                    and previous_mode.rsplit(":", 1)[0] == mode_key.rsplit(":", 1)[0]):
+                names = self._index_names(meta_dir, frames_dir, seg.idx)
+                pattern = re.compile(rf"{re.escape(prefix)}_(\d+){re.escape(ext)}")
+                matches = [pattern.fullmatch(name) for name in names]
+                if matches and len(matches) == want and all(matches):
+                    numbers = [int(match[1]) for match in matches]
+                    if numbers == list(range(numbers[0], numbers[0] + want)):
+                        seq_start = numbers[0] - 1
+
+            def _extract(preferred_segment: str):
+                return extract_segment(
+                    info.path, seg, frames_dir, s.frame_interval,
+                    pct_to_qv(s.quality_pct),
+                    info.width, info.height, s.scale_long, s.skip_first_frame,
+                    s.base_wallclock, prefix=prefix,
+                    cancel=self._cancel,
+                    sampling_duration=self._sampling_span(seg),
+                    log_path=os.path.join(frame_log_dir, f"seg_{seg.idx:04d}_frames.log"),
+                    fps=info.fps_float, mode=s.sampling_mode, quantity=arg,
+                    ext=ext, retries=s.frame_retries,
+                    dense_threshold=s.dense_threshold,
+                    index_name=f"_index_seg{seg.idx:04d}.csv",
+                    failures_name=f"_failures_seg{seg.idx:04d}.csv",
+                    index_dir=meta_dir,
+                    workers=max(1, min(4, GATE.heavy_capacity)),
+                    seq_start=seq_start,
+                    on_note=lambda msg: self.log_signal.emit("info", msg),
+                    segment_source=preferred_segment,
+                )
+
+            try:
+                res = _extract(segment_source)
+            except Exception as exc:
+                if not segment_source or self.cancelled:
+                    raise
+                self.log_signal.emit(
+                    "warn", f"段 {seg.idx:04d} 从分段视频抽帧失败，"
+                            f"自动回读原视频：{exc}")
+                source_label = "原视频（分段取帧异常）"
+                res = _extract("")
+            self.log_signal.emit(
+                "info", f"段 {seg.idx:04d} 抽帧来源：{source_label}")
             self._last_extract_timings = dict(res.timings or {})
             if res.timings:
                 detail = "｜".join(f"{k} {v:.1f}s" for k, v in res.timings.items())
