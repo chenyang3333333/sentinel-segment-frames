@@ -35,7 +35,7 @@ from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_META, DIR_PENDING, DIR_RECORD,
                        task_identity, task_segment_name, task_storage_name,
                        update_frames, update_row_from_file, write_manifest)
 from .paths import logs_dir  # noqa: F401  (保留给日志路径扩展)
-from .phase_policy import detect_phase_profile
+from .phase_policy import automatic_phase_budget, detect_phase_profile
 from .pending import descriptor_base, frame_retry_records, mark_frame_fixed, read_descriptor, resolve_in_place
 from .planner import (PlanStats, Segment, parse_ranges, plan, plan_ranges,
                       resolve_targets)
@@ -242,7 +242,8 @@ class JobWorker(QThread):
                  parent=None, jobs: list[dict] | None = None,
                  job_dirs: list[str] | None = None,
                  frames_output_root: str = "",
-                 volume_cap: int | None = None):
+                 volume_cap: int | None = None,
+                 queued_next_job: dict | None = None):
         super().__init__(parent)
         self._file_state = threading.local()
         self.files = list(files)
@@ -252,6 +253,7 @@ class JobWorker(QThread):
         self.batch_dir = batch_dir                # 任务文件夹的父目录（输出根），空则用 output_root
         self.master = master or ""                # 没有 jobs 时的主镜头（兼容旧调用）
         self.jobs = list(jobs or [])              # [{ranges, master, label}, ...]
+        self._queued_next_job = dict(queued_next_job) if queued_next_job else None
         self.job_dirs = list(job_dirs or [])      # 兼容旧参数：主目录版不再按任务分目录
         self.frames_output_root = frames_output_root.strip()
         self.volume_cap = volume_cap
@@ -263,6 +265,8 @@ class JobWorker(QThread):
         self._runtime_concurrency = max(
             1, min(4, int(volume_cap or self.settings.concurrency or 1)))
         self._master: dict | None = None          # 当前任务主镜头算出的切分基准
+        self._camera_timing_start = 0.0
+        self._master_basis_time: float | None = None
         self._job_dir = ""                        # 当前主目录（所有任务共用）
         self._job_meta = {"idx": 1, "label": "", "master": ""}   # 当前任务（映射记录用）
         self._map_rows: list[dict] = []           # 内置时间 ↔ 本镜头 PTS 的映射记录（全批次累积）
@@ -575,16 +579,17 @@ class JobWorker(QThread):
         with self._runtime_lock:
             changed = target != self._runtime_concurrency
             self._runtime_concurrency = target
+            if changed:
+                GATE.set_job_limit(1 if self._dynamic_load_level else target)
         update_volume_cap_override(target, owner=self, step_seconds=0)
         if changed:
             self._runtime_changed.set()
-            GATE.set_job_limit(target)
             self.log_signal.emit("info", f"分段并发运行中调整：目标 {target} 路")
 
     def queue_detail_settings(self, changes: dict) -> None:
         """四路同一任务使用同一份输出参数，在下一条任务启动前更新。"""
         with self._runtime_lock:
-            self._pending_detail_settings = changes.copy()
+            self._pending_detail_settings = {**(self._pending_detail_settings or {}), **changes}
 
     def _take_detail_settings(self) -> bool:
         with self._runtime_lock:
@@ -641,13 +646,16 @@ class JobWorker(QThread):
             if self.task == "frames":
                 self._run_frames_only()
                 return
+            prep_started = time.monotonic()
             jobs = self.jobs or [{"ranges": "", "master": self.master, "label": ""}]
             if not self._preflight_batch(jobs):
                 self.finished_all.emit(False, "批次预检未通过，未启动处理")
                 return
+            preflight_done = time.monotonic()
             if not self._quick_range_check(jobs):
                 self.finished_all.emit(False, "时间段与所有素材画面时间范围均不相交")
                 return
+            range_check_done = time.monotonic()
             # 先确认输出目录真能写，别跑了一半才发现是只读盘
             try:
                 check_writable(self.batch_dir, "输出目录")
@@ -684,6 +692,8 @@ class JobWorker(QThread):
                 io_bound=io_bound, source_paths=self.files,
                 output_paths=[self.batch_dir or self.output_root],
                 logical_cores=cpu)
+            if self.settings.performance_mode == "auto":
+                self._phase_profile = automatic_phase_budget(self._phase_profile)
             GATE.set_probe_cap(min(4, self._phase_profile.follower_workers))
             final_job_limit = (
                 self._runtime_concurrency
@@ -694,7 +704,13 @@ class JobWorker(QThread):
             self._base_limit = base_limit
             self.log_signal.emit(
                 "info", f"分段阶段已切换：{self._phase_profile.summary()}")
+            master_prep_started = time.monotonic()
             self._prepare_first_master(jobs[0] if jobs else {})
+            self.log_signal.emit(
+                "info", f"分段启动耗时：预检 {preflight_done - prep_started:.2f}s"
+                f"｜范围核对 {range_check_done - preflight_done:.2f}s"
+                f"｜输出与编码准备 {master_prep_started - range_check_done:.2f}s"
+                f"｜主镜头预规划 {time.monotonic() - master_prep_started:.2f}s")
             total = max(1, len(jobs) * len(self.files))
             done = 0
             run_id = time.strftime("%Y%m%d_%H%M%S")
@@ -715,6 +731,8 @@ class JobWorker(QThread):
                         io_bound=io_bound, source_paths=self.files,
                         output_paths=[self.batch_dir or self.output_root],
                         logical_cores=cpu)
+                    if self.settings.performance_mode == "auto":
+                        self._phase_profile = automatic_phase_budget(self._phase_profile)
                     GATE.set_probe_cap(min(4, self._phase_profile.follower_workers))
                     if self.settings.performance_mode == "auto":
                         GATE.set_job_limit(self._phase_profile.segment_workers)
@@ -785,14 +803,14 @@ class JobWorker(QThread):
                 task_ok_count = 0
                 task_frame_failures_before = self.failed_frames
                 task_phases: dict[str, float] = {}
+                next_job = jobs[ji] if ji < len(jobs) else self._queued_next_job
                 file_result = self._process_camera_files(
                     order, job_dir=self._job_dir, ranges_text=ranges_text,
                     master=master, lens_master=lens_master,
                     cpu=cpu, base_limit=base_limit, total=total,
                     done_start=done,
                     on_followers_started=(
-                        lambda next_job=jobs[ji] if ji < len(jobs) else None:
-                        self._start_next_master_prefetch(next_job)))
+                        lambda next_job=next_job: self._start_next_master_prefetch(next_job)))
                 done = file_result["done"]
                 ok_count += file_result["ok"]
                 fail_count += file_result["fail"]
@@ -914,9 +932,13 @@ class JobWorker(QThread):
         if memory_cap is not None:
             thread_budget = min(thread_budget or memory_cap, memory_cap)
         set_encode_thread_cap(thread_budget)
-        GATE.set_job_limit(1 if level else base_limit)
-        if level != self._dynamic_load_level:
+        with self._runtime_lock:
+            previous_level = self._dynamic_load_level
             self._dynamic_load_level = level
+            limit = (self._runtime_concurrency
+                     if self.settings.performance_mode == "custom" else base_limit)
+            GATE.set_job_limit(1 if level else limit)
+        if level != previous_level:
             if level == 2:
                 self.log_signal.emit(
                     "warn", f"动态降载：可用内存 {available:.1f}GB，"
@@ -1112,13 +1134,14 @@ class JobWorker(QThread):
 
         def _run() -> None:
             started = time.monotonic()
-            self.preplan_progress.emit(1, 1, "下一条主镜头预取")
-            self.log_signal.emit("info", "三路跟随已启动：后台预取下一条主镜头…")
+            no = int(job.get("no") or 0)
+            label = f"任务 {no:02d} " if no else ""
+            self.log_signal.emit("info", f"后台预取{label}主镜头端点…")
             requests = self._warm_master_job(job)
             if self.cancelled or self._warm_stop.is_set():
                 return
             self.log_signal.emit(
-                "ok", f"下一条主镜头已预取：{requests} 个端点｜"
+                "info", f"{label}主镜头预取完成：{requests} 个端点｜"
                       f"{time.monotonic() - started:.1f}s")
 
         self._warm_thread = threading.Thread(
@@ -1856,6 +1879,8 @@ class JobWorker(QThread):
                               done_start: int,
                               on_followers_started=None) -> dict:
         """主镜头先规划；其余对应镜头随后在总媒体额度内并行。"""
+        self._camera_timing_start = time.monotonic()
+        self._master_basis_time = None
         state_lock = threading.Lock()
         state = {
             "done": int(done_start),
@@ -2124,6 +2149,7 @@ class JobWorker(QThread):
                 skip_filled.add(seg.idx)
         if follow:
             skip_filled.update(self._master.get("skip_filled", ()))
+        landing_ready_at = time.monotonic()
         # 写盘前先算账：段文件 + 抽帧图，空间不够就别开跑
         self._ensure_space(info, segs, job_dir, path)
         # 主镜头定下的切点：其余镜头照此切（帧数、时长、文件名时间完全一致）
@@ -2141,6 +2167,7 @@ class JobWorker(QThread):
                                         (seg.ts_offset, seg.ts_offset + seg.dur))
                           for seg in segs],
             }
+            self._master_basis_time = time.monotonic()
             self._master_plan_ready.set()
             self.log_signal.emit(
                 "ok", f"主镜头 {self._master['tag']} 已定下 {len(segs)} 段的切点，"
@@ -2270,9 +2297,24 @@ class JobWorker(QThread):
 
         # 切段与抽帧合成一条流水线：段一切完就开始抽，不必等全部段切完
         do_frames = bool(s.extract_frames) and self.task != "segment"
+        timing_origin = self._camera_timing_start or file_started_at
+        basis_at = self._master_basis_time if follow or is_master else None
+        basis = f"+{basis_at - timing_origin:.2f}s" if basis_at is not None else "无主镜头基准"
+        landing = f"+{landing_ready_at - timing_origin:.2f}s"
+        timing_prefix = f"镜头启动计时 {ctx['tag']}｜主镜头基准 {basis}｜落点 {landing}"
+
+        def log_first_launch(requested_at: float, launched_at: float) -> None:
+            self.log_signal.emit(
+                "info", f"{timing_prefix}｜申请 +{requested_at - timing_origin:.2f}s"
+                f"｜FFmpeg 启动 +{launched_at - timing_origin:.2f}s"
+                f"｜申请到启动 {launched_at - requested_at:.2f}s")
+
+        if not pending:
+            self.log_signal.emit("info", f"{timing_prefix}｜无待编码分段")
         self._run_pipeline(row, info, rows, pending, {seg.idx: seg for seg in segs},
                            log_dir, precision, meta_dir, frames_root, job_dir,
-                           ctx["logs"], do_frames, self._phase_stats)
+                           ctx["logs"], do_frames, self._phase_stats,
+                           on_first_launch=log_first_launch)
         if self.cancelled:
             self.file_done.emit(row, False, "已停止")
             self.log_signal.emit("warn", f"{os.path.basename(path)}：已停止")
@@ -3288,14 +3330,16 @@ class JobWorker(QThread):
     def _run_pipeline(self, row: int, info, rows: list[SegmentRow], pending: list,
                       by_idx: dict, log_dir: str, precision: str, meta_dir: str,
                       frames_root: str, job_dir: str, frames_log_dir: str,
-                      do_frames: bool, phase_stats: dict[str, float] | None = None
+                      do_frames: bool, phase_stats: dict[str, float] | None = None,
+                      *, on_first_launch=None
                       ) -> None:
         """切段与抽帧重叠执行，按段号消费，切完待抽的段也占用提交槽位。"""
         if not pending and not do_frames:
             return
         s = self.settings
         # 卷吞吐配额已在 ffmpeg_bin 里申请；这里不再按 USB/盘型二次压成 1 路。
-        disk_limit = self._base_limit
+        custom = s.performance_mode == "custom"
+        disk_limit = 4 if custom else self._base_limit
         current_limit = GATE.heavy_capacity
         with self._runtime_lock:
             runtime_target = self._runtime_concurrency
@@ -3329,6 +3373,8 @@ class JobWorker(QThread):
         pipeline_limit = min(disk_limit, workers)
         window = [workers + int(do_frames)]
         pipeline_stop = threading.Event()
+        launch_lock = threading.Lock()
+        first_launch_seen = False
 
         def _phase_add(name: str, seconds: float) -> None:
             if phase_stats is None:
@@ -3349,13 +3395,26 @@ class JobWorker(QThread):
                 self._apply_dynamic_load(
                     self._cpu_count, pipeline_limit, thread_budget)
                 encode_started_at = time.monotonic()
+
+                def on_process(_pid: int) -> None:
+                    nonlocal first_launch_seen
+                    launched_at = time.monotonic()
+                    with launch_lock:
+                        if first_launch_seen:
+                            return
+                        first_launch_seen = True
+                    if on_first_launch is not None:
+                        on_first_launch(requested_at, launched_at)
+
                 hard_scale = 1.0
                 for attempt in (1, 2):
+                    requested_at = time.monotonic()
                     rc, err = run_segment(
                         info, seg, out_path, ext, s,
                         absolute_ts=s.keep_pts, cancel=self._cancel, log_path=log_path,
                         precision=precision, tag=f"段{seg.idx:04d}",
                         on_progress=self._emit_segment_activity,
+                        on_process=on_process if on_first_launch is not None else None,
                         hard_scale=hard_scale,
                     )
                     if (rc in (-3, -4) and not self.cancelled
@@ -3486,7 +3545,11 @@ class JobWorker(QThread):
         finally:
             pipeline_stop.set()
             pool.shutdown(wait=True, cancel_futures=True)
-            GATE.set_job_limit(previous_job_limit)
+            with self._runtime_lock:
+                limit = previous_job_limit
+                if custom:
+                    limit = 1 if self._dynamic_load_level else self._runtime_concurrency
+                GATE.set_job_limit(limit)
             set_encode_thread_cap(None)
 
     def _after_segment(self, row: int, r: SegmentRow) -> None:

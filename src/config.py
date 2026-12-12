@@ -105,6 +105,7 @@ class Settings:
     auto_scan_after_merge: bool = False   # 整组合并完成后按素材套自动加入扫描队列
     auto_encoder_choice: str = ""          # 自动模式首次测速后持久化的实际编码器
     auto_encoder_signature: str = ""       # 硬件/驱动/FFmpeg签名，变化后重新测速
+    custom_performance_profile: dict = field(default_factory=dict)
     eta_seconds_per_span: float = 0.0      # 跨启动保留的任务耗时/内容秒数
     eta_samples: int = 0
     base_wallclock: str = ""              # 视频 0 点对应的墙钟时间，可空

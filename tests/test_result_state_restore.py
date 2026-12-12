@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import QApplication
 
 from src.config import Settings
 from src.session_backup import load_session_snapshot, save_session_snapshot
-from src.ui.main_window import MainWindow
+from src.ui.main_window import MainWindow, _TaskRunBinding
 
 
 class ResultStateRestoreTest(unittest.TestCase):
@@ -243,6 +243,7 @@ class ResultStateRestoreTest(unittest.TestCase):
     def test_switch_twice_while_same_row_is_running(self):
         from src.paths import source_set_dir
         w = self.w
+        w._jobs.append({"no": 3, "ranges": "00:00:05-00:00:06", "count": 1})
         paths = [os.path.join(self.tmp, name, "前_merged.mp4") for name in ("041", "042")]
         out = os.path.join(self.tmp, "输出")
         roots = []
@@ -259,11 +260,19 @@ class ResultStateRestoreTest(unittest.TestCase):
         w.worker = mock.Mock(cancelled=False)
         w._task_progress_active = True
         w._current_task_index = 0
-        w._task_run_rows = [1]
-        w._task_progress_values = {1: 35}
+        w._task_run_rows = [2, 1]
+        run_jobs = tuple(w._jobs[row] for row in w._task_run_rows)
+        w._task_run_binding = _TaskRunBinding(
+            roots[0], (paths[0],), run_jobs,
+            tuple(w._set_job_key(job, [paths[0]]) for job in run_jobs))
+        w._task_progress_values = {2: 35}
         def saved(row, root):
             if root == roots[0]:
-                self.assertEqual(row, 0)
+                self.assertNotEqual(row, 2)
+                if row == 1:
+                    return None
+            if root == roots[1] and row == 2:
+                return SimpleNamespace(result="failed", locations=[], issues=[]), [root, "任务", "a" * 16]
             return self._completed(), [root, "任务", "a" * 16]
         try:
             with mock.patch.object(w, "_start_probe"), mock.patch.object(w, "_prefetch_siblings"), \
@@ -274,15 +283,26 @@ class ResultStateRestoreTest(unittest.TestCase):
                     error.assert_not_called()
                     self.assertEqual(w.files, [paths[1]])
                     w._set_task_progress(0, pct)
-                    self.assertEqual(w._task_progress_values, {0: 100, 1: 100})
-                    self.assertEqual(w._task_progress_text(1), "100%")
+                    self.assertEqual(w._task_progress_values, {0: 100, 1: 100, 2: 100})
+                    self.assertEqual(w._task_progress_text(2), "失败")
                     w._switch_source_set(roots[0], out)
                     error.assert_not_called()
                     self.assertEqual(w.files, [paths[0]])
                     self.assertEqual(w._task_progress_text(0), "100%")
-                    self.assertEqual(w._task_progress_text(1), f"{pct}%")
+                    self.assertEqual(w._task_progress_text(2), f"{pct}%")
+                w._switch_source_set(roots[1], out)
+                w._on_task_finished(0, "completed")
+                w._on_task_started(1, 2)
+                w._set_task_progress(1, 24)
+                self.assertEqual(w._task_progress_text(2), "失败")
+                self.assertEqual(w._task_progress_text(1), "100%")
+                w._switch_source_set(roots[0], out)
+                error.assert_not_called()
+                self.assertEqual(w._task_progress_text(2), "100%")
+                self.assertEqual(w._task_progress_text(1), "24%")
         finally:
             w.worker = None
+            w._task_run_binding = None
             w._task_progress_active = False
 
     def test_background_same_row_and_sequential_snapshot(self):

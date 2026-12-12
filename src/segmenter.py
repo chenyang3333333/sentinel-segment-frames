@@ -174,7 +174,8 @@ def _quality_ssim(reference: str, candidate: str) -> float:
 def benchmark_auto_encoder(settings: Settings, source: str = "", *,
                            force: bool = False, sample_seconds: float = 18.0,
                            on_progress=None,
-                           cancel: threading.Event | None = None) -> str:
+                           cancel: threading.Event | None = None,
+                           persist: bool = True) -> str:
     """首次自动模式测速；结果持久化，后续启动直接复用。
 
     force=True 用于用户主动「重新检测」：忽略缓存，但本会话已失败的编码器
@@ -268,7 +269,8 @@ def benchmark_auto_encoder(settings: Settings, source: str = "", *,
         best = "cpu"
     settings.auto_encoder_choice = best
     settings.auto_encoder_signature = signature
-    save_settings(settings)
+    if persist:
+        save_settings(settings)
     if on_progress:
         on_progress(total, total, best, "finished", time.monotonic() - started_all)
     return best
@@ -372,7 +374,8 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
                 on_progress=None, log_path: str | None = None,
                 precision: str | None = None,
                 tag: str = "",
-                hard_scale: float = 1.0) -> tuple[int, str]:
+                hard_scale: float = 1.0,
+                on_process=None) -> tuple[int, str]:
     """切一段。返回码 0 成功 / -2 取消 / -3 卡死 / -4 超时（后两个由看门狗判）。
 
     hard_scale 用于超时重试：第一次被看门狗判超时后，调用方可以放宽上限再跑。
@@ -406,7 +409,8 @@ def run_segment(info: MediaInfo, seg: Segment, out_path: str, ext: str,
         hard = (seg.dur * (20.0 if mode == "encode" else 3.0)
                 + (300.0 if mode == "encode" else 120.0)) * max(1.0, hard_scale)
         rc, err = run_ffmpeg(
-            args, on_progress=on_progress, cancel=cancel, log_path=log_path,
+            args, on_progress=on_progress, on_process=on_process,
+            cancel=cancel, log_path=log_path,
             hard_timeout=hard, kind="encode" if candidate == "cpu" else "gpu",
             io_paths=(info.path, out_path),
             tag=tag or os.path.basename(out_path))

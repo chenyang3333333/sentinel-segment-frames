@@ -64,6 +64,19 @@ class ScanQueueStartTest(unittest.TestCase):
         begin.assert_called_once_with(work)
         self.assertNotIn(work, self.w._set_work)
 
+    def test_fine_scan_runs_only_the_selected_camera_clock(self):
+        clips = [os.path.join(self.tmp, name) for name in ("前_merged.mp4", "左_merged.mp4")]
+        for path in clips:
+            with open(path, "wb") as stream:
+                stream.write(b"fixture")
+        self.w.files = clips
+        self.w.cur_path = clips[1]
+        self.w.ed_out.setText(os.path.join(self.tmp, "输出"))
+        with mock.patch.object(self.w, "_start_batch") as start:
+            self.w.scan_selected_clock_fine()
+        start.assert_called_once_with([clips[1]], "clock", force=True, limit=1)
+        self.assertEqual(self.w._active_set_scan.files, tuple(clips))
+
 
 if __name__ == "__main__":
     unittest.main()

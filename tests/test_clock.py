@@ -484,6 +484,16 @@ class TestScanJumps(unittest.TestCase):
         self.assertFalse([j for j in jumps if j[2]], jumps)   # 无突变
         self.assertTrue(all(s[3] for s in samples), samples)
 
+    def test_fine_scan_finds_opposite_steps_inside_one_fast_interval(self):
+        anchor = ClockAnchor(ok=True, offset=DAY0)
+        reader = self._Reader([(55.0, 1.0), (70.0, -1.0)])
+        with mock.patch("src.clock.grab_frame_at", self._grab):
+            fast, _ = scan_clock_jumps("", 600.0, anchor, reader=reader)
+            fine, _ = scan_clock_jumps("", 600.0, anchor, reader=reader, fine=True)
+        self.assertFalse(ClockAnchor(ok=True, offset=DAY0, jumps=fast).jump_events())
+        events = ClockAnchor(ok=True, offset=DAY0, jumps=fine).jump_events()
+        self.assertEqual([event["delta"] for event in events], [1.0, -1.0])
+
     def test_small_jump_before_large_jump_in_same_sample_interval(self):
         jumps, _ = self._scan(180.0, [(45.0, 6), (80.0, 62)], 2)
         positions = [item[0] for item in jumps if item[2]]

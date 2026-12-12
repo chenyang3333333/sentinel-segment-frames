@@ -780,6 +780,28 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual((args[0], args[2]), ([str(right)], roots[1]))
         self.assertEqual(options["jobs"][0]["name"], "新套准备")
 
+    def test_segment_queue_passes_next_job_for_prefetch_only(self):
+        w = self.w
+        source = Path(self.tmp) / "前_merged.mp4"
+        source.touch()
+        w.files = [str(source)]
+        w.ed_out.setText(str(Path(self.tmp) / "输出"))
+        w._jobs = [
+            {"no": 1, "name": "当前", "master": str(source), "ranges": "00:00:01-00:00:02"},
+            {"no": 2, "name": "下一条", "master": str(source), "ranges": "00:00:03-00:00:04"},
+        ]
+        w._pending_job_rows.append(1)
+        try:
+            with mock.patch("src.ui.main_window.JobWorker") as worker:
+                w._start_task("both", only_row=0)
+            options = worker.call_args.kwargs
+            self.assertEqual([job["no"] for job in options["jobs"]], [1])
+            self.assertEqual(options["queued_next_job"]["no"], 2)
+            self.assertEqual(list(w._pending_job_rows), [1])
+        finally:
+            w.worker = None
+            w._task_progress_active = False
+
     def test_batch_output_queues_across_sets_without_switching_preview(self):
         w = self.w
         root = str(Path(self.tmp) / "输出")
@@ -860,10 +882,10 @@ class TaskGuardTest(unittest.TestCase):
             self.assertEqual(row.text(), "开始")
             self.assertEqual(button.text(), "暂停任务")
             button.click()
-            self.assertEqual(button.text(), "开始任务")
+            self.assertEqual(button.text(), "继续处理")
             self.assertFalse(worker._pause.is_set())
             row.click()
-            self.assertEqual(button.text(), "开始任务")
+            self.assertEqual(button.text(), "继续处理")
             self.assertTrue(worker._pause.is_set())
             self.assertTrue(w._batch_run_paused)
             start.assert_not_called()

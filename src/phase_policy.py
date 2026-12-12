@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from .proc_guard import disk_kind, total_memory_gb, volume_cap
 
@@ -97,6 +97,16 @@ def _paths_cap(paths, *, default: int = 2) -> int:
 
 def _has_hdd(paths) -> bool:
     return any(path and disk_kind(path) == "hdd" for path in (paths or ()))
+
+
+def automatic_phase_budget(profile: PhaseProfile) -> PhaseProfile:
+    """自动方案和执行阶段共用相同的并发预算。"""
+    if profile.physical_cores < 6 or 0.0 < profile.memory_gb < 8.0:
+        return profile
+    return replace(profile, segment_workers=4,
+                   scan_workers=max(3, min(4, profile.scan_workers)),
+                   merge_workers=max(2, profile.merge_workers),
+                   merge_probe_workers=max(4, profile.merge_probe_workers))
 
 
 def detect_phase_profile(*, encoder: str = "cpu", gpu_sessions: int = 0,

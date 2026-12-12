@@ -25,7 +25,7 @@ import re
 import subprocess
 import threading
 from contextlib import nullcontext
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass, field
 
 from .ffmpeg_bin import ffmpeg_path, media_process, run_media
@@ -33,7 +33,7 @@ from .paths import config_dir, long_path
 from .proc_guard import GATE
 
 _CACHE_NAME = "clock_cache.json"
-_SCAN_VERSION = 3
+_SCAN_VERSION = 4
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _PTS_RE = re.compile(r"pts_time:\s*(-?[\d.]+)")
@@ -63,6 +63,8 @@ class ClockAnchor:
     jumps: list = field(default_factory=list)     # [[跳变帧pts, 跳变后offset], ...] 升序
     scanned: bool = False               # jumps 是否来自全片扫描（否则只有首段锚点）
     scan_version: int = 0
+    fine_scanned: bool = False
+    scan_blind_ranges: list = field(default_factory=list)
 
     # ---------- 换算 ----------
     def offset_at(self, pts: float) -> float:
@@ -839,7 +841,7 @@ def read_clock_boundaries(path: str, duration: float,
 
 
 def grab_clock_samples(path: str, duration: float, interval: float = 90.0,
-                       timeout: float = 0.0, on_progress=None
+                       timeout: float = 0.0, on_progress=None, *, fine: bool = False
                        ) -> tuple[list[float], list[bytes]]:
     """一次顺序解码，只保留约 interval 秒一个的关键帧。
 
@@ -848,7 +850,7 @@ def grab_clock_samples(path: str, duration: float, interval: float = 90.0,
     """
     if duration <= 0:
         return [], []
-    interval = max(15.0, float(interval))
+    interval = max(4.0 if fine else 15.0, float(interval))
     limit = timeout if timeout > 0 else max(240.0, min(1200.0, duration * 0.20))
     expr = (
         f"select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,{interval - 0.5:.3f}),"
@@ -856,7 +858,7 @@ def grab_clock_samples(path: str, duration: float, interval: float = 90.0,
     )
     cmd = [
         ffmpeg_path(), "-hide_banner", "-nostdin", "-v", "info",
-        "-skip_frame", "nokey", "-i", long_path(path),
+        *([] if fine else ["-skip_frame", "nokey"]), "-i", long_path(path),
         "-vf", expr, "-fps_mode", "passthrough",
         "-progress", "pipe:2", "-stats_period", "0.5",
         "-f", "image2pipe", "-vcodec", "png", "-",
@@ -1048,9 +1050,15 @@ def _confirm_small_step(path, reader, read_at, guess, duration):
     return position, before, before + step, missing
 
 
+def _clock_scan_steps(duration: float, fine: bool) -> int:
+    return max(6, min(1200 if fine else 240,
+                      int(math.ceil(duration / (5.0 if fine else 45.0))) + 1))
+
+
 def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
                      reader=None, steps: int = 0, tol: float = 2.5,
                      jump_min: float = 5.0, on_sample=None, on_decode=None,
+                     *, fine: bool = False,
                      ) -> "tuple[list, list]":
     """全片采样，找出所有 OSD 跳变点（录像机中途对时）。
 
@@ -1072,7 +1080,7 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
             return [], []
 
     # 每 ~45 秒一个采样点，6~240 个：兼顾长片覆盖率与"先跳后回"漏检风险。
-    n = steps or max(6, min(240, int(math.ceil(duration / 45.0)) + 1))
+    n = steps or _clock_scan_steps(duration, fine)
     interval = duration / max(1, n)
     frame = 1.0 / 30.0
     sample_pts: list[float] = []
@@ -1081,11 +1089,11 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
         try:
             sample_pts, sample_pngs = grab_clock_samples(
                 path, duration, interval=interval,
-                on_progress=on_decode)
+                on_progress=on_decode, fine=fine)
         except Exception:  # noqa: BLE001
             sample_pts, sample_pngs = [], []
 
-    max_sample_dist = max(5.0, interval * 0.75)
+    max_sample_dist = max(1.0 if fine else 5.0, interval * 0.75)
 
     def read_at(t: float, *, precise: bool = False):
         if sample_pngs and not precise:
@@ -1136,24 +1144,33 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
     off = anchor.offset
     last_pts = 0.0
     rejected_q_residual: float | None = None
-    missed_samples = 0
-    for i in range(1, n + 1):
-        t = min(max(1.0, duration - 0.3), duration * i / n)
+    schedule = deque((i, min(max(1.0, duration - 0.3), duration * i / n), False, None)
+                     for i in range(1, n + 1))
+    while schedule:
+        i, t, refined, saved = schedule.popleft()
         if t <= last_pts + 0.5:
             continue
-        if on_sample is not None:
+        if on_sample is not None and not refined:
             try:
                 on_sample(i, n)
             except Exception:  # noqa: BLE001
                 on_sample = None
-        got = read_at(t)
+        got = saved if saved is not None else read_at(t, precise=refined and i == 0)
+        if not refined and not fine and not steps:
+            end = got[0] if got else t
+            deviation = abs(got[1] - (off + end)) if got else None
+            if end - last_pts > 9.0 and (deviation is None or 1.1 <= deviation < jump_min):
+                count = min(8, math.ceil((end - last_pts) / 5.0))
+                schedule.appendleft((i, t, True, got))
+                for part in reversed(range(1, count)):
+                    sample_at = last_pts + (end - last_pts) * part / count
+                    schedule.appendleft((0, sample_at, True, None))
+                continue
         if got is None:
-            missed_samples += 1
-            if missed_samples >= 4:
-                break
             continue
-        missed_samples = 0
         p, ep = got
+        if p <= last_pts + 0.05:
+            continue
         anchor_pts, big = p, 0
         missing = None
         pre_off = off                           # 跳变前偏移量，界面要显示「跳了多少秒」
@@ -1214,7 +1231,8 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
 
 
 def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
-               scan: bool = True, force: bool = False, on_progress=None) -> ClockAnchor:
+               scan: bool = True, force: bool = False, on_progress=None, *,
+               fine: bool = False) -> ClockAnchor:
     """读画面内置时间并锚定到 PTS。失败返回 ok=False 的锚点，不抛异常。
 
     scan=True 时会全片采样，把录像机对时造成的 OSD 跳变全部找出来，存进
@@ -1231,7 +1249,8 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
         cached = _cached_anchor_data(key)
         if cached:
             anchor = ClockAnchor.from_dict(cached)
-            if anchor.ok and (not scan or (anchor.scanned and anchor.scan_version == _SCAN_VERSION)):
+            if anchor.ok and (not scan or (anchor.scanned and anchor.scan_version == _SCAN_VERSION
+                                          and (not fine or anchor.fine_scanned))):
                 return ClockAnchor.from_dict(anchor.to_dict())
 
     def _say(text: str) -> None:
@@ -1288,30 +1307,26 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
     if duration > 4.0 and scan:
         _say("正在扫描全片时钟…")
         jumps, samples = scan_clock_jumps(
-            path, duration, anchor, reader=reader,
+            path, duration, anchor, reader=reader, fine=fine,
             on_sample=lambda i, n: _say(
                 f"正在校验全片时钟 {65 + int(34 * i / max(1, n))}%（{i}/{n}）"),
             on_decode=lambda value: _say(
                 f"正在顺序扫描全片时钟 {5 + int(value * 60)}%"))
         anchor.jumps = jumps
         points = [0.0, *(float(sample[0]) for sample in samples), duration]
-        interval = duration / max(6, min(240, int(math.ceil(duration / 45.0)) + 1))
-        anchor.scanned = bool(samples) and max(b - a for a, b in zip(points, points[1:])) <= max(5.0, interval * 2.5)
+        interval = duration / _clock_scan_steps(duration, fine)
+        anchor.scan_blind_ranges = [[round(a, 2), round(b, 2)] for a, b in zip(points, points[1:])
+                                    if b - a > max(5.0, interval * 2.5)]
+        anchor.scanned = bool(samples) and not anchor.scan_blind_ranges
+        anchor.fine_scanned = fine and anchor.scanned
         anchor.scan_version = _SCAN_VERSION
         anchor.samples = samples
+        n_missing = len(anchor.missing_time_events())
+        n_rollback = sum(ev["delta"] < 0 for ev in anchor.jump_events())
+        mode = "精扫跳时" if fine else "快扫跳时"
+        anchor.message += f"｜{mode} {len(samples)} 个采样点，缺时 {n_missing} 处，回拨 {n_rollback} 处"
         if not anchor.scanned:
-            anchor.message += "｜全片扫描未完成，部分区间没有可校验的画面时间，盲区按前后锚点估算"
-        else:
-            n_missing = len(anchor.missing_time_events())
-            n_rollback = sum(
-                1 for ev in anchor.jump_events()
-                if float(ev.get("delta") or 0.0) < 0)
-            if n_missing:
-                anchor.message += f"｜全片扫描发现 {n_missing} 处画面时间缺失"
-            else:
-                anchor.message += f"｜全片扫描 {len(samples)} 个采样点，未发现跳过的画面时间"
-            if n_rollback:
-                anchor.message += f"（另有 {n_rollback} 处时钟回拨）"
+            anchor.message += f"，识别盲区 {len(anchor.scan_blind_ranges)} 段，按前后锚点估算"
     elif duration > 1.0:
         for ratio in (0.45, 0.85):
             t = max(1.0, min(duration - 0.5, duration * ratio))

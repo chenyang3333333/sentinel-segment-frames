@@ -485,21 +485,26 @@ class PipelineTest(unittest.TestCase):
 
         def _flaky(info, sg, out_path, ext, settings, **kw):
             calls.append(1)
+            kw["on_process"](len(calls))
             if len(calls) == 1:
                 return -3, "[看门狗] 45s 无进度输出"
             with open(out_path, "wb") as f:
                 f.write(b"x")
             return 0, ""
 
+        launched = mock.Mock()
         with mock.patch("src.worker.run_segment", _flaky), \
                 mock.patch.object(self.w, "_extract_one", lambda *a, **k: None):
             self.w._run_pipeline(0, SimpleNamespace(fps_float=30.0), [row],
                                  [(seg, out, "seg0001.mp4", row)], {1: seg},
                                  self.tmp, "copy", self.tmp,
                                  os.path.join(self.tmp, "img"), self.tmp,
-                                 self.tmp, False)
+                                 self.tmp, False, on_first_launch=launched)
 
         self.assertEqual(len(calls), 2, "卡死后应当重试一次")
+        launched.assert_called_once()
+        requested_at, launched_at = launched.call_args.args
+        self.assertGreaterEqual(launched_at, requested_at)
         self.assertEqual(row.status, "done")
         self.assertTrue(any("看门狗" in m for m in self.logs))
 

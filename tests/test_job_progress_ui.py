@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton, QTa
 
 from src.config import Settings, load_settings            # noqa: E402
 from src.planner import Segment                            # noqa: E402
-from src.ui.main_window import MainWindow, _JoinTask, _SetMerge, _SetScan  # noqa: E402
+from src.ui.main_window import MainWindow, _JoinTask, _SetMerge, _SetOutput, _SetScan  # noqa: E402
 
 
 class JobProgressUiTest(unittest.TestCase):
@@ -1158,6 +1158,29 @@ class JobProgressUiTest(unittest.TestCase):
         # 自动档不再改预览画质，自定义时选的 720p 保持不变。
         self.assertEqual(w.vplayer.quality_height(), 720)
 
+    def test_manual_auto_mode_keeps_the_automatic_encoder_strategy(self):
+        w = self.w
+        w.settings.performance_mode = "custom"
+        w.settings.hardware_encoder = "h264_nvenc"
+        w.settings.auto_encoder_choice = "h264_qsv"
+        w._set_performance_mode("auto")
+        self.assertEqual(w.settings.hardware_encoder, "auto")
+        self.assertEqual(w.settings.auto_encoder_choice, "h264_qsv")
+        w._set_performance_mode("custom")
+        self.assertEqual(w.settings.hardware_encoder, "h264_nvenc")
+
+    def test_task_center_uses_queued_content_and_stops_after_unknown_work(self):
+        w = self.w
+        settings = replace(w.settings)
+        job = {"no": 1, "ranges": "00:00:00-00:02:00"}
+        output = _SetOutput(("left.mp4",), "a", [job], [(job, False)], settings)
+        unknown = _SetScan(("right.mp4",), "b", {})
+        w._set_work.extend([output, unknown, replace(output, folder="c")])
+        with mock.patch.object(w, "_active_eta_seconds", return_value=60), \
+                mock.patch.object(w, "_task_eta_rate", return_value=2):
+            estimates = [row["eta"] for row in w._task_center_rows()]
+        self.assertEqual(estimates, ["约 1分后", "约 5分后", "排第 3 位 · 待估"])
+
     def test_page_concurrency_controls_are_independent(self):
         w = self.w
         w.settings.performance_mode = "custom"
@@ -1174,6 +1197,17 @@ class JobProgressUiTest(unittest.TestCase):
         w._merge_run_settings = s
         self.assertEqual(w._merge_preflight_workers(4), 4)
         self.assertEqual(w._merge_worker_target(), 2)
+
+    def test_custom_segment_uses_requested_budget_instead_of_auto_profile(self):
+        w = self.w
+        w.settings.performance_mode = "custom"
+        w._active_phase = "segment"
+        w._phase_profile = replace(w._phase_profile, segment_workers=3)
+        with mock.patch("src.ui.main_window.available_memory_gb", return_value=18), \
+                mock.patch("src.ui.main_window.set_resource_policy") as policy:
+            w.sp_conc.setValue(4)
+            w._sync_resource_budget()
+        self.assertEqual(policy.call_args.kwargs["slots"], 4)
 
     def test_memory_safety_caps_custom_concurrency(self):
         w = self.w
