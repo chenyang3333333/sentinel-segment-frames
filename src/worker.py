@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import threading
+import tempfile
 import time
 import traceback
 from collections import Counter, OrderedDict, deque
@@ -25,7 +26,7 @@ from .config import Settings, params_fingerprint, sampling_arg
 from .clock import (_Ocr, _frame_probe, clock_ranges_to_pts, clock_stamp,
                     find_pts_for_epoch, load_cached_clock, read_clock)
 from .extractor import extract_segment, _offsets
-from .ffmpeg_bin import update_volume_cap_override, volume_cap_override
+from .ffmpeg_bin import run_ffmpeg, update_volume_cap_override, volume_cap_override
 from .joiner import overlaps_filled_gap, read_join_gaps
 from .landing_cache import LandingCache
 from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_META, DIR_PENDING, DIR_RECORD,
@@ -47,7 +48,7 @@ from .proc_guard import (GATE, STALLS, kill_all,
                          set_encode_thread_cap)
 from .probe import keyframe_stats, list_keyframes, probe_media, verify_segment
 from .quality import pct_to_qv
-from .segmenter import (benchmark_auto_encoder, container_for, retime_segment,
+from .segmenter import (benchmark_auto_encoder, build_encode_cmd, container_for, retime_segment,
                         run_segment, selected_encoder, tail_error, measured, tuned_phase)
 from .task_outputs import remember_frame_export
 from .timecode import format_clock, job_clock_ranges, marked_master_range, parse_clock_ranges
@@ -171,6 +172,119 @@ class OsdUnreadableError(RuntimeError):
     """主镜头画面时间不可读：当前文件快速失败，不影响批次后续文件。"""
 
 
+class EncodeAhead:
+    """仅跨相邻两条任务传递临时视频，清单、验收和正式文件仍由原流程管理。"""
+
+    def __init__(self, root, files, job):
+        self.root = root
+        self.files = tuple(files)
+        self.identity = self._identity(job)
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.entries = {}
+        self.finished = set()
+        self.plans = []
+
+    @staticmethod
+    def _identity(job):
+        return (job.get("master"), job.get("ranges"), marked_master_range(job))
+
+    def matches(self, root, files, job):
+        return (not self.stop.is_set() and self.root == root and self.files == tuple(files)
+                and self.identity == self._identity(job))
+
+    @staticmethod
+    def _key(info, seg, ext, settings):
+        st = os.stat(info.path)
+        args = build_encode_cmd(info, seg, "", ext, settings, settings.keep_pts)
+        return (st.st_size, st.st_mtime_ns, tuple(args[:-1]))
+
+    @staticmethod
+    def _discard(path):
+        # 只清理 mkdtemp 为这个进程分配的文件；目录非空时保留。
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        try:
+            os.rmdir(os.path.dirname(path))
+        except OSError:
+            pass
+
+    def cancel(self):
+        self.stop.set()
+        with self.lock:
+            self.plans.clear()
+            entries, self.entries = self.entries, {}
+        for future, path, _ in entries.values():
+            future.add_done_callback(lambda _, target=path: self._discard(target))
+
+    def offer(self, *, finished=None, plans=None):
+        """切点已算好且本条各路均编码完毕才提交，最多占用两路。"""
+        with self.lock:
+            if self.stop.is_set():
+                return
+            if finished is not None:
+                self.finished.add(finished)
+            if plans:
+                self.plans = plans
+            if len(self.finished) < len(self.files) or not self.plans or self.entries:
+                return
+            plans, self.plans = self.plans, []
+            pool = ThreadPoolExecutor(max_workers=len(plans), thread_name_prefix="next-encode")
+            try:
+                for info, seg, ext, settings in plans:
+                    key = self._key(info, seg, ext, settings)
+                    if key in self.entries:
+                        continue
+                    folder = tempfile.mkdtemp(prefix=".next-", dir=os.path.join(self.root, DIR_RECORD))
+                    path = os.path.join(folder, "video." + ext)
+                    position = [0.0]
+                    try:
+                        future = pool.submit(self._encode, key, info, seg, path, position)
+                    except Exception:
+                        self._discard(path)
+                        raise
+                    self.entries[key] = future, path, position
+            finally:
+                pool.shutdown(wait=False)
+
+    def _encode(self, key, info, seg, path, position):
+        if self.stop.is_set():
+            return False
+        rc, _ = run_ffmpeg(
+            [*key[2], path], cancel=self.stop, kind="gpu", tag="下一条预编码",
+            hard_timeout=seg.dur * 20 + 300, io_paths=(info.path, path),
+            on_progress=lambda t: position.__setitem__(0, t))
+        return rc == 0 and os.path.getsize(path) > 0
+
+    def claim(self, info, seg, ext, settings, output, progress):
+        """只有源文件版本和完整编码命令一致时才接收；不覆盖已有输出。"""
+        try:
+            key = self._key(info, seg, ext, settings)
+        except (OSError, ValueError, KeyError):
+            return False
+        with self.lock:
+            entry = self.entries.pop(key, None)
+        if entry is None:
+            return False
+        future, path, position = entry
+        try:
+            while not future.done():
+                if self.stop.wait(0.2):
+                    return False
+                progress(position[0])
+            if (not future.result() or self.stop.is_set() or os.path.exists(output)
+                    or self._key(info, seg, ext, settings) != key):
+                return False
+            os.rename(path, output)
+            return True
+        except Exception:
+            return False
+        finally:
+            future.add_done_callback(lambda _: self._discard(path))
+
+
 class JobWorker(QThread):
     encoder_detected = pyqtSignal(object)
     log_signal = pyqtSignal(str, str)            # level, message
@@ -183,6 +297,7 @@ class JobWorker(QThread):
     seg_done = pyqtSignal(int, int, dict)        # row, seg_idx, row_dict
     segment_issue = pyqtSignal(str, int, str, str, bool, float)  # 素材、段号、原因、目录、待调整、原片位置
     segment_activity = pyqtSignal()               # 分段 FFmpeg 仍在正常输出，供阶段看门狗续期
+    camera_progress = pyqtSignal(int, int, float, float)  # 任务、镜头、编码比例、抽帧比例（负值表示无需抽帧）
     seg_progress = pyqtSignal(int, int, int)     # row, 已完成段数, 总段数
     frames_done = pyqtSignal(int, int, list)     # row, seg_idx, [paths]
     file_done = pyqtSignal(int, bool, str)       # row, ok, message
@@ -258,6 +373,8 @@ class JobWorker(QThread):
         self.master = master or ""                # 没有 jobs 时的主镜头（兼容旧调用）
         self.jobs = list(jobs or [])              # [{ranges, master, label}, ...]
         self._queued_next_job = dict(queued_next_job) if queued_next_job else None
+        self.ahead_in: EncodeAhead | None = None
+        self.ahead_out: EncodeAhead | None = None
         self.job_dirs = list(job_dirs or [])      # 兼容旧参数：主目录版不再按任务分目录
         self.frames_output_root = frames_output_root.strip()
         self.volume_cap = volume_cap
@@ -306,6 +423,7 @@ class JobWorker(QThread):
         self._media_seconds = 0.0
         self._sample_started = time.monotonic()
         self._segment_activity_at = 0.0
+        self._progress_job = -1
         self._stats_lock = threading.Lock()
         self._verify_lock = threading.Lock()
         self._master_plan_ready = threading.Event()
@@ -368,6 +486,9 @@ class JobWorker(QThread):
 
     def cancel(self) -> None:
         self._cancel.set()
+        for ahead in (self.ahead_in, self.ahead_out):
+            if ahead:
+                ahead.cancel()
         self._pause.set()
         resume_all(output_only=True)
         self.log_signal.emit("warn", "正在停止，等待当前 ffmpeg 退出…")
@@ -592,8 +713,12 @@ class JobWorker(QThread):
     # ---------- 主流程 ----------
     def run(self) -> None:
         manual = self.settings.performance_mode == "custom"
-        with volume_cap_override(self._runtime_concurrency if manual else None, owner=self):
-            self._run()
+        try:
+            with volume_cap_override(self._runtime_concurrency if manual else None, owner=self):
+                self._run()
+        finally:
+            if self.ahead_in:
+                self.ahead_in.cancel()
 
     def set_runtime_concurrency(self, value: int) -> None:
         """运行中修改目标；新增线程在后续提交点逐步补入。"""
@@ -612,6 +737,10 @@ class JobWorker(QThread):
         """四路同一任务使用同一份输出参数，在下一条任务启动前更新。"""
         with self._runtime_lock:
             self._pending_detail_settings = {**(self._pending_detail_settings or {}), **changes}
+
+    def performance_pending(self) -> bool:
+        with self._runtime_lock:
+            return "performance_mode" in (self._pending_detail_settings or {})
 
     def _take_detail_settings(self) -> bool:
         with self._runtime_lock:
@@ -813,6 +942,7 @@ class JobWorker(QThread):
                     self._base_limit = base_limit
                     self.log_signal.emit("info", "已应用新的详细设置，本任务四路使用同一套参数")
                 active_task = ji - 1
+                self._progress_job = active_task
                 self.task_started.emit(active_task, len(jobs))
                 self._apply_dynamic_load(cpu, base_limit)
                 # 每条任务都重新定基准：主镜头和时间段都可能换成另一组
@@ -1195,7 +1325,7 @@ class JobWorker(QThread):
         return requests
 
     def _start_next_master_prefetch(self, job: dict | None) -> None:
-        """三路跟随开始后，只预取下一条主镜头。"""
+        """当前主镜头定好基准后，滚动准备同套下一条任务。"""
         if not job or self.cancelled or self._warm_stop.is_set() or self.scan_priority_hold.is_set():
             return
         if self._phase_profile.prefetch_lookahead <= 0:
@@ -1210,6 +1340,12 @@ class JobWorker(QThread):
             no = int(job.get("no") or 0)
             label = f"任务 {no:02d} " if no else ""
             self.log_signal.emit("info", f"后台预取{label}主镜头端点…")
+            if self.ahead_out and not self.ahead_out.stop.is_set():
+                try:
+                    self._prepare_next_encode(job)
+                except Exception as exc:
+                    self.log_signal.emit("warn", f"提前规划未完成，下一条正常处理：{exc}")
+                return
             requests = self._warm_master_job(job)
             if self.cancelled or self._warm_stop.is_set():
                 return
@@ -1225,6 +1361,48 @@ class JobWorker(QThread):
         self._warm_thread = threading.Thread(
             target=warm_if_allowed, name="sentinel-next-master-prefetch", daemon=True)
         self._warm_thread.start()
+
+    def _prepare_next_encode(self, job):
+        """按正式规划规则核对所有镜头，不接触当前任务的主镜头状态和输出目录。"""
+        ahead = self.ahead_out
+        s = self.settings
+        selection = marked_master_range(job)
+        master = job.get("master") or (selection[0] if selection else "")
+        if not master or master not in self.files or len(job_clock_ranges(job)) != 1:
+            self._warm_one_job(job)
+            return
+        def interrupted():
+            return (self.cancelled or self._warm_stop.is_set() or ahead.stop.is_set()
+                    or self.scan_priority_hold.is_set() or not self._pause.is_set())
+        if interrupted():
+            return
+        info, keys, *_ = self._source_media(master)
+        segs, _, anchor, day, pairs, precision, _ = self._plan_primary(
+            master, info, keys, selection, job.get("ranges"), master)
+        if interrupted() or not anchor or len(segs) != 1 or len(pairs) != 1 or precision != "encode":
+            return
+        seg = replace(segs[0], ts_offset=pairs[0][0], ts_end=pairs[0][1], bound_photos=True)
+        gaps = read_join_gaps(master)
+        followers = []
+        fitted, times = self._fit_master_ranges(
+            master, info, [seg], {seg.idx: pairs[0]}, day, gaps, aligned_out=followers)
+        seg = fitted[0]
+        pair = times[seg.idx]
+        wall = day + pair[0], day + pair[1]
+        if (interrupted() or len(followers) != len(self.files) - 1
+                or overlaps_filled_gap(gaps, seg.start, seg.end, wall)):
+            return
+        planned = [(info, seg), *followers]
+        lanes = min(2, self._runtime_concurrency - 1, GATE.gpu_sessions, GATE.heavy_capacity - 1)
+        if (interrupted() or lanes < 1 or self._dynamic_load_level
+                or selected_encoder(s) != "h264_nvenc" or self.performance_pending()):
+            return
+        need = sum(self._need_gb(media, [part]) for media, part in planned)
+        if free_gb(self.batch_dir) < need + 2:
+            return
+        ahead.offer(plans=[(media, part, container_for(media.path, s.container_mode), replace(s))
+                           for media, part in planned[:lanes]])
+        self.log_signal.emit("info", f"下一条已核对 {len(planned)} 路切点，预编码上限 {lanes} 路")
 
     def _warm_master_job(self, job: dict) -> int:
         """准备一条任务的主镜头；不遍历另外三路，避免和当前编码抢资源。"""
@@ -2081,6 +2259,64 @@ class JobWorker(QThread):
             self._cut_pool = None
         return state
 
+    def _plan_primary(self, path, info, keys, selection, ranges_text, master):
+        s = self.settings
+        clock_anchor, clock_day0, clock_pairs = None, 0.0, []
+        precision = s.precision_mode
+        if s.time_base == "clock":
+            clock_anchor, precision = self._resolve_clock(path, info, s)
+            if selection:
+                picked_source, (start, end), pair, clock_day0 = selection
+                fps = info.fps_float or 30.0
+                probe = self._probe_for(path, info, fps)
+                if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(picked_source)):
+                    chosen = []
+                    for seconds, guess in zip(pair, (start, end)):
+                        target = clock_day0 + seconds
+                        estimate = clock_anchor.pts_near_epoch(target, guess, info.duration)
+                        chosen.append(find_pts_for_epoch(path, target, estimate,
+                                                         info.duration, fps, probe=probe))
+                    start, end = chosen
+                if start is None or end is None or not 0 <= start < end <= info.duration + 1e-3:
+                    raise RuntimeError("主镜头无法保留所选真实区间，请在主轨重新选段")
+                if callable(probe):
+                    checked = []
+                    for point, original in zip((start, end), pair):
+                        point = round(point * fps) / fps
+                        actual_pts, epoch = probe(point)
+                        checked.append(round(epoch - clock_day0) if epoch is not None
+                                       and abs(actual_pts - point) <= 0.5 / fps + 1e-5 else original)
+                    pair = tuple(checked)
+                ranges, clock_pairs = [(start, end)], [pair]
+                requested_segments = 1
+                precision = "encode"
+            else:
+                ranges_osd = parse_clock_ranges(ranges_text or s.custom_ranges)
+                requested_segments = len(ranges_osd)
+                # 文本时间段按整秒落点。手选跳变段直接保留实际选区。
+                ranges, notes, clock_day0, clock_pairs = clock_ranges_to_pts(
+                    ranges_osd, clock_anchor, info.duration, info.fps_float)
+                for note in notes:
+                    level = "warn" if ("跳过" in note or "收拢" in note or "重叠" in note) else "info"
+                    self.log_signal.emit(level, note)
+                if not ranges:
+                    raise RuntimeError("时间段全部落在视频画面时间范围之外，请核对输入时间")
+            # 录像机中途对时（OSD 跳时）或码流丢帧时，线性锚点会整体偏掉：
+            # 在画面里逐帧找「目标秒」的真实位置，再切
+            # 选中主镜头时必须逐帧落点：主镜头是四路的唯一时间基准。
+            # 自动模式仍可由用户关闭落点以换取速度。
+            if not selection and (s.land_frames or master):
+                ranges, _n, clock_pairs = self._land_ranges(
+                    path, info, clock_anchor, clock_day0, ranges, clock_pairs, "")
+        else:
+            ranges = parse_ranges(ranges_text or s.custom_ranges)
+            requested_segments = len(ranges)
+        segs, stats = plan_ranges(ranges, keys, info.duration, info.fps_float,
+                                  s.snap_policy, precision)
+        if selection:
+            segs = [replace(seg, sample_span=seg.dur) for seg in segs]
+        return segs, stats, clock_anchor, clock_day0, clock_pairs, precision, requested_segments
+
     def _process_file(self, row: int, path: str, job_dir: str = "",
                       ranges_text: str = "", master: str = "",
                       lens_master: str = "") -> bool:
@@ -2146,58 +2382,8 @@ class JobWorker(QThread):
             # 帧率和总帧数 CFR 重编码，后续校验、抽帧也共用该口径。
             info = replace(info, fps=Fraction(self._master["fps"]))
         elif s.segment_mode == "ranges":
-            if s.time_base == "clock":
-                clock_anchor, precision = self._resolve_clock(path, info, s)
-                if selection:
-                    picked_source, (start, end), pair, clock_day0 = selection
-                    fps = info.fps_float or 30.0
-                    probe = self._probe_for(path, info, fps)
-                    if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(picked_source)):
-                        chosen = []
-                        for seconds, guess in zip(pair, (start, end)):
-                            target = clock_day0 + seconds
-                            estimate = clock_anchor.pts_near_epoch(target, guess, info.duration)
-                            chosen.append(find_pts_for_epoch(path, target, estimate,
-                                                             info.duration, fps, probe=probe))
-                        start, end = chosen
-                    if start is None or end is None or not 0 <= start < end <= info.duration + 1e-3:
-                        raise RuntimeError("主镜头无法保留所选真实区间，请在主轨重新选段")
-                    if callable(probe):
-                        checked = []
-                        for point, original in zip((start, end), pair):
-                            point = round(point * fps) / fps
-                            actual_pts, epoch = probe(point)
-                            checked.append(round(epoch - clock_day0) if epoch is not None
-                                           and abs(actual_pts - point) <= 0.5 / fps + 1e-5 else original)
-                        pair = tuple(checked)
-                    ranges, clock_pairs = [(start, end)], [pair]
-                    requested_segments = 1
-                    precision = "encode"
-                else:
-                    ranges_osd = parse_clock_ranges(ranges_text or s.custom_ranges)
-                    requested_segments = len(ranges_osd)
-                    # 文本时间段按整秒落点。手选跳变段直接保留实际选区。
-                    ranges, notes, clock_day0, clock_pairs = clock_ranges_to_pts(
-                        ranges_osd, clock_anchor, info.duration, info.fps_float)
-                    for note in notes:
-                        level = "warn" if ("跳过" in note or "收拢" in note or "重叠" in note) else "info"
-                        self.log_signal.emit(level, note)
-                    if not ranges:
-                        raise RuntimeError("时间段全部落在视频画面时间范围之外，请核对输入时间")
-                # 录像机中途对时（OSD 跳时）或码流丢帧时，线性锚点会整体偏掉：
-                # 在画面里逐帧找「目标秒」的真实位置，再切
-                # 选中主镜头时必须逐帧落点：主镜头是四路的唯一时间基准。
-                # 自动模式仍可由用户关闭落点以换取速度。
-                if not selection and (s.land_frames or master):
-                    ranges, _n, clock_pairs = self._land_ranges(
-                        path, info, clock_anchor, clock_day0, ranges, clock_pairs, "")
-            else:
-                ranges = parse_ranges(ranges_text or s.custom_ranges)
-                requested_segments = len(ranges)
-            segs, stats = plan_ranges(ranges, keys, info.duration, info.fps_float,
-                                      s.snap_policy, precision)
-            if selection:
-                segs = [replace(seg, sample_span=seg.dur) for seg in segs]
+            (segs, stats, clock_anchor, clock_day0, clock_pairs, precision,
+             requested_segments) = self._plan_primary(path, info, keys, selection, ranges_text, master)
         else:
             targets = resolve_targets(s.segment_mode, info.duration, s.seg_length,
                                       s.custom_cuts, info.fps_float)
@@ -2815,7 +3001,7 @@ class JobWorker(QThread):
         return probe
 
     def _fit_master_ranges(self, path: str, info, segments: list[Segment],
-                           clock_sec: dict, day0: float, master_gaps) -> tuple[list[Segment], dict]:
+                           clock_sec: dict, day0: float, master_gaps, *, aligned_out=None) -> tuple[list[Segment], dict]:
         """正式写盘前，先按原范围核对四路，必要时试统一提前 1 秒和 2 秒。"""
         s = self.settings
         fps = info.fps_float
@@ -2847,8 +3033,11 @@ class JobWorker(QThread):
             reference = {"tag": camera_tag(path), "day0": day0, "fps": info.fps,
                          "ranges": [(seg.start, seg.end)], "frames": [seg.frames], "pairs": [pair],
                          "sample_spans": [seg.sample_span]}
+            checked = []
             for source, media, gaps in followers:
-                if self.cancelled:
+                if self.cancelled or (aligned_out is not None and (
+                        self._warm_stop.is_set() or self.ahead_out.stop.is_set()
+                        or self.scan_priority_hold.is_set() or not self._pause.is_set())):
                     return False
                 shortages = []
                 aligned, *_ = self._follow_master(reference, media, source, s, shortages=shortages)
@@ -2857,6 +3046,10 @@ class JobWorker(QThread):
                 follower = aligned[0]
                 if overlaps_filled_gap(gaps, follower.start, follower.end, wall):
                     return False
+                if aligned_out is not None:
+                    checked.append((replace(media, fps=info.fps), follower))
+            if aligned_out is not None:
+                aligned_out.extend(checked)
             return True
 
         fitted = []
@@ -3471,6 +3664,27 @@ class JobWorker(QThread):
         launch_lock = threading.Lock()
         first_launch_seen = False
 
+        # 同镜头的多段可并发、乱序完成，按每段时长累计增量，重试不重复计入。
+        progress_job = self._progress_job
+        durations = {r.seg_index: max(0.001, r.duration) for r in rows}
+        span = sum(durations.values()) or 1.0
+        pending_ids = {item[0].idx for item in pending}
+        encoded = {idx: float(idx not in pending_ids) for idx in durations}
+        extracted = dict.fromkeys(durations, 0.0)
+        totals = [sum(durations[i] * v for i, v in encoded.items()), 0.0]
+        progress_lock = threading.Lock()
+
+        def report(idx, fraction, stage=0):
+            values = extracted if stage else encoded
+            with progress_lock:
+                value = min(1.0, max(0.0, fraction))
+                if value <= values[idx]:
+                    return
+                totals[stage] += durations[idx] * (value - values[idx])
+                values[idx] = value
+                self.camera_progress.emit(progress_job, row, totals[0] / span,
+                                          totals[1] / span if do_frames else -1.0)
+
         def _phase_add(name: str, seconds: float) -> None:
             if phase_stats is None:
                 return
@@ -3517,9 +3731,15 @@ class JobWorker(QThread):
                             self._media_seconds += seconds - last_position
                     last_position = seconds
                     self._emit_segment_activity(seconds)
+                    position = seconds - seg.ts_base if s.keep_pts and seconds >= seg.ts_base else seconds
+                    report(seg.idx, position / max(0.001, seg.dur))
 
                 hard_scale = 1.0
-                for attempt in (1, 2):
+                reused = (precision == "encode" and self.ahead_in is not None
+                          and self.ahead_in.claim(info, seg, ext, s, out_path, progress))
+                if reused:
+                    self.log_signal.emit("info", f"{os.path.basename(info.path)} 已接收预编码视频，继续校验")
+                for attempt in (() if reused else (1, 2)):
                     requested_at = time.monotonic()
                     rc, err = run_segment(
                         info, seg, out_path, ext, s,
@@ -3558,6 +3778,13 @@ class JobWorker(QThread):
                     r.error = ("磁盘已满，写入失败：请把输出目录换到空间充足的磁盘后重跑"
                                if _is_disk_full(msg) or _is_disk_full(err) else msg)
                     return r
+                report(seg.idx, 1.0)
+                if (self.ahead_out and len(rows) == 1 and not self.cancelled
+                        and not self.scan_priority_hold.is_set() and self._pause.is_set()):
+                    try:
+                        self.ahead_out.offer(finished=row)
+                    except Exception as exc:
+                        self.log_signal.emit("warn", f"预编码未启动，下一条正常处理：{exc}")
                 update_row_from_file(r, out_path)
                 r.status = "done"
                 # 校验首帧 PTS 要按实际写入的时间轴：keep_pts=True 时是画面时间当天秒，
@@ -3587,7 +3814,8 @@ class JobWorker(QThread):
 
         total_segs = max(1, len(rows))
         done_segs = 0
-        self.seg_progress.emit(row, 0, total_segs)   # 本文件开跑：界面百分比归零
+        self.camera_progress.emit(progress_job, row, totals[0] / span, 0.0 if do_frames else -1.0)
+        self.seg_progress.emit(row, 0, total_segs)
 
         pool = self._cut_pool or ThreadPoolExecutor(max_workers=4)
         queue = deque(sorted(pending, key=lambda item: item[0].idx))
@@ -3671,11 +3899,14 @@ class JobWorker(QThread):
                     if seg is not None:
                         frames_started_at = time.monotonic()
                         self._file_state.reserved_start = starts.get(seg_index)
+                        self._file_state.frame_progress = lambda f, idx=seg_index: report(idx, f, 1)
                         try:
                             self._extract_one(row, info, seg, r, frames_root, job_dir,
                                               meta_dir, frames_log_dir)
                         finally:
                             self._file_state.reserved_start = None
+                            self._file_state.frame_progress = None
+                        report(seg_index, 1.0, 1)
                         _phase_add("抽帧", time.monotonic() - frames_started_at)
                         for name, seconds in self._last_extract_timings.items():
                             _phase_add(f"抽帧-{name}", seconds)
@@ -3886,6 +4117,7 @@ class JobWorker(QThread):
                     seq_start=seq_start,
                     on_note=lambda msg: self.log_signal.emit("info", msg),
                     segment_source=preferred_segment,
+                    on_progress=getattr(self._file_state, "frame_progress", None),
                 )
 
             try:

@@ -29,10 +29,11 @@ from PyQt6.QtWidgets import QApplication                       # noqa: E402
 
 from src.config import Settings                                 # noqa: E402
 from src.manifest import SegmentRow                             # noqa: E402
+from src.probe import MediaInfo
 from src.planner import PlanStats, Segment                      # noqa: E402
 from src.phase_policy import detect_phase_profile                # noqa: E402
 from src.proc_guard import GATE, encode_threads, limit, set_limit      # noqa: E402
-from src.worker import JobWorker, OsdUnreadableError             # noqa: E402
+from src.worker import EncodeAhead, JobWorker, OsdUnreadableError             # noqa: E402
 
 _app = QApplication.instance() or QApplication([])
 
@@ -75,6 +76,130 @@ class PipelineTest(unittest.TestCase):
         # 直连：测试里没有事件循环，排队投递的信号收不到
         self.w.log_signal.connect(lambda lv, m: self.logs.append(f"[{lv}] {m}"),
                                   Qt.ConnectionType.DirectConnection)
+
+    def _ahead_fixture(self):
+        os.makedirs(os.path.join(self.tmp, "_记录"), exist_ok=True)
+        self.settings.hardware_encoder = "h264_nvenc"
+        info = SimpleNamespace(path=self.source, fps=Fraction(30), fps_float=30.0, has_audio=False)
+        job = {"master": self.source, "ranges": "00:00:01-00:00:02"}
+        ahead = EncodeAhead(self.tmp, [self.source], job)
+        self.addCleanup(ahead.cancel)
+        return ahead, info, job
+
+    def test_next_plan_checks_four_views_and_reserves_capacity(self):
+        ahead, info, job = self._ahead_fixture()
+        w = self.w
+        w.files = [self.source, "右.mp4", "前.mp4", "后.mp4"]
+        w.ahead_out = EncodeAhead(self.tmp, w.files, job)
+        self.addCleanup(w.ahead_out.cancel)
+        w.settings.precision_mode = "encode"
+        w.settings.extract_frames = False
+        w._runtime_concurrency = 4
+        w._master = {"tag": "当前"}
+        def media(path):
+            return MediaInfo(path, 60.0, 0.0, Fraction(30), 1920, 1536, "h264", "",
+                             "yuv420p", Fraction(1, 90000), 1800, 0, False, "mp4", 1000), [], {}, {}
+        with mock.patch.object(w, "_source_media", side_effect=media), mock.patch.object(
+                w, "_resolve_clock", return_value=(mock.Mock(ok=True), "encode")), mock.patch(
+                "src.worker.clock_ranges_to_pts", return_value=([(1, 2)], [], 0, [(1, 2)])), mock.patch.object(
+                w, "_land_ranges", return_value=([(1, 2)], 0, [(1, 2)])), mock.patch.object(
+                w, "_follow_master", return_value=([_seg(1)],)) as follow, mock.patch(
+                "src.worker.read_join_gaps", return_value=[]), mock.patch("src.worker.free_gb", return_value=99), mock.patch(
+                "src.worker.GATE", heavy_capacity=4, gpu_sessions=4):
+            w._prepare_next_encode(job)
+        self.assertEqual(follow.call_count, 3)
+        self.assertEqual(w._master, {"tag": "当前"})
+        self.assertEqual(len(w.ahead_out.plans), 2)
+        self.assertFalse(w.ahead_out.entries)
+
+    def test_cancel_inflight_ahead_cleans_private_file(self):
+        ahead, info, job = self._ahead_fixture()
+        started = threading.Event()
+        def early(args, cancel, **kwargs):
+            with open(args[-1], "wb") as f:
+                f.write(b"partial")
+            started.set()
+            cancel.wait(2)
+            return -2, ""
+        with mock.patch("src.worker.run_ffmpeg", early):
+            ahead.offer(finished=0)
+            ahead.offer(plans=[(info, _seg(1), "mp4", self.settings)])
+            future, path, _ = next(iter(ahead.entries.values()))
+            self.assertTrue(started.wait(2))
+            ahead.cancel()
+            self.assertFalse(future.result(timeout=3))
+            for _ in range(100):
+                if not os.path.exists(path):
+                    break
+                time.sleep(0.01)
+            self.assertFalse(os.path.exists(path))
+
+    def test_ahead_waits_for_encode_then_overlaps_extraction(self):
+        ahead, info, job = self._ahead_fixture()
+        seg = _seg(1)
+        self.w.ahead_out = ahead
+        ahead.offer(plans=[(info, seg, "mp4", self.settings)])
+        self.assertFalse(ahead.entries)
+        started, release = threading.Event(), threading.Event()
+        def early(args, **kwargs):
+            started.set()
+            release.wait(3)
+            with open(args[-1], "wb") as f:
+                f.write(b"next")
+            return 0, ""
+        def encode(info, seg, path, *args, **kwargs):
+            with open(path, "wb") as f:
+                f.write(b"current")
+            return 0, ""
+        def extract(*args, **kwargs):
+            self.assertTrue(started.wait(2))
+            release.set()
+        out = os.path.join(self.tmp, "current.mp4")
+        row = _row(1, self.tmp)
+        with mock.patch("src.worker.run_ffmpeg", early), mock.patch(
+                "src.worker.run_segment", encode), mock.patch.object(self.w, "_extract_one", extract):
+            self.w._run_pipeline(0, info, [row], [(seg, out, "current.mp4", row)],
+                                 {1: seg}, self.tmp, "encode", self.tmp,
+                                 os.path.join(self.tmp, "img"), self.tmp, self.tmp, True)
+        self.assertTrue(release.is_set())
+        self.assertTrue(ahead.matches(self.tmp, [self.source], job))
+        self.assertFalse(ahead.matches(self.tmp, [self.source], dict(job, ranges="other")))
+        self.w.ahead_in, self.w.ahead_out = ahead, None
+        target = os.path.join(self.tmp, "next.mp4")
+        row = _row(1, self.tmp)
+        with mock.patch("src.worker.run_segment") as again:
+            self.w._run_pipeline(0, info, [row], [(seg, target, "next.mp4", row)],
+                                 {1: seg}, self.tmp, "encode", self.tmp,
+                                 os.path.join(self.tmp, "img"), self.tmp, self.tmp, False)
+            again.assert_not_called()
+        self.assertEqual(row.status, "done")
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), b"next")
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "_记录")), [])
+
+    def test_ahead_rejects_changed_settings_source_and_cancel(self):
+        ahead, info, job = self._ahead_fixture()
+        seg = _seg(1)
+        def early(args, **kwargs):
+            with open(args[-1], "wb") as f:
+                f.write(b"next")
+            return 0, ""
+        with mock.patch("src.worker.run_ffmpeg", early):
+            ahead.offer(finished=0)
+            ahead.offer(plans=[(info, seg, "mp4", self.settings)])
+            future, path, _ = next(iter(ahead.entries.values()))
+            self.assertTrue(future.result(timeout=3))
+        target = os.path.join(self.tmp, "test.mp4")
+        self.settings.encoder_profiles["h264_nvenc"]["preset"] = "p5"
+        self.assertFalse(ahead.claim(info, seg, "mp4", self.settings, target, mock.Mock()))
+        self.settings.encoder_profiles["h264_nvenc"]["preset"] = "p6"
+        with open(self.source, "ab") as f:
+            f.write(b"changed")
+        self.assertFalse(ahead.claim(info, seg, "mp4", self.settings, target, mock.Mock()))
+        ahead.cancel()
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(target))
+        self.assertFalse(ahead.matches(self.tmp, [self.source], job))
 
     def test_priority_waits_for_all_started_segments_and_blocks_refill(self):
         w = self.w
@@ -187,6 +312,10 @@ class PipelineTest(unittest.TestCase):
         seg, row = _seg(1), _row(1, self.tmp)
         out = os.path.join(self.tmp, "seg0001.mp4")
         heartbeats: list[float] = []
+        fractions = []
+        self.w.camera_progress.connect(
+            lambda job, camera, encoded, frames: fractions.append(encoded),
+            Qt.ConnectionType.DirectConnection)
         self.w.segment_activity.connect(
             lambda: heartbeats.append(time.monotonic()),
             Qt.ConnectionType.DirectConnection)
@@ -207,6 +336,7 @@ class PipelineTest(unittest.TestCase):
                 self.tmp, self.tmp, False)
 
         self.assertEqual(len(heartbeats), 1)
+        self.assertEqual(fractions, [0.0, 0.5, 1.0])
         self.assertEqual(row.status, "done")
 
     def test_detail_settings_take_effect_at_next_task_boundary(self):

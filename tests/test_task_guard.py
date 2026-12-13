@@ -647,6 +647,30 @@ class TaskGuardTest(unittest.TestCase):
             w._merge_queue.clear()
             w._clock_single_inflight.clear()
 
+    def test_preview_clock_does_not_block_output(self):
+        w = self.w
+        w.files = ["a", "b"]
+        with mock.patch.object(w._scan_pool, "start") as start:
+            for path in w.files:
+                w._load_clock(path)
+                self.assertFalse(start.call_args.args[0].scan)
+        self.assertEqual(w._clock_single_inflight, set(w.files))
+        self.assertFalse(w._scan_busy())
+        self.assertFalse(w._needs_set_output_queue())
+        w._jobs = [{"no": 1, "ranges": "09:01:28-09:02:36"}]
+        with mock.patch.object(w, "_start_job_with_feedback") as launch:
+            w.start_unstarted_jobs()
+            launch.assert_called_once_with(0, retry=False)
+
+    def test_explicit_clock_scan_still_blocks_output(self):
+        w = self.w
+        with mock.patch.object(w._scan_pool, "start") as start:
+            w._load_clock("a", force=True)
+            self.assertTrue(start.call_args.args[0].scan)
+            self.assertTrue(w._scan_busy())
+            w._on_clock_error("a", "取消")
+            self.assertFalse(w._scan_busy())
+
     def test_merge_drains_four_without_starting_fifth(self):
         w = self.w
         w.settings.parallel_scan = True
@@ -868,6 +892,50 @@ class TaskGuardTest(unittest.TestCase):
         args, options = queued_worker.call_args
         self.assertEqual((args[0], args[2]), ([str(right)], roots[1]))
         self.assertEqual(options["jobs"][0]["name"], "新套准备")
+
+    def test_queue_pause_cancels_only_early_encode(self):
+        w = self.w
+        w._pending_job_rows.append(1)
+        ahead = mock.Mock()
+        w._ahead = ahead
+        with mock.patch.object(w, "worker") as worker:
+            w.toggle_batch_queue_pause()
+            ahead.cancel.assert_called_once()
+            self.assertIsNone(w._ahead)
+            worker.pause.assert_not_called()
+            worker.cancel.assert_not_called()
+            self.assertEqual(list(w._pending_job_rows), [1])
+
+    def test_batch_hands_early_encode_to_matching_next_worker(self):
+        w = self.w
+        source = Path(self.tmp) / "前_merged.mp4"
+        source.touch()
+        w.files = [str(source)]
+        w.ed_out.setText(str(Path(self.tmp) / "输出"))
+        w._jobs = [
+            {"no": 1, "name": "一", "master": str(source), "ranges": "00:00:01-00:00:02"},
+            {"no": 2, "name": "二", "master": str(source), "ranges": "00:00:03-00:00:04"},
+        ]
+        w._pending_job_rows.append(1)
+        w._set_performance_mode("custom")
+        w.sp_conc.setValue(4)
+        w.cmb_encoder.setCurrentIndex(w.cmb_encoder.findData("h264_nvenc"))
+        try:
+            with mock.patch("src.ui.main_window.JobWorker") as worker, mock.patch(
+                    "src.ui.main_window.selected_encoder", return_value="h264_nvenc"):
+                w._start_task("both", only_row=0)
+                ahead = w._ahead
+                self.assertIsNotNone(ahead)
+                self.assertIs(worker.return_value.ahead_out, ahead)
+                w.worker = None
+                w._pending_job_rows.clear()
+                worker.return_value = mock.Mock()
+                w._start_task("both", only_row=1)
+                self.assertIs(worker.return_value.ahead_in, ahead)
+                self.assertIsNone(w._ahead)
+        finally:
+            w.worker = None
+            w._task_progress_active = False
 
     def test_segment_queue_passes_next_job_for_prefetch_only(self):
         w = self.w

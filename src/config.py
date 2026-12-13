@@ -186,10 +186,10 @@ def load_settings() -> Settings:
         # 绝对 PTS 会写成很大的 start_time，部分播放器会黑屏或打不开。
         # 旧配置统一迁到 0 起点；需要核对播放器时间轴时仍可在界面临时开启。
         s.keep_pts = False
-    if previous_rev < 6:
-        # 预览代理改为按需生成：启动默认原画，用户手动切 540p/720p/1080p
-        # 时才为该素材创建代理。
-        s.preview_quality = 0
+    # 低画质只用于当前预览，启动时不自动生成代理。
+    s.preview_quality = 0
+    if isinstance(s.custom_performance_profile, dict):
+        s.custom_performance_profile.pop("preview_quality", None)
     if "task_sheet_pinned" not in data and s.task_sheet_path:
         # 旧版“保存本次路径”没有单独锁定字段；迁移时按已固定处理。
         s.task_sheet_pinned = True
@@ -248,7 +248,7 @@ def set_sampling_arg(s: Settings, value: float) -> None:
 def save_settings(s: Settings) -> None:
     try:
         with open(config_path(), "w", encoding="utf-8") as f:
-            json.dump(asdict(s), f, ensure_ascii=False, indent=2)
+            json.dump(dict(asdict(s), preview_quality=0), f, ensure_ascii=False, indent=2)
     except Exception:
         pass
 

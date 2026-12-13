@@ -277,13 +277,42 @@ class JobProgressUiTest(unittest.TestCase):
         activate.assert_called_once_with("idle", log=False)
         later.assert_called_once_with(40, w._continue_work_queue)
 
-    def test_phase_watchdog_cancels_segment_after_30s_without_progress(self):
+    def test_phase_watchdog_keeps_segment_while_ffmpeg_alive(self):
+        """扫描/预检类 ffmpeg 不产生 UI 进度信号时，不应误杀整批任务。"""
         w = self.w
         worker = mock.Mock()
         w.worker = worker
         w._active_phase = "segment"
         w._phase_progress_at["segment"] = time.monotonic() - 31.0
-        with mock.patch.object(w, "log"):
+        with mock.patch("src.proc_guard.live_pids", return_value=[(123, "probe", 1.0)]), \
+                mock.patch.object(w, "log") as log:
+            w._phase_watchdog()
+        worker.cancel.assert_not_called()
+        log.assert_not_called()
+        self.assertGreater(w._phase_progress_at["segment"], time.monotonic() - 1.0)
+        w.worker = None
+
+    def test_phase_watchdog_only_warns_without_ffmpeg_at_60s(self):
+        w = self.w
+        worker = mock.Mock()
+        w.worker = worker
+        w._active_phase = "segment"
+        w._phase_progress_at["segment"] = time.monotonic() - 61.0
+        with mock.patch("src.proc_guard.live_pids", return_value=[]), \
+                mock.patch.object(w, "log") as log:
+            w._phase_watchdog()
+        worker.cancel.assert_not_called()
+        log.assert_called_once()
+        w.worker = None
+
+    def test_phase_watchdog_cancels_segment_after_180s_idle_without_ffmpeg(self):
+        w = self.w
+        worker = mock.Mock()
+        w.worker = worker
+        w._active_phase = "segment"
+        w._phase_progress_at["segment"] = time.monotonic() - 181.0
+        with mock.patch("src.proc_guard.live_pids", return_value=[]), \
+                mock.patch.object(w, "log"):
             w._phase_watchdog()
         worker.cancel.assert_called_once_with()
         w.worker = None
@@ -651,6 +680,27 @@ class JobProgressUiTest(unittest.TestCase):
         show.assert_called_once_with(0)
         w._background_session = None
 
+    def test_parallel_camera_progress_keeps_all_rows_until_finalization(self):
+        w = self.w
+        w._on_task_started(0, 2)
+        for row in range(4):
+            w._on_camera_progress(0, row, 0.6, 0.0)
+        self.assertEqual(w._task_progress_values[0], 50)
+        w._on_seg_progress(1, 0, 1)
+        w._on_camera_progress(0, 1, 0.2, 0.0)
+        self.assertEqual(w._task_progress_values[0], 50)
+        w._on_camera_progress(0, 1, 1.0, 1.0)
+        self.assertEqual(w._task_progress_values[0], 61)
+        for row in range(4):
+            w._on_file_done(row, True, "")
+        self.assertEqual(w._task_progress_values[0], 99)
+        self.assertEqual(w.lbl_seg_pct.text(), "99%")
+        w._on_task_finished(0, "completed")
+        self.assertEqual(w._task_progress_values[0], 100)
+        w._on_task_started(1, 2)
+        w._on_camera_progress(0, 1, 1.0, 1.0)
+        self.assertEqual(w._task_progress_values[1], 0)
+
     def test_row_and_total_progress_follow_task_processing(self):
         self.w._on_task_started(0, 2)
         self.w._on_seg_progress(0, 2, 4)
@@ -672,7 +722,7 @@ class JobProgressUiTest(unittest.TestCase):
         self.w._on_task_started(1, 2)
         for row in range(4):
             self.w._on_file_done(row, False, "test")
-        self.assertEqual(self.w.tbl_jobs.item(1, 5).text(), "100%")
+        self.assertEqual(self.w.tbl_jobs.item(1, 5).text(), "99%")
         self.assertEqual(self.w.progress.value(), 62)
         self.assertIn("总 62%", self.w.progress.format())
         self.assertIn("当前", self.w.progress.format())
@@ -1170,6 +1220,42 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertTrue(w.cmb_encoder.isEnabled())
         # 自动档不再改预览画质，自定义时选的 720p 保持不变。
         self.assertEqual(w.vplayer.quality_height(), 720)
+
+    def test_performance_switch_during_batch(self):
+        w = self.w
+        work = _SetOutput(("a.mp4",), "a", [], [], replace(w.settings, extract_frames=False))
+        worker = mock.Mock()
+        worker.performance_pending.return_value = True
+        with mock.patch.object(w, "_batch_run_active", True), mock.patch.object(
+                w, "worker", worker), mock.patch.object(w, "_save_set_queue"):
+            w._set_work.append(work)
+            for index, mode in ((1, "custom"), (0, "auto")):
+                w.perf_menu.actions()[index].trigger()
+                self.assertEqual(w.settings.performance_mode, mode)
+                self.assertTrue(w.perf_menu.actions()[index].isChecked())
+                self.assertIn("下条生效", w.btn_perf.text())
+                self.assertEqual(work.settings.performance_mode, mode)
+                self.assertFalse(work.settings.extract_frames)
+                self.assertEqual(worker.queue_detail_settings.call_args.args[0]["performance_mode"], mode)
+                worker.set_runtime_concurrency.assert_called()
+            w._set_work.clear()
+
+    def test_performance_redetect_background(self):
+        w = self.w
+        with mock.patch("src.ui.main_window.benchmark_auto_encoder", return_value="cpu"), mock.patch.object(
+                w, "_batch_run_active", True):
+            for cancel in (True, False):
+                w._set_performance_mode("custom")
+                w._set_performance_mode("redetect")
+                self.assertIn("检测中", w.btn_perf.text())
+                if cancel:
+                    w._set_performance_mode("custom")
+                for _ in range(50):
+                    QTest.qWait(20)
+                    if not w._performance_detecting:
+                        break
+                self.assertFalse(w._performance_detecting)
+                self.assertEqual(w.settings.performance_mode, "custom" if cancel else "auto")
 
     def test_auto_budget_preserves_selected_encoder(self):
         w = self.w
@@ -1683,6 +1769,26 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertFalse(loaded.keep_pts)
         self.assertEqual(loaded.settings_rev, 6)
         self.assertEqual(loaded.preview_quality, 0)
+
+    def test_original_preview_on_restart_and_task_change(self):
+        path = os.path.join(self.tmp, "settings.json")
+        data = {"settings_rev": 6, "preview_quality": 540,
+                "custom_performance_profile": {"preview_quality": 720}}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        with mock.patch("src.config.config_path", return_value=path):
+            loaded = load_settings()
+        self.assertEqual(loaded.preview_quality, 0)
+        self.assertNotIn("preview_quality", loaded.custom_performance_profile)
+        w = self.w
+        self.assertEqual(w._settings_from_queue(data).preview_quality, 0)
+        w._apply_set_settings(data)
+        self.assertEqual(w.vplayer.quality_height(), 0)
+        w.vplayer.set_quality(540)
+        w._on_preview_quality(540)
+        w._reset_preview_quality(reopen=True)
+        self.assertEqual(w.settings.preview_quality, 0)
+        self.assertEqual(w.vplayer.quality_height(), 0)
 
     def test_preview_quality_change_cancels_previous_proxy(self):
         w = self.w

@@ -280,7 +280,7 @@ def extract_segment_dense(source: str, seg: Segment, frames_dir: str,
                           scale: str | None = None, ext: str = ".jpg",
                           fps: float = 30.0, log_path: str | None = None,
                           cancel: threading.Event | None = None,
-                          sampling_duration: float | None = None) -> dict:
+                          sampling_duration: float | None = None, on_progress=None) -> dict:
     """一次解码抽完一整段。返回 {ok, files, pts, error}；失败由调用方回退稀疏。"""
     if len(offsets) < 2 or fps <= 0:
         return {"ok": False, "files": [], "pts": [], "error": "可用采样点太少"}
@@ -302,6 +302,8 @@ def extract_segment_dense(source: str, seg: Segment, frames_dir: str,
     args.append(pattern)
     try:
         rc, err = run_ffmpeg(args, log_path=log_path, cancel=cancel,
+                             on_progress=(lambda t: on_progress(min(1.0, t / max(span, 0.001))))
+                             if on_progress else None,
                              stall_timeout=30.0, kind="extract",
                              io_paths=(source, frames_dir), tag="dense")
     except Exception as exc:  # noqa: BLE001
@@ -491,7 +493,7 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
                      if segment_source else seg)
         dense_started = time.monotonic()
         dense = extract_segment_dense(dense_source, dense_seg, frames_dir, offs, quality, scale,
-                                      ext, fps, log_path, cancel, span)
+                                      ext, fps, log_path, cancel, span, on_progress=on_progress)
         timings["密集解码"] = time.monotonic() - dense_started
         gate_started = time.monotonic()
         items, note = _gate_dense(dense, seqs, offs, dense_source, dense_seg, frames_dir,

@@ -1,5 +1,48 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-13 发布准备 v2.1.6
+
+- 更新自动性能检测与切换、原画预览、分段队列和四路分段抽帧进度。同套跨任务预编码沿用 P6，实际吞吐增益待实机测量。
+- 单文件版和目录版均通过自检，已替换本地 dist，核对两份 EXE 和 346 个依赖文件。旧版备份位于 build/release216/previous。
+- 分模块回归及复测共 818 项通过、1 项失败。多段补帧用例将单段待调整 JSON 传给仅接收目录的 job_dirs，旧版 worker 同样失败。保留测试，后续核对单段重试入口和其他段的文件完整性。
+
+## 2026-12-13 本地 2.1.5 同套跨任务预编码（仅源码）
+
+- 同套相邻单区间 NVENC 任务在主镜头确定后预先核对下一条四路切点。当前各路单段编码结束后，最多提前编码下一条两路，与本条抽帧、OSD 验收和报表重叠。沿用原有媒体、磁盘、GPU 上限和画质参数。
+- 临时视频位于本套 _记录/.next-* 独立目录。正式任务重新规划，匹配素材套、源文件大小/修改时间和完整编码命令后接收，再执行原校验。暂停队列、退出、任务不匹配时取消临时工作。异步清理仅针对本轮临时文件和对应空目录。
+- 277 项回归及另 1 项界面交接测试通过，含模拟编码重叠、落点规划、参数或源文件变化、取消。未跑真实长片提速对比。强制结束进程可能留下临时文件，下次不会自动认领。未关闭原程序、未打包、未推送，dist 仍为阶段看门狗修复版。下次验证比较同素材连续任务实际墙钟耗时和预编码接收日志。
+
+## 2026-12-13 本地 2.1.5 分段进度（仅源码）
+
+- 编码按 FFmpeg 媒体时间累计，各镜头按段时长汇总，抽帧使用密集解码时间或稀疏完成比例。规划、编码、抽帧、验收初始权重分别为 5%、75%、15%、5%，按本轮近期任务耗时修正。终态前最多显示 99%。
+- 194 项相关回归通过，修正单镜头完成时日志百分比跳到 100% 后复测 37 项通过。未打包、未推送，dist 仍是看门狗修复版。待实际长片验证。未改编码档位，后续可同片对比 P5 和 P6。
+
+## 2026-12-13 本地 2.1.5 阶段看门狗误判修复（当前 dist 以此节为准）
+
+- 现象：11:26 启动的单文件版处理 141 套真实素材时，11:27:17、11:28:02 两次记录「segment 阶段连续 30 秒无进度，看门狗处理疑似卡死」并各自发出「正在停止，等待当前 ffmpeg 退出…」。同一时段 ffmpeg 仍在执行 `-skip_frame nokey … showinfo` 的时钟采样，`landing_cache.sqlite3` 持续写入，任务并未真卡死。
+- 根因：`src/ui/main_window.py` 的 `_phase_watchdog` 在 busy 且 30 秒没有 UI 心跳时直接 `worker.cancel()`。阶段心跳只来自编码进度 `segment_activity`、`seg_progress`、`overall`、`_worker_log` 和两次预规划信号；全片时钟扫描、端点预规划、OSD 验收等静默长阶段不产生这些信号。单进程卡死实际由 `src/ffmpeg_bin.py` 的 `supervise`（`-progress pipe:1` 每 0.5 秒心跳，stall/hard 超时终止并由 worker 重试）负责，UI 层 30 秒整批取消属于重复且过激的判定。11:27:17 切换性能档位触发 `_publish_performance` 重设闸门，只是延长静默期的诱因。
+- 修复：阶段看门狗判定前先查 `src/proc_guard.py:live_pids()`；有登记的媒体进程则只把心跳续期、不写警告、不取消。无进程时连续 60 秒才限频提示一次，连续 180 秒完全静默才对 segment 调 `worker.cancel()`、对 merge 取消各 runner。分段与合并共用新逻辑，`_activate_phase` 会清掉提示时间戳。底层 ffmpeg 看门狗与重试机制未改。
+- 测试：`tests/test_job_progress_ui.py` 把原「30 秒无进度即取消」用例改为三项——有 ffmpeg 存活不取消且续期、无 ffmpeg 60 秒仅警告、无 ffmpeg 180 秒才取消。界面回归 104 项通过，源码语法检查通过。
+- 打包：用当前源码重新执行 `python -m PyInstaller sentinel.spec --noconfirm --distpath build/phase-watchdog-fix/pkg --workpath build/phase-watchdog-fix/work`。替换前把 11:12 版完整备份到 `build/phase-watchdog-fix/previous`。新包不再收集 45 个 UCRT/API-set DLL（`api-ms-win-*.dll`、`ucrtbase.dll`），dist 中同名残留已按清单精确删除，备份中可恢复；替换后 `dist/哨兵分段抽帧/_internal` 303 个文件与候选包清单完全一致，两版 EXE 哈希也与候选包一致。
+- 自检：源码 `python -B main.py --selftest`、dist 目录版 EXE、仅含单文件 EXE 的 `build/phase-watchdog-fix/solo` 三处均为 2.1.5 / selftest=OK（缺少那 45 个 DLL 不影响启动，系统 UCRT 提供）。
+- 当前 dist：单文件 234922786 字节 SHA256 `1B1B0DE3691F334EB5A3FC77EDCE8AD11AB813F628BB0F137F274618E56446B2`；目录版 EXE 8049283 字节 SHA256 `9E239E3DC99BBC23DF65969D5297B0C3D0063E1BE36233F015796F611E0DDCCA`。前一节 11:12 版的哈希已作废。
+- 回退：退出程序，把 `build/phase-watchdog-fix/previous` 内单文件放回 `dist`、目录版整体放回 `dist/哨兵分段抽帧`（该备份自带旧版 45 个 DLL），配置及 `_记录` 按原位恢复。
+- 状态与待办：仅本地更新，未提交、未推送；旧 EXE 已退出，重新双击 dist 单文件版即加载修复。仍需用 141 套真实长片复跑确认不再误报；`live_pids()` 包含预览与探测进程，这些进程长期存活会推迟兜底取消，属于已接受的权衡；依赖版本与 lock 不一致、异机长片压测沿用前节。
+
+## 2026-12-13 本地 2.1.5 打包收尾（队列/预览修复）
+
+- 11:10 那次打包的 PyInstaller 构建实际已完成，中断在收尾：产物在 `build/queue-preview-fix/pkg`，单文件版已跑过自检，但未替换 dist、未写记录。本次补完：先把原 dist 两版产物完整备份到 `build/queue-preview-fix/previous`（767 MB，含单文件、目录版及其 logs），再替换 dist 两个固定产物；未动配置、任务快照和输出数据。本次未改源码。
+- 验证：源码 `python -B main.py --selftest`、dist 目录版 EXE、仅含单文件 EXE 的 `build/queue-preview-fix/solo` 三处均为 2.1.5 / selftest=OK；相关回归 251 项通过（QT_QPA_PLATFORM=offscreen，287.6 秒）。目录版 `_internal` 346 个文件，与候选包清单无差异；替换后 dist 两版哈希与候选包完全一致。
+- 单文件 233379377 字节 SHA256 `058D4688872265166DF1BA6CE423D76E6186B38C8D877527D038F4E1E8796E3B`；目录版 EXE 8048784 字节 SHA256 `0A362E775FF3F1FBBB8F67650A2607454D5B6E8D93EF257DF5B76C5461E99116`。
+- 环境沿用 Windows x64 / Python 3.11.9 / PyQt6 6.12.1 / PyInstaller 6.22.3，产物目录为 `build/queue-preview-fix/pkg`，工作目录为 `build/queue-preview-fix/work`；重建请另选空目录。
+- 回退：退出程序，将 previous 内单文件放回 `dist`、目录版 EXE 与 `_internal` 放回 `dist/哨兵分段抽帧`，配置及输出目录 `_记录` 按原位恢复。本次仅本地更新，未提交、未推送，未做真实素材或异机长片验证。
+- 待跟踪：本机 cv2 5.0.0、onnxruntime 1.31.1 与 `requirements-windows-x64.lock.txt`（opencv-python 5.1.0.95、onnxruntime 1.32.0）及 2.1.3 交接记录不一致，异机复现前需核对依赖；后台测速精度、NVENC/AMF 在本机未通过等事项沿用前节。
+
+## 2026-12-13 本地 2.1.5 性能切换修复
+
+- 运行中切换自动和自定义立即调整并发，编码参数从下一条任务生效。重新检测改为后台测速，切换档位时丢弃未完成的测速结果。
+- 本地包在 build/performance-local/pkg，未替换 dist，未推送。101 项界面测试及两版 EXE 自检通过。后台测速使用模拟测试，待真实素材验证负载下的测速精度。
+
 ## 2026-12-13 2.1.4 → 2.1.5
 
 - main 的本次发行包含 2.1.2 之后的本地改动。分段页新增任务后批量按钮优先提交未开始项，原批次和队列保持暂停或运行状态。原窗口退出后重新打开 dist/哨兵分段抽帧_单文件.exe 生效。

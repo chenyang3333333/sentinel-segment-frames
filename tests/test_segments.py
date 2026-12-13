@@ -11,11 +11,12 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication              # noqa: E402
+from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from src.clock import ClockAnchor                      # noqa: E402
 from src.paths import config_dir                       # noqa: E402
@@ -53,6 +54,9 @@ class SegmentSelectionTest(unittest.TestCase):
         from tests._isolate_session import isolate
         isolate(self)
         self.w = MainWindow()
+        self.enterContext(patch.object(self.w, "_ask_delete_job_outputs",
+                                       return_value=QMessageBox.StandardButton.Yes))
+        self.enterContext(patch.object(self.w, "_trash_job_outputs", return_value=True))
         w = self.w
         w.cur_path = os.path.join(tempfile.gettempdir(), "fake.mp4")
         w.cur_info = _FakeInfo()

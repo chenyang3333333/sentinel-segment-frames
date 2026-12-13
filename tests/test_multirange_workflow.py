@@ -14,7 +14,7 @@ from src.config import Settings
 from src.extractor import ExtractResult, extract_segment
 from src.ffmpeg_bin import run_ffmpeg
 from src.manifest import load_payload
-from src.pending import find_descriptors, read_descriptor
+from src.pending import descriptor_base, find_descriptors, read_descriptor
 from src.probe import count_packets
 from src.verify import audit_batch_output, manifest_dirs
 from src.worker import JobWorker
@@ -80,24 +80,29 @@ class MultiRangeWorkflowTest(unittest.TestCase):
             # 新版采用原地待调整标记：未通过的段仍保留正式文件，便于原位修复，
             # 不再把整段视频搬出正式目录。
             self.assertEqual(len(all_files), 8)
-            good = [path for path in all_files
-                    if count_packets(str(path)) == 30]
+            pending = {key: (Path(descriptor_base(loc)) / read_descriptor(loc)["pending_file"]).resolve()
+                       for key, loc in descriptors.items()}
+            self.assertEqual(len(set(pending.values())), 3)
+            self.assertTrue(set(pending.values()).issubset(set(all_files)))
+            for index in (1, 2):
+                self.assertEqual(count_packets(str(pending["前置左对应", index])), 30)
+            good = [path for path in all_files if path not in pending.values()]
             self.assertEqual(len(good), 5)
             self.assertTrue(all(count_packets(str(f)) == 30 for f in good))
             self.assertTrue((root / "前" / "前置右对应" / "动作_段0001.mp4").is_file())
             short_dir = descriptors["前置右对应", 2]
-            short_video = Path(short_dir) / read_descriptor(short_dir)["pending_file"]
+            short_video = pending["前置右对应", 2]
             self.assertGreater(count_packets(str(short_video)), 0)
             self.assertLess(count_packets(str(short_video)), 30)
             audit = audit_batch_output(str(root), {"files": files, "jobs": [job]})
             self.assertFalse(audit["image_problems"], audit["image_problems"])
 
             left2 = descriptors["前置左对应", 2]
-            left2_video = Path(left2) / read_descriptor(left2)["pending_file"]
+            left2_video = pending["前置左对应", 2]
             before = sha256(left2_video.read_bytes()).digest()
             healthy = {p: sha256(p.read_bytes()).digest() for p in good}
             left1 = descriptors["前置左对应", 1]
-            self.assertIn(left1, manifest_dirs(str(root)))
+            self.assertIn(descriptor_base(left1), manifest_dirs(str(root)))
             with patch("src.worker.LandingCache"):
                 retry = JobWorker([], settings, str(root), task="frames", batch_dir=str(root),
                                   job_dirs=[left1])

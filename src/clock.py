@@ -1232,7 +1232,7 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
 
 def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
                scan: bool = True, force: bool = False, on_progress=None, *,
-               fine: bool = False) -> ClockAnchor:
+               fine: bool = False, persist: bool = True) -> ClockAnchor:
     """读画面内置时间并锚定到 PTS。失败返回 ok=False 的锚点，不抛异常。
 
     scan=True 时会全片采样，把录像机对时造成的 OSD 跳变全部找出来，存进
@@ -1346,7 +1346,8 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
 
     # 有对不上的采样点也照常缓存：这些恰恰是带跳变的片子，最需要缓存——
     # 不然每次点它都要全片重扫一遍（采样对不上只是提示「可能有跳变」，不是读失败）
-    if use_cache and anchor.ok and (not scan or duration <= 4.0 or anchor.scanned):
+    # 预览可以读缓存，但不能用临时锚点覆盖并发完成的全片扫描。
+    if persist and use_cache and anchor.ok and (not scan or duration <= 4.0 or anchor.scanned):
         _save_cache(key, anchor)
     _say("读取完成")
     return anchor

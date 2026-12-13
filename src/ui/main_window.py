@@ -35,7 +35,7 @@ from .. import sampling
 from ..adaptive_load import AdaptiveConcurrency, SystemCpuSampler
 from ..config import (ENCODER_CHOICES, Settings, encoder_profile, load_settings,
                       sampling_arg, save_settings, set_sampling_arg)
-from ..clock import (ClockAnchor, _Ocr, _frame_probe, clock_ranges_to_pts,
+from ..clock import (ClockAnchor, _SCAN_VERSION, _Ocr, _frame_probe, clock_ranges_to_pts,
                      clear_cache as clear_clock_cache,
                      find_pts_for_epoch, load_cached_clock,
                      read_clock)
@@ -74,7 +74,7 @@ from ..timecode import (format_clock, format_tc, format_tc_short, job_clock_rang
                         parse_clock_value, parse_mmss)
 from ..verify import (audit_batch_output, audit_report_markdown,
                       manifest_dirs, verify_task)
-from ..worker import JobWorker
+from ..worker import EncodeAhead, JobWorker
 from .resource_policy import configure_thread_pools, release_idle_resources
 from .holiday_overlay import SnowOverlay
 from .styles import dark_qss
@@ -694,6 +694,7 @@ class _ClockTask(QRunnable):
                 self.signals.done.emit(
                     self.path,
                     read_clock(self.path, duration, force=self.force, scan=self.scan, fine=self.fine,
+                               persist=self.scan,
                                on_progress=lambda text: self.signals.progress.emit(self.path, text)))
             except Exception as exc:  # noqa: BLE001
                 self.signals.error.emit(self.path, str(exc))
@@ -883,9 +884,9 @@ class MainWindow(QMainWindow):
             self.settings.performance_mode,
             disk_paths=[self.settings.output_root,
                         self.settings.frames_output_root])
-        self._standard_preview_quality = self.settings.preview_quality
         self._custom_snapshot = dict(self.settings.custom_performance_profile or {})
-        self._pending_performance: str | None = None
+        self._custom_snapshot.pop("preview_quality", None)
+        self._performance_cancel = threading.Event()
         self._performance_detecting = False
         self.files: list[str] = []
         self.rows: dict[str, int] = {}
@@ -1006,6 +1007,9 @@ class MainWindow(QMainWindow):
         self._task_files_done = 0
         self._task_files_total = 1
         self._task_done_rows: set[int] = set()
+        self._camera_fractions: dict[int, float] = {}
+        self._camera_stages: dict[int, str] = {}
+        self._stage_weights = (0.05, 0.75, 0.15)
         self._queue_active = False
         self._queue_rows: list[int] = []
         self._queue_file_done: set[tuple[int, int]] = set()
@@ -1049,6 +1053,7 @@ class MainWindow(QMainWindow):
         self._merge_stopped = False
         self._tray_icon: QSystemTrayIcon | None = None
         self.worker: JobWorker | None = None
+        self._ahead: EncodeAhead | None = None
         self.last_job_dir = ""
         self._replan_timer = QTimer(self)
         self._replan_timer.setSingleShot(True)
@@ -1103,13 +1108,14 @@ class MainWindow(QMainWindow):
         self._resource_timer.setInterval(750)
         self._resource_timer.timeout.connect(self._sync_resource_budget)
         self._resource_timer.timeout.connect(self._service_priority_scan)
-        self._resource_timer.timeout.connect(self._apply_pending_performance)
+        self._resource_timer.timeout.connect(self._sync_performance_button)
         self._resource_timer.start()
         self._adaptive_timer = QTimer(self)
         self._adaptive_timer.setInterval(5_000)
         self._adaptive_timer.timeout.connect(self._refresh_adaptive_limits)
         self._adaptive_timer.start()
         self._phase_watchdog_empty_since = 0.0
+        self._phase_watchdog_warn_at = {}
         self._phase_watchdog_timer = QTimer(self)
         self._phase_watchdog_timer.setInterval(15_000)
         self._phase_watchdog_timer.timeout.connect(self._phase_watchdog)
@@ -1403,6 +1409,7 @@ class MainWindow(QMainWindow):
         parts = self._job_segment_indices(row)
         if not parts:
             return
+        self._reset_preview_quality(reopen=True)
         if col == 4 and len(parts) > 1:
             menu = QMenu(self)
             self._add_job_segment_actions(menu, row, parts)
@@ -2513,7 +2520,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _settings_from_queue(data: dict) -> Settings:
-        known = {field.name for field in fields(Settings)}
+        known = {field.name for field in fields(Settings)} - {"preview_quality"}
         try:
             return Settings(**{key: value for key, value in (data or {}).items()
                                if key in known})
@@ -3120,7 +3127,7 @@ class MainWindow(QMainWindow):
         self.btn_perf.setToolTip(
             "原视频扫描、合并、分段抽帧按优先级轮流使用后台资源。\n"
             "自动：可选编码器、画质和预设，按参数测速并自动分配并发。"
-            "可手动重新检测。运行中提交的切换在当前批次结束后应用。\n"
+            "可手动重新检测。切换立即调整并发，编码参数从下一条任务生效。\n"
             "自定义：手动设置编码器、预设、CRF 和并发。\n"
             "预览代理默认原画（不转代理）；需要低画质预览时可手动选择 540p/720p/1080p。")
         self.perf_menu = QMenu(self)
@@ -6212,7 +6219,7 @@ class MainWindow(QMainWindow):
         if "dense_frames_from_segment" in data and "combined_frames_from_segment" not in data:
             self.settings.combined_frames_from_segment = None
         known = ({field.name for field in fields(Settings)} - set(self._global_detail_fields())
-                 - {"custom_performance_profile"})
+                 - {"custom_performance_profile", "preview_quality"})
         for key, value in data.items():
             if key in known:
                 setattr(self.settings, key, value)
@@ -6238,7 +6245,12 @@ class MainWindow(QMainWindow):
 
     def _sync_performance_button(self) -> None:
         mode = self.settings.performance_mode
-        self.btn_perf.setText("性能：自动" if mode == "auto" else "性能：自定义")
+        title = "自动" if mode == "auto" else "自定义"
+        suffix = "（检测中）" if self._performance_detecting else ""
+        pending = getattr(self.worker, "performance_pending", None)
+        if not suffix and self._task_progress_active and pending and pending() is True:
+            suffix = "（下条生效）"
+        self.btn_perf.setText(f"性能：{title}{suffix}")
         for action in self.perf_menu.actions():
             action.setChecked(action.data() == mode)
 
@@ -6297,83 +6309,75 @@ class MainWindow(QMainWindow):
 
     def _run_auto_detection(self, *, startup: bool = False, force: bool = False) -> None:
         """测速结果先写入副本，成功后再应用自动方案。"""
-        if self._task_is_running() or self._performance_detecting:
+        if self._performance_detecting or (startup and self._task_is_running()):
             return
         if startup and self.settings.hardware_encoder != "auto":
             return
-        requested = self.settings.hardware_encoder
         self._save_encoder_profile(self._profile_encoder)
-        if not force and self.settings.auto_encoder_choice and self.settings.auto_encoder_signature:
+        if not force and (self._task_is_running() or self._batch_run_active
+                          or (self.settings.auto_encoder_choice and self.settings.auto_encoder_signature)):
             self._apply_auto_profile(self._detect_profile())
-            self.status_label.setText("沿用已有并发设置，需要更新时请选择「重新检测」")
+            self.status_label.setText("已按机器配置应用方案，测速请选择「重新检测」")
             return
-        staged = replace(self.settings, hardware_encoder=requested, gpu_sessions=0)
+        from copy import deepcopy
+        from queue import SimpleQueue
+        staged = deepcopy(self.settings)
+        staged.gpu_sessions = 0
+        original = deepcopy(staged)
         if force:
             clear_volume_throughput_cache(self._performance_disk_paths())
-        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
-            profile = self._detect_profile(settings=staged)
-            self.settings.hardware_encoder = requested
-            self._apply_auto_profile(profile)
-            return
         dialog = QProgressDialog("正在逐级测试编码并发…", "取消", 0, 5, self)
         dialog.setWindowTitle("性能检测")
-        dialog.setWindowModality(Qt.WindowModality.WindowModal)
-        dialog.setMinimumDuration(0)
         dialog.setAutoClose(False)
         dialog.setAutoReset(False)
-        cancel = threading.Event()
-        closing = {"done": False}
-
-        def _on_cancel():
-            # 成功后 dialog.close() 也会触发 canceled；只认用户真正点的取消。
-            if not closing["done"]:
-                cancel.set()
-
-        dialog.canceled.connect(_on_cancel)
-        last = {"text": ""}
-
-        def progress(current, total, name, state, elapsed):
-            dialog.setMaximum(max(1, int(total)))
-            dialog.setValue(max(0, int(current) - 1))
-            status = {"start": "检测中", "done": "完成",
-                      "cached": "使用缓存", "finished": "完成"}.get(state, state)
-            text = f"{status}：{name}｜{int(elapsed)}s"
-            if text != last["text"]:
-                last["text"] = text
-                dialog.setLabelText(text)
-            QApplication.processEvents()
-
+        dialog.setWindowModality(Qt.WindowModality.NonModal)
+        cancel = self._performance_cancel = threading.Event()
+        dialog.canceled.connect(cancel.set)
+        updates = SimpleQueue()
+        source = self.files[0] if self.files else ""
+        pool = ThreadPoolExecutor(1)
+        future = pool.submit(benchmark_auto_encoder, staged, source, force=force,
+                             on_progress=lambda *args: updates.put(args),
+                             cancel=cancel, persist=False)
+        pool.shutdown(wait=False)
         self._performance_detecting = True
-        try:
-            dialog.show()
-            QApplication.processEvents()
-            from queue import SimpleQueue
-            updates = SimpleQueue()
-            source = self.files[0] if self.files else ""
-            with ThreadPoolExecutor(1) as pool:
-                future = pool.submit(benchmark_auto_encoder, staged, source, force=force,
-                                     on_progress=lambda *args: updates.put(args),
-                                     cancel=cancel, persist=False)
-                while not future.done():
-                    while not updates.empty():
-                        progress(*updates.get())
-                    QApplication.processEvents()
-                    time.sleep(0.04)
-                future.result()
-            profile = self._detect_profile(settings=staged)
-        except Exception as exc:
-            self.log("error", f"检测失败，保留原方案：{exc}")
-            self.status_label.setText("检测失败，请查看日志")
-            return
-        finally:
-            closing["done"] = True
+        self._sync_performance_button()
+        timer = QTimer(dialog)
+
+        def poll():
+            while not updates.empty() and not cancel.is_set():
+                current, total, name, state, elapsed = updates.get()
+                dialog.setMaximum(max(1, int(total)))
+                dialog.setValue(max(0, int(current) - 1))
+                dialog.setLabelText(f"检测 {current}/{total} · {name} · {int(elapsed)} 秒")
+            if not future.done():
+                return
+            timer.stop()
             dialog.blockSignals(True)
             dialog.close()
+            dialog.deleteLater()
             self._performance_detecting = False
-        if cancel.is_set():
-            self.log("warn", "已取消性能检测，保留当前性能方案")
             self._sync_performance_button()
-            return
+            if cancel.is_set() or getattr(self, "_closing", False):
+                return
+            if any(getattr(original, key) != getattr(self.settings, key)
+                   for key in ("hardware_encoder", "encoder_profiles", "preset", "crf")):
+                self.status_label.setText("编码参数已修改，已忽略旧测速结果")
+                return
+            try:
+                future.result()
+                self._finish_performance_detection(staged)
+            except Exception as exc:
+                self.log("error", f"检测失败，保留原方案：{exc}")
+                self.status_label.setText("检测失败，请查看日志")
+
+        timer.timeout.connect(poll)
+        timer.start(100)
+        dialog.show()
+
+    def _finish_performance_detection(self, staged):
+        profile = self._detect_profile(settings=staged)
+        requested = staged.hardware_encoder
         self.settings.hardware_encoder = requested
         self.settings.encoder_trials = staged.encoder_trials
         for codec, result in staged.encoder_trials.items():
@@ -6381,7 +6385,7 @@ class MainWindow(QMainWindow):
         self.settings.auto_encoder_choice = staged.auto_encoder_choice
         self.settings.auto_encoder_signature = staged.auto_encoder_signature
         self._apply_auto_profile(profile)
-        save_settings(self.settings)
+        self._publish_performance()
         self.status_label.setText(
             f"自动方案｜{profile['encoder']}｜分段 {self.settings.concurrency} 路"
             f"｜扫描 {self.settings.scan_concurrency} 路｜GPU 会话 {self.settings.gpu_sessions}")
@@ -6495,7 +6499,6 @@ class MainWindow(QMainWindow):
             "merge_concurrency": s.merge_concurrency,
             "merge_scan_concurrency": s.merge_scan_concurrency,
             "gpu_sessions": s.gpu_sessions,
-            "preview_quality": s.preview_quality,
             "verify_after": s.verify_after,
         }
         s.custom_performance_profile = dict(self._custom_snapshot)
@@ -6586,18 +6589,24 @@ class MainWindow(QMainWindow):
             f"合并扫描 {merge_scan} 路，合并 {merge_target} 路")
 
     def _set_performance_mode(self, mode: str) -> None:
-        if mode not in ("auto", "custom", "redetect") or self._performance_detecting:
+        if mode not in ("auto", "custom", "redetect"):
             return
-        if self._task_is_running() or self._batch_run_active or self._starting_job_row >= 0:
-            self._pending_performance = mode
+        if self._performance_detecting:
+            if mode == "redetect":
+                self.status_label.setText("正在检测，请等待当前测速完成")
+                return
+            self._performance_cancel.set()
+        if mode == "custom" and self.settings.performance_mode == "custom":
             self._sync_performance_button()
-            self.status_label.setText("性能方案将在本批任务结束后应用")
             return
-        self._pending_performance = None
         if mode in ("auto", "redetect"):
             if self.settings.performance_mode != "auto":
                 self._capture_custom_settings()
-            self._run_auto_detection(force=mode == "redetect")
+            if mode == "redetect":
+                self._run_auto_detection(force=True)
+                return
+            self._save_encoder_profile(self._profile_encoder)
+            self._apply_auto_profile(self._detect_profile())
         else:
             self.settings.performance_mode = "custom"
             if self._custom_snapshot:
@@ -6615,13 +6624,48 @@ class MainWindow(QMainWindow):
                 f"扫描 {self.sp_scan_conc.value()} 路，"
                 f"合并扫描 {self.sp_merge_scan.value()} 路，"
                 f"合并 {self.sp_merge_conc.value()} 路）")
-        save_settings(self.settings)
-        self._sync_resource_budget()
+        self._publish_performance()
 
-    def _apply_pending_performance(self) -> None:
-        if (self._pending_performance and not self._task_is_running()
-                and not self._batch_run_active and self._starting_job_row < 0):
-            self._set_performance_mode(self._pending_performance)
+    def _publish_performance(self):
+        """只更新性能字段，保留各套独立的抽帧和输出设置。"""
+        from copy import deepcopy
+        s = self.settings
+        changes = {key: deepcopy(getattr(s, key)) for key in (
+            "performance_mode", "hardware_encoder", "preset", "crf", "encoder_profiles",
+            "gpu_sessions", "concurrency", "scan_concurrency", "auto_encoder_choice",
+            "auto_encoder_signature", "encoder_trials", "merge_encoder",
+            "merge_concurrency", "merge_scan_concurrency", "verify_after")}
+        if self._merge_run_settings is not None:
+            self._merge_run_settings = replace(self._merge_run_settings, **changes)
+            self._merge_run_encoder = s.merge_encoder
+        self._activate_phase(self._active_phase, log=False)
+        changes["concurrency"] = s.concurrency
+        if self.worker is not None:
+            self.worker.queue_detail_settings(changes)
+            self.worker.set_runtime_concurrency(self._memory_limited_workers(s.concurrency))
+        if self._background_set_settings is not None:
+            self._background_set_settings = replace(self._background_set_settings, **changes)
+        for work in self._set_work:
+            if isinstance(work, (_SetOutput, _SetMerge)):
+                work.settings = replace(work.settings, **changes)
+                if isinstance(work, _SetMerge):
+                    work.merge_encoder = s.merge_encoder
+            elif isinstance(work, _SetScan):
+                work.scan_workers = self._configured_scan_workers()
+        if self._set_work:
+            self._save_set_queue()
+        if self._merge_active or self._merge_queue:
+            self._merge_dispatch_cap = self._merge_worker_target()
+            self._merge_ramp_generation += 1
+            self._run_next_merge()
+        self._rescan_limit = self._configured_scan_workers()
+        if self._rescan_queue:
+            self._pump_rescan()
+        save_settings(s)
+        self._sync_resource_budget()
+        self._sync_performance_button()
+        if self._task_is_running() or self._batch_run_active:
+            self.status_label.setText("并发已调整，编码参数从下一条任务生效")
 
     def _performance_disk_paths(self) -> list[str]:
         paths = list(self.files)
@@ -6672,6 +6716,7 @@ class MainWindow(QMainWindow):
         self._active_phase = stage
         if stage in self._phase_progress_at:
             self._phase_progress_at[stage] = time.monotonic()
+            self._phase_watchdog_warn_at.pop(stage, None)
         profile = self._refresh_phase_profile()
         scan_workers = self._configured_scan_workers()
         self._scan_pool.setMaxThreadCount(scan_workers)
@@ -6779,14 +6824,38 @@ class MainWindow(QMainWindow):
         if busy:
             self._phase_watchdog_empty_since = 0.0
             last = self._phase_progress_at.get(phase, 0.0)
-            if last and now - last > 30.0:
+            if not last:
                 self._phase_progress_at[phase] = now
-                self.log("warn", f"{phase} 阶段连续 30 秒无进度，看门狗处理疑似卡死")
+                return
+            idle = now - last
+            # 分段/合并里包含全片时钟扫描、端点预规划、OSD 验收等静默长阶段：
+            # 这些阶段不产生 UI 进度信号，但 ffmpeg 仍在正常输出。单进程卡死由
+            # ffmpeg_bin.supervise 按 -progress 心跳判定并自动重试，阶段看门狗
+            # 只做兜底，不能用「30 秒没日志」就把正常任务整批取消。
+            try:
+                from ..proc_guard import live_pids
+                ffmpeg_alive = bool(live_pids())
+            except Exception:  # noqa: BLE001
+                ffmpeg_alive = False
+            if ffmpeg_alive:
+                self._phase_progress_at[phase] = now
+                return
+            if idle > 180.0:
+                self._phase_progress_at[phase] = now
+                self.log(
+                    "warn",
+                    f"{phase} 阶段连续 {int(idle)} 秒无进度且无媒体进程，看门狗处理疑似卡死")
                 if phase == "segment" and self.worker is not None:
                     self.worker.cancel()
                 elif phase == "merge":
                     for runner in list(self._merge_active.values()):
                         runner.cancel()
+                return
+            if idle > 60.0 and now - self._phase_watchdog_warn_at.get(phase, 0.0) > 60.0:
+                self._phase_watchdog_warn_at[phase] = now
+                self.log(
+                    "warn",
+                    f"{phase} 阶段连续 {int(idle)} 秒无进度，继续等待媒体进程")
             return
         if not self._phase_watchdog_empty_since:
             self._phase_watchdog_empty_since = now
@@ -7334,6 +7403,7 @@ class MainWindow(QMainWindow):
         path = item.data(Qt.ItemDataRole.UserRole)
         if path == self.cur_path:
             return
+        self._reset_preview_quality()
         self._reserve_preview()
         self._pending_set_view = None
         # 同组换镜头（点轨道/点队列）：接着看当前这一刻，别退回片头；
@@ -8023,9 +8093,8 @@ class MainWindow(QMainWindow):
             self.cur_clock = None
         self._clock_progress_text = "时钟 0%"
         self.lbl_jumps.setText(self._clock_progress_text)
-        full_scan = not (self._background_job_running() or self._merge_queue
-                         or self._active_set_scan or self._current_set_work(_SetScan)
-                         or self._jobs_running_in_other_set is not None)
+        # 切镜头只预读时间锚点。正式输出由工作线程校验扫描版本并按需重扫。
+        full_scan = bool(force)
         task = _ClockTask(path, self.cur_info.duration if self.cur_info else 0.0,
                           force=force, scan=full_scan)
         task.signals.done.connect(self._on_clock_done)
@@ -8177,13 +8246,15 @@ class MainWindow(QMainWindow):
 
     def _service_priority_scan(self) -> bool:
         """所有在跑的分段小任务收尾后，再交接给优先扫描或合并。"""
-        if getattr(self, "_closing", False) or self._performance_detecting:
+        if getattr(self, "_closing", False):
             return False
         worker = self.worker
         hold = getattr(worker, "scan_priority_hold", None)
         busy = bool(self._scan_busy() or self._merge_active or self._merge_queue
                     or self._join_task is not None)
         priority = self._prefer_other(_SetOutput)
+        if priority:
+            self._discard_ahead()
         if hold is not None:
             if priority:
                 if not hold.is_set():
@@ -8580,6 +8651,9 @@ class MainWindow(QMainWindow):
                 clock = "时钟 扫描"
             elif data.get("clock_failed"):
                 clock = "时钟 失败"
+            elif isinstance(data.get("anchor"), ClockAnchor) and (
+                    not data["anchor"].scanned or data["anchor"].scan_version != _SCAN_VERSION):
+                clock = "时钟 待扫描"
             elif data.get("anchor") is not None or data.get("clock_done"):
                 clock = "时钟 ✓"
             else:
@@ -8902,6 +8976,10 @@ class MainWindow(QMainWindow):
         if anchor is None or not anchor.ok:
             self.lbl_jumps.setText("时钟 失败")
             self.lbl_jumps.setToolTip(anchor.message if anchor is not None else "")
+            return
+        if anchor.scanned and anchor.scan_version != _SCAN_VERSION:
+            self.lbl_jumps.setText("时钟 待扫描")
+            self.lbl_jumps.setToolTip("当前预览使用旧版时钟记录，启用跳时扫描时将在输出前重新校验")
             return
         if not anchor.scanned:
             self.lbl_jumps.setText("时钟 未完成" if anchor.scan_version else "时钟 --")
@@ -9425,12 +9503,21 @@ class MainWindow(QMainWindow):
         self._proxy_building.discard((os.path.normcase(os.path.abspath(src)), height))
         self.log("warn", f"{height}p 预览代理转码失败，继续用原画播放：{message}")
 
+    def _reset_preview_quality(self, *, reopen: bool = False) -> None:
+        """新任务和新镜头始终从原画开始，手动降画质只影响当前预览。"""
+        if not self.settings.preview_quality and not self.vplayer.quality_height():
+            return
+        self.vplayer.set_quality(0)
+        if reopen:
+            self._on_preview_quality(0)
+        else:
+            self._cancel_preview_proxy()
+            self.settings.preview_quality = 0
+
     def _on_preview_quality(self, height: int) -> None:
         """换了预览画质：记住设置，当前片子按新档位重新打开（保持进度）。"""
         self._cancel_preview_proxy()
         self.settings.preview_quality = int(height or 0)
-        if not self._low_spec:
-            self._standard_preview_quality = int(height or 0)
         if not self.cur_path or self.cur_info is None:
             return
         pos = self.vplayer.current_seconds() or self.timeline.playhead
@@ -10952,12 +11039,18 @@ class MainWindow(QMainWindow):
             self._continue_work_queue()
         self._sync_job_buttons()
 
+    def _discard_ahead(self):
+        if self._ahead is not None:
+            self._ahead.cancel()
+            self._ahead = None
+
     def toggle_batch_queue_pause(self) -> None:
         """只暂停本套后续任务，当前分段/抽帧进程继续完成。"""
         if not self.worker and not self._pending_job_rows:
             return
         self._batch_queue_paused = not self._batch_queue_paused
         if self._batch_queue_paused:
+            self._discard_ahead()
             self.btn_queue_pause.setText("继续队列")
             self.status_label.setText(
                 f"后续任务已暂停：当前任务继续，{len(self._pending_job_rows)} 条等待")
@@ -11052,7 +11145,7 @@ class MainWindow(QMainWindow):
         return bool(self._rescan_inflight or self._rescan_queue or self._full_clock_inflight)
 
     def _task_is_running(self) -> bool:
-        return self._background_job_running() or self._scan_busy() or self._performance_detecting
+        return self._background_job_running() or self._scan_busy()
 
     def _processing_jobs(self) -> list[dict]:
         jobs = self._jobs_running_in_other_set
@@ -11155,6 +11248,8 @@ class MainWindow(QMainWindow):
             for row in rows
         )
         overall = max(0, min(100, int(round(weighted / denom * 100))))
+        if self._task_progress_active and self._current_task_index >= 0:
+            overall = min(99, overall)
         self._overall_progress_pct = overall
         # 只要任务已经产出终态（成功、待调整、失败或停止），它就不再占用队列。
         done_tasks = sum(row in self._execution_state.results for row in rows)
@@ -11162,9 +11257,9 @@ class MainWindow(QMainWindow):
         total_files = len(rows) * cameras
         done_files = min(total_files, len(self._queue_file_done))
         elapsed = self._queue_elapsed()
+        ratio = min(0.99 if overall < 100 else 1.0, weighted / denom)
         raw_eta = 0.0 if overall >= 100 else (
-            elapsed * (100.0 - overall) / overall
-            if overall > 0 and elapsed >= 3.0 else None)
+            elapsed * (1.0 - ratio) / ratio if ratio > 0 and elapsed >= 3.0 else None)
         if raw_eta is not None:
             if self._queue_eta_seconds is None or raw_eta <= 0:
                 self._queue_eta_seconds = raw_eta
@@ -11188,6 +11283,11 @@ class MainWindow(QMainWindow):
             name = os.path.basename(self._current_file_label)
             if name:
                 current_file += f" {name}"
+        if self._task_progress_active and self._camera_stages and self._current_task_index >= 0:
+            current_file = " · " + " ".join(
+                f"{stage} {list(self._camera_stages.values()).count(stage)} 路"
+                for stage in ("编码", "抽帧", "验收") if stage in self._camera_stages.values())
+            segment = ""
         current_task = ""
         if self._task_progress_active and self._current_task_index >= 0:
             active_row = self._task_ui_row(self._current_task_index)
@@ -11633,8 +11733,6 @@ class MainWindow(QMainWindow):
             button.setStyleSheet("")
 
     def _continue_work_queue(self) -> None:
-        if self._performance_detecting:
-            return
         if self._service_priority_scan():
             return
         if self._background_job_running() or self._scan_busy() or self._starting_job_row >= 0:
@@ -11663,6 +11761,7 @@ class MainWindow(QMainWindow):
                     self._start_job_with_feedback(row, retry=retry_job is not None)
                 if self._task_is_running():
                     return
+        self._discard_ahead()
         if self._queue_active:
             self._queue_active = False
             self._queue_eta_timer.stop()
@@ -11673,7 +11772,6 @@ class MainWindow(QMainWindow):
         self.btn_queue_pause.setText("暂停队列")
         self._release_background_set()
         self._sync_job_buttons()
-        self._apply_pending_performance()
         if self._start_next_set_work():
             return
         self._refresh_scan_buttons()
@@ -11953,6 +12051,7 @@ class MainWindow(QMainWindow):
         self.worker.file_done.connect(self._on_file_done)
         self.worker.overall.connect(self._on_overall)
         self.worker.task_profile.connect(self._on_task_profile)
+        self.worker.camera_progress.connect(self._on_camera_progress)
         self.worker.preplan_progress.connect(self._on_preplan_progress)
         self.worker.finished_all.connect(self._on_finished)
         self.worker.start()
@@ -12121,6 +12220,17 @@ class MainWindow(QMainWindow):
                                 jobs=jobs, parent=self,
                                 volume_cap=s.concurrency,
                                 queued_next_job=queued_next_job)
+        if (self._ahead is not None and len(jobs) == 1 and not replace_previous
+                and self._ahead.matches(root, pending, jobs[0])):
+            self.worker.ahead_in, self._ahead = self._ahead, None
+        else:
+            self._discard_ahead()
+        if (queued_next_job and not self._batch_run_paused and not self._batch_queue_paused
+                and not self._pending_retry_jobs and s.precision_mode == "encode"
+                and s.time_base == "clock" and s.segment_mode == "ranges"
+                and selected_encoder(s) == "h264_nvenc" and s.concurrency > 1):
+            self._ahead = EncodeAhead(root, pending, queued_next_job)
+            self.worker.ahead_out = self._ahead
         self.worker.encoder_detected.connect(self._accept_encoder_detection)
         self.worker.log_signal.connect(self._worker_log)
         self.worker.file_started.connect(self._on_file_started)
@@ -12128,6 +12238,7 @@ class MainWindow(QMainWindow):
         self.worker.task_finished.connect(self._on_task_finished)
         self.worker.segment_issue.connect(self._on_segment_issue)
         self.worker.task_profile.connect(self._on_task_profile)
+        self.worker.camera_progress.connect(self._on_camera_progress)
         self.worker.preplan_progress.connect(self._on_preplan_progress)
         self.worker.plan_ready.connect(self._on_plan_ready)
         self.worker.seg_progress.connect(self._on_seg_progress)
@@ -12156,6 +12267,8 @@ class MainWindow(QMainWindow):
         self._task_files_done = 0
         self._task_files_total = max(1, len(self._active_paths))
         self._task_done_rows.clear()
+        self._camera_fractions.clear()
+        self._camera_stages.clear()
         self._refresh_jobs()
         self._refresh_scan_buttons()
         self._summary = {}
@@ -12209,6 +12322,7 @@ class MainWindow(QMainWindow):
         if paused == (self._queue_pause_started_at is not None):
             return
         if paused:
+            self._discard_ahead()
             worker.pause()
             self._queue_pause_started_at = time.monotonic()
             self.status_label.setText("已暂停")
@@ -12234,9 +12348,23 @@ class MainWindow(QMainWindow):
         self._status_before_preplan = None
         self._task_total = max(1, int(total_jobs))
         self._current_task_index = int(job_index)
+        self.lbl_seg_pct.setText("0%")
+        # 只用已完成任务的阶段耗时修正下一条的权重，避免运行中分母变化。
+        samples = [p["phases"] for p in self._task_profiles.values()
+                   if p.get("phases", {}).get("切段编码", 0) > 0]
+        costs = [5.0, 75.0, 15.0, 5.0]
+        for sample in samples[-8:]:
+            times = [sum(sample.get(k, 0) for k in group) for group in (
+                ("探测", "规划/落点"), ("切段编码",), ("抽帧",), ("段校验", "OSD验收", "报表"))]
+            total = sum(times)
+            for i, value in enumerate(times):
+                costs[i] += 100 * value / total
+        self._stage_weights = tuple(value / sum(costs) for value in costs[:3])
         self._task_files_done = 0
         self._task_files_total = max(1, len(self._active_paths))
         self._task_done_rows.clear()
+        self._camera_fractions.clear()
+        self._camera_stages.clear()
         self._current_segment_done = 0
         self._current_segment_total = 0
         self._current_segment_pct = 0
@@ -12279,6 +12407,9 @@ class MainWindow(QMainWindow):
             self._update_saved_task_states(root, self._active_paths, [source_jobs[ui_row]], result)
         if job_index == self._current_task_index:
             self._current_task_index = -1
+            self._camera_stages.clear()
+            if result == "completed":
+                self.lbl_seg_pct.setText("100%")
         if ui_row < 0:
             return
         self._execution_state.results[ui_row] = result
@@ -12356,6 +12487,30 @@ class MainWindow(QMainWindow):
             ui_row, f"已处理 {self._task_files_done}/{self._task_files_total} 个镜头")
         self._refresh_queue_progress()
 
+    def _on_camera_progress(self, job: int, row: int, encoded: float, extracted: float) -> None:
+        if (not self._task_progress_active or job < 0 or job != self._current_task_index
+                or row in self._task_done_rows or (self.sender() is not None and self.sender() is not self.worker)):
+            return
+        plan, encode, frames = self._stage_weights
+        if extracted < 0:
+            encode += frames
+            frames = 0.0
+        fraction = plan + encode * encoded + frames * max(0.0, extracted)
+        self._camera_stages[row] = ("编码" if encoded < 0.999999 else
+                                    "抽帧" if 0 <= extracted < 0.999999 else "验收")
+        self._update_camera_fraction(row, min(0.99, fraction))
+
+    def _update_camera_fraction(self, row: int, fraction: float) -> None:
+        self._camera_fractions[row] = max(self._camera_fractions.get(row, 0.0), fraction)
+        count = max(1, self._task_files_total)
+        pct = min(99, int(100 * sum(self._camera_fractions.values()) / count + 1e-8))
+        ui_row = self._task_ui_row(self._current_task_index)
+        if ui_row >= 0 and pct > self._execution_state.progress.get(ui_row, 0):
+            self._set_task_progress(self._current_task_index, pct)
+        if self._task_progress_active:
+            self.lbl_seg_pct.setText(f"{pct}%")
+            self.lbl_seg_pct.setToolTip("当前任务各镜头合计进度")
+
     def _advance_task_progress(self, row: int) -> None:
         if (not self._task_progress_active or self._current_task_index < 0
                 or row in self._task_done_rows):
@@ -12367,16 +12522,17 @@ class MainWindow(QMainWindow):
         self._queue_file_done.add((ui_row, int(row)))
         self._task_files_done = min(
             self._task_files_total, self._task_files_done + 1)
-        pct = int(self._task_files_done / self._task_files_total * 100)
-        self._set_task_progress(self._current_task_index, pct)
-        if pct >= 100:
+        self._camera_stages.pop(row, None)
+        self._update_camera_fraction(row, 1.0)
+        if self._task_files_done >= self._task_files_total:
             self._sync_job_buttons()
 
     def _on_file_started(self, row: int, path: str) -> None:
         previous_status = self._status_before_preplan
         self._status_before_preplan = None
         self.last_job_dir = ""
-        self.lbl_seg_pct.setText("0%")
+        if not self._camera_fractions:
+            self.lbl_seg_pct.setText("0%")
         self._current_file_row = int(row)
         self._current_file_label = path
         self._current_segment_done = 0
@@ -12389,7 +12545,7 @@ class MainWindow(QMainWindow):
             self._refresh_queue_progress()
 
     def _on_seg_progress(self, row: int, done: int, total: int) -> None:
-        """当前文件的段进度：只往日志区那个数字上写，不碰右下角总体进度。"""
+        """有媒体时间进度时只记录段数，其他任务按镜头分别累计已完成段数。"""
         self._on_segment_activity()
         total = max(1, total)
         pct = min(100, int(done / total * 100))
@@ -12399,16 +12555,12 @@ class MainWindow(QMainWindow):
         if 0 <= row < len(self._active_paths):
             self._current_file_row = int(row)
             self._current_file_label = self._active_paths[row]
+        if self._task_progress_active and (row in self._camera_stages or row in self._task_done_rows):
+            return
         self.lbl_seg_pct.setText(f"{pct}%")
         self.lbl_seg_pct.setToolTip(f"当前文件已完成 {done}/{total} 段（{pct}%）")
         if self._task_progress_active and self._current_task_index >= 0:
-            files = max(1, self._task_files_total)
-            task_frac = (
-                self._task_files_done + min(1.0, done / total)) / files
-            pct = int(task_frac * 100)
-            ui_row = self._task_ui_row(self._current_task_index)
-            if pct != self._execution_state.progress.get(ui_row, 0):
-                self._set_task_progress(self._current_task_index, pct)
+            self._update_camera_fraction(row, min(1.0, done / total))
 
     def _on_plan_ready(self, row: int, segments: list, stats: dict) -> None:
         job_dir = stats.get("job_dir", "")
@@ -12447,7 +12599,8 @@ class MainWindow(QMainWindow):
         if row >= len(self._active_paths):
             return
         path = self._active_paths[row]
-        self.lbl_seg_pct.setText("100%" if ok else self.lbl_seg_pct.text())
+        if ok and not self._task_progress_active:
+            self.lbl_seg_pct.setText("100%")
         meta = self._run_meta_by_path.get(path, "")
         root = self._run_folder_by_path.get(path) or (message if ok else "")
         if self._current_task_index >= 0 and root and meta:
@@ -12659,6 +12812,8 @@ class MainWindow(QMainWindow):
             self._refresh_task_summary()
         self.refresh_frame_jobs()
         self._retire_worker()
+        if not ok or not self._pending_job_rows or self._batch_run_paused or self._batch_queue_paused:
+            self._discard_ahead()
         if not self._pending_job_rows:
             self._release_background_set()
             self._batch_run_active = False
@@ -13010,6 +13165,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
+        self._performance_cancel.set()
+        self._discard_ahead()
         self._arm_exit_watchdog()
         self._cancel_preview_proxy()
         self._resource_timer.stop()

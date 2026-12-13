@@ -49,13 +49,13 @@ class UpdateTest(unittest.TestCase):
                 updater._open(updater.RELEASES, "application/vnd.github+json")
         request.assert_called_once()
 
+    @patch.object(updater, "TOOL_VERSION", "2.0.0")
     def test_latest_keeps_notes_and_requires_digest(self):
         asset = {"name": "SentinelSegmentFrames-2.1.0.exe", "size": 3, "id": 8,
                  "digest": "sha256:" + "a" * 64, "state": "uploaded"}
         release = {"tag_name": "v2.1.0", "body": "新版说明", "assets": [asset]}
-        with patch.object(updater, "TOOL_VERSION", "2.0.0"), \
-                patch.object(updater, "_open", side_effect=[self._response(release),
-                                                            self._response([])]):
+        with patch.object(updater, "_open", side_effect=[self._response(release),
+                                                        self._response([])]):
             self.assertEqual(updater.check_update().notes, "### 本次更新 · 2.1.0\n\n1. 新版说明")
         asset["digest"] = None
         with patch.object(updater, "_open", return_value=self._response(release)):
@@ -145,6 +145,7 @@ class UpdateTest(unittest.TestCase):
                     updater._download_asset(updater.RELEASES, update, target, lambda *_: None)
             self.assertEqual(target.read_bytes(), b"n")
 
+    @patch.object(updater, "TOOL_VERSION", "2.0.0")
     def test_install_keeps_previous_or_restores_it_when_startup_fails(self):
         for healthy in (True, False):
             with self.subTest(healthy=healthy), tempfile.TemporaryDirectory() as root:

@@ -21,7 +21,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication          # noqa: E402
 
 from dataclasses import replace                    # noqa: E402
-from src.clock import ClockAnchor
+from src.clock import ClockAnchor, _SCAN_VERSION
 from src.integrity import Defect, IntegrityReport
 from src.paths import source_set_dir
 from src.session_backup import load_session_snapshot, save_session_snapshot
@@ -176,7 +176,7 @@ class RescanScheduleTest(unittest.TestCase):
             self.assertEqual(w.table.item(0, 3).text(), "时钟 排队｜码流 排队")
             w._switch_source_set(visible[0], output)
             report = IntegrityReport(ok=False, frames=100, defects=[Defect(2.0, 3, 0.1, "drop")])
-            anchor = ClockAnchor(ok=True, offset=100.0, scanned=True,
+            anchor = ClockAnchor(ok=True, offset=100.0, scanned=True, scan_version=_SCAN_VERSION,
                                  jumps=[[12.0, 101.0, 1, 100.0, 1]])
             w._on_rescan_defects(first[1], report)
             w._on_rescan_clock(first[1], anchor)
@@ -208,7 +208,7 @@ class RescanScheduleTest(unittest.TestCase):
         self._queue_all([path])
         self.win._on_clock_progress(path, "正在扫描全片时钟 6/6…")
         self.assertEqual(self.win.lbl_jumps.text(), "时钟 99%")
-        anchor = ClockAnchor(ok=True, offset=100.0, scanned=True,
+        anchor = ClockAnchor(ok=True, offset=100.0, scanned=True, scan_version=_SCAN_VERSION,
                              jumps=[[12.0, 101.0, 1, 100.0, 1], [15.0, 98.0, 1, 101.0]])
 
         def sync():
@@ -238,6 +238,12 @@ class RescanScheduleTest(unittest.TestCase):
         self.assertEqual(self.win.table.horizontalHeaderItem(3).text(), "扫描")
         self.assertEqual(self.win.table.item(0, 3).text(), "时钟 ✓｜码流 ✓")
         self.assertIn("时钟", self.win.table.item(1, 3).text())
+
+    def test_旧版扫描缓存只用于预览(self):
+        anchor = ClockAnchor(ok=True, offset=100.0, scanned=True, scan_version=_SCAN_VERSION - 1)
+        self.win._apply_jumps(anchor)
+        self.assertEqual(self.win.lbl_jumps.text(), "时钟 待扫描")
+        self.assertFalse(self.win._scan_busy())
 
     def test_当前单轨预读不会禁用全队列扫描(self):
         self.win.btn_scan.setEnabled(False)
@@ -318,7 +324,7 @@ class RescanScheduleTest(unittest.TestCase):
     def test_回拨事件记录日志但不标红轨道(self):
         path = _paths(1)[0]
         self.win.cur_path = path
-        anchor = ClockAnchor(ok=True, offset=100.0, scanned=True,
+        anchor = ClockAnchor(ok=True, offset=100.0, scanned=True, scan_version=_SCAN_VERSION,
                              jumps=[[20.0, 85.0, 1, 100.0]])
         self.win._apply_jumps(anchor)
         self.assertEqual(self.win.lbl_jumps.text(), "时钟 100%")
