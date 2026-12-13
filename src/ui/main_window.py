@@ -67,7 +67,7 @@ from ..report import from_segments, write_report
 from ..segmenter import (benchmark_auto_encoder, encoder_available, selected_encoder,
                          tuned_phase, measured)
 from ..session_backup import (delete_session_snapshot, discard_session_snapshot,
-                              has_batch_snapshot, load_session_snapshot,
+                              forget_session_copies, has_batch_snapshot, load_session_snapshot,
                               marks_are_compatible, save_session_snapshot)
 from ..task_outputs import collect_task_outputs, output_refs, read_task_output_status, task_output_ref
 from ..timecode import (format_clock, format_tc, format_tc_short, job_clock_ranges, marked_master_range, parse_clock_ranges,
@@ -1689,6 +1689,8 @@ class MainWindow(QMainWindow):
                          "master_selection": j.get("master_selection"),
                          "output_refs": output_refs(j.get("output_refs"))})
         context = self._session_context()
+        if self.files:
+            context["session_folder"] = self._visible_set_folder or self._current_segment_output()
         ok, msg = save_session_snapshot(
             jobs,
             {"in": self.mark_in, "out": self.mark_out},
@@ -2149,6 +2151,7 @@ class MainWindow(QMainWindow):
         item = items.pop(source)
         items.insert(target, item)
         self._set_work = deque(items)
+        self._scan_waiting = any(isinstance(work, _SetScan) for work in items)
         self._save_set_queue()
         self._refresh_source_set_header()
         return True
@@ -2320,6 +2323,93 @@ class MainWindow(QMainWindow):
             self.settings.source_set_history = updated
             save_settings(self.settings)
 
+    def _forget_set_record(self, folder: str, *, merge: bool) -> str:
+        """只清选中路径及对应页面的记录；返回空串表示成功。"""
+        key = self._merge_set_key(folder)
+        if not key:
+            return "未选择素材套。"
+        if merge:
+            def matches(task):
+                return self._merge_set_key(self._merge_task_root(task)) == key
+
+            queued = {self._merge_set_key(p) for p in self._merge_queue}
+            if (any(matches(t) for t in self._merge_task_by_output.values())
+                    or any(matches(t) and self._merge_set_key(t["folder"]) in queued
+                           for t in self._merge_tasks)):
+                return "该套正在合并，请先停止或等待完成。"
+            # 合并让位时一条排队记录可能含多套镜头，逐镜头核对归属。
+            remaining = deque()
+            for work in self._set_work:
+                if not isinstance(work, _SetMerge):
+                    remaining.append(work)
+                    continue
+                tasks = [t for t in work.tasks
+                         if self._merge_set_key(t.get("source_root") or work.folder) != key]
+                if len(tasks) == len(work.tasks):
+                    remaining.append(work)
+                elif tasks:
+                    remaining.append(replace(work, tasks=tasks,
+                                             folder=tasks[0].get("source_root") or work.folder))
+            if remaining != self._set_work:
+                ok, message = save_set_queue([self._serialize_set_work(w) for w in remaining])
+                if not ok:
+                    return f"无法保存排队记录：{message}"
+                self._set_work = remaining
+            self._merge_tasks[:] = [t for t in self._merge_tasks if not matches(t)]
+            self._armed_merge_sets.discard(key)
+            self._merge_auto_scanned.discard(key)
+            self._merge_preflight_cache.pop(key, None)
+            self._show_merge_set(self._merge_view_set)
+            return ""
+
+        visible = self._visible_set_folder or (self._output_root_for_current_set() if self.files else "")
+        current = self._merge_set_key(visible) == key
+        running = self._last_batch if self._jobs_running_in_other_set is not None else visible
+        if ((self._active_set_scan and self._merge_set_key(self._active_set_scan.folder) == key)
+                or (self._merge_set_key(running) == key and
+                    (self._task_progress_active or self._pending_job_rows or self._starting_job_row >= 0))
+                or (current and not self._can_switch_source_set())):
+            return "该套正在处理，请先停止或等待完成。"
+        remaining = deque(work for work in self._set_work
+                          if not (isinstance(work, (_SetScan, _SetOutput))
+                                  and self._merge_set_key(work.folder) == key))
+        if len(remaining) != len(self._set_work):
+            ok, message = save_set_queue([self._serialize_set_work(w) for w in remaining])
+            if not ok:
+                return f"无法保存排队记录：{message}"
+            self._set_work = remaining
+            self._scan_waiting = any(isinstance(w, _SetScan) for w in remaining)
+            self._refresh_source_set_header()
+            self._refresh_scan_buttons()
+            QTimer.singleShot(0, self._service_priority_scan)
+        snapshot = load_session_snapshot(batch_dir=folder) or {}
+        ok, message = delete_session_snapshot(batch_dir=folder)
+        if not ok and message:
+            return message
+        self._set_task_views.pop(key, None)
+        self.settings.source_set_history = [
+            p for p in (self.settings.source_set_history or [])
+            if isinstance(p, str) and self._merge_set_key(p) != key]
+        if current:
+            self._reserve_preview()
+            self._visible_set_folder = ""
+            if self._jobs_running_in_other_set is None:
+                self._last_batch = ""
+                self._processing_files = []
+                self._active_paths = []
+            self._jobs = []
+            self._history.clear()
+            self._manual_snapshot_saved = False
+            self.clear_queue()
+            self._bind_visible_state(_TaskState())
+            self._clear_track_selection()
+            self._refresh_jobs()
+            self._update_scan_labels()
+            if hasattr(self, "_session_timer"):
+                self._session_timer.stop()
+        save_settings(self.settings)
+        return forget_session_copies(folder, snapshot.get("files") or [])
+
     def _pick_source_set_folder(self, root: str) -> str:
         history = self.settings.source_set_history
         folders = [folder for folder in history if isinstance(folder, str)] if isinstance(history, list) else []
@@ -2385,22 +2475,15 @@ class MainWindow(QMainWindow):
             answer = QMessageBox.question(
                 dlg, "删除套记录",
                 f"删除「{os.path.basename(folder)}」的任务快照和扫描记录？\n\n"
-                "只删记录：素材、视频和图片都保留。删除后无法再从切换列表恢复该套任务。",
+                f"{folder}\n该套未开始的扫描和输出将取消，素材、视频和图片都保留。",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:
                 return
-            ok, message = delete_session_snapshot(batch_dir=folder)
-            if not ok:
+            message = self._forget_set_record(folder, merge=False)
+            if message:
                 QMessageBox.warning(dlg, "删除套记录", f"删除失败：{message}")
                 return
-            history = [
-                path for path in (self.settings.source_set_history or [])
-                if not isinstance(path, str)
-                or os.path.normcase(os.path.normpath(path))
-                != os.path.normcase(os.path.normpath(folder))]
-            self.settings.source_set_history = history
-            save_settings(self.settings)
             choices.takeItem(choices.row(item))
             filter_sets(query.text())
             self.log("info",
@@ -2410,6 +2493,7 @@ class MainWindow(QMainWindow):
             item = choices.itemAt(pos)
             if item is None:
                 return
+            choices.setCurrentItem(item)
             menu = QMenu(dlg)
             action = menu.addAction("删除此套记录（保留输出）…")
             action.triggered.connect(lambda: _forget_set(item))
@@ -4486,17 +4570,28 @@ class MainWindow(QMainWindow):
 
     def _merge_set_root(self) -> str:
         """推断保存各编号素材套的根目录。"""
-        starts = [self.settings.last_input_dir]
-        starts += [str(task.get("source_root") or "") for task in self._merge_tasks]
+        queued = self._merge_queued_set_roots()
+        starts = [self._merge_view_set, self.settings.last_input_dir]
+        starts += [str(task.get("source_root") or "") for task in reversed(self._merge_tasks)]
         checked = set()
         for start in starts:
             if not isinstance(start, str) or not start:
                 continue
             path = os.path.abspath(start)
-            # 选中的是 113/120 这类编号套时先看父目录；选中的是素材根时先看自己。
-            numbered_set = bool(re.match(r"^\d+", os.path.basename(path)))
-            order = ((os.path.dirname(path), path)
-                     if numbered_set else (path, os.path.dirname(path)))
+            # 最近一次添加可能停在镜头目录，先还原素材套，再找同级套。
+            directions = ("前", "后", "左", "右")
+            if (self._merge_set_key(path) not in queued
+                    and os.path.basename(path) in directions
+                    and self._videos_in_folder(path)):
+                path = os.path.dirname(path)
+            parent = os.path.dirname(path)
+            if self._merge_set_key(path) in queued or any(
+                    self._videos_in_folder(os.path.join(path, d)) for d in directions):
+                if os.path.isdir(parent) and self._merge_targets(path):
+                    return parent
+                continue
+            order = ((parent, path) if re.match(r"^\d+", os.path.basename(path))
+                     else (path, parent))
             for candidate in order:
                 key = os.path.normcase(candidate)
                 if key in checked or not os.path.isdir(candidate):
@@ -4575,7 +4670,7 @@ class MainWindow(QMainWindow):
         choices = QListWidget()
         layout.addWidget(choices, 1)
         selected = None
-        last_input = os.path.normcase(os.path.abspath(self.settings.last_input_dir or ""))
+        last_input = self._merge_set_key(self._merge_view_set or self.settings.last_input_dir)
         candidate_rows = []
         for folder, count in candidates:
             state, addable = self._merge_set_queue_state(folder)
@@ -4634,6 +4729,41 @@ class MainWindow(QMainWindow):
                 choices.setCurrentItem(visible[0] if visible else None)
             buttons.button(QDialogButtonBox.StandardButton.Open).setEnabled(bool(visible))
 
+        def forget_merge(pos) -> None:
+            item = choices.itemAt(pos)
+            if item is None:
+                return
+            choices.setCurrentItem(item)
+            folder = item.data(Qt.ItemDataRole.UserRole)
+            menu = QMenu(dlg)
+            action = menu.addAction("删除此套记录（保留输出）…")
+            action.setEnabled(self._merge_set_key(folder) in self._merge_queued_set_roots())
+            if menu.exec(choices.viewport().mapToGlobal(pos)) != action:
+                return
+            if QMessageBox.question(
+                    dlg, "删除合并套记录",
+                    f"删除「{os.path.basename(folder)}」的合并记录并取消该套排队？\n"
+                    f"{folder}\n素材和合并成品都保留。",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            message = self._forget_set_record(folder, merge=True)
+            if message:
+                QMessageBox.warning(dlg, "删除合并套记录", message)
+                return
+            state, addable = self._merge_set_queue_state(folder)
+            prefix = "＋ 可添加" if addable else "成品"
+            count = len(self._merge_targets(folder))
+            item.setText(f"{prefix}｜{os.path.basename(folder)} · {count} 个镜头"
+                         + ("" if addable else f" · {state}") + f"\n{folder}")
+            item.setToolTip(f"{folder}\n{state}")
+            item.setForeground(QColor("#59c49b" if addable else "#8593a5"))
+            item.setData(Qt.ItemDataRole.UserRole + 1, addable)
+            filter_sets(query.text())
+            self.log("info", f"已清除合并套记录：{folder}（输出保留）")
+
+        choices.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        choices.customContextMenuRequested.connect(forget_merge)
         query.textChanged.connect(filter_sets)
         only_addable.toggled.connect(lambda _checked: filter_sets(query.text()))
         query.setFocus()

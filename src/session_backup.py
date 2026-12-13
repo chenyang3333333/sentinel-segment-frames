@@ -38,7 +38,7 @@ def _snapshot_paths(data: dict, convert) -> dict:
     result = dict(data)
     if isinstance(data.get("files"), list):
         result["files"] = [convert(path) for path in data["files"]]
-    for key in ("active_file", "master_file"):
+    for key in ("active_file", "master_file", "session_folder"):
         if key in data:
             result[key] = convert(data[key])
     if isinstance(data.get("jobs"), list):
@@ -217,6 +217,37 @@ def discard_session_snapshot() -> tuple[bool, str]:
             "scan_records": {},
             "clock_errors": {},
         })
+
+
+def forget_session_copies(folder: str, files: list[str]) -> str:
+    """分别核对启动快照和备份，避免误删另一套的恢复记录。"""
+    def key(path):
+        return os.path.normcase(os.path.abspath(path)) if isinstance(path, str) and path else ""
+
+    wanted = {key(p) for p in files}
+    for bak in (True, False):
+        path = _path(bak)
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                continue
+            data = resolve_snapshot_paths(raw, path)
+            saved = key(data.get("session_folder"))
+            if saved:
+                matches = saved == key(folder)
+            else:
+                root = key(data.get("output_root"))
+                matches = (wanted and "" not in wanted
+                           and (not root or root == key(os.path.dirname(folder)))
+                           and wanted == {key(p) for p in (data.get("files") or [])})
+            if matches:
+                os.remove(path)
+        except (FileNotFoundError, ValueError):
+            continue
+        except OSError as exc:
+            return str(exc)
+    return ""
 
 
 def delete_session_snapshot(*, batch_dir: str = "") -> tuple[bool, str]:

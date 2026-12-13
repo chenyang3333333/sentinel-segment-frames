@@ -1663,6 +1663,72 @@ class JobProgressUiTest(unittest.TestCase):
         w.settings.last_input_dir = self.tmp
         self.assertEqual(os.path.normcase(w._merge_set_root()), os.path.normcase(self.tmp))
 
+    def test_forget_merge_selected_set(self):
+        w = self.w
+        a, b = [Path(self.tmp, name) for name in ("车20", "车21")]
+        for folder in (a, b):
+            for direction in "前后左右":
+                camera = folder / direction
+                camera.mkdir(parents=True)
+                (camera / "a.mp4").touch()
+                w._merge_tasks.append(dict(folder=str(camera), source_root=str(folder)))
+        w._merge_view_set = str(b)
+        w.settings.last_input_dir = str(b / "前")
+        self.assertEqual(Path(w._merge_set_root()), a.parent)
+        self.assertEqual(w._merge_set_candidates(self.tmp), [(str(b), 4), (str(a), 4)])
+        w._armed_merge_sets.add(w._merge_set_key(str(b)))
+        w._merge_auto_scanned.add(w._merge_set_key(str(b)))
+        w._set_work.append(_SetMerge((), str(b), list(reversed(w._merge_tasks)),
+                                     [], Settings(), self.tmp, "copy", "auto"))
+        w._merge_queue = [str(b / "左")]
+        self.assertTrue(w._forget_set_record(str(b), merge=True))
+        w._merge_queue.clear()
+        self.assertEqual(w._forget_set_record(str(b), merge=True), "")
+        self.assertFalse(w._merge_set_is_armed(str(b)))
+        self.assertFalse(w._merge_auto_scanned)
+        self.assertEqual(w._set_work[0].folder, str(a))
+        self.assertEqual(w._set_work[0].tasks, list(reversed(w._merge_tasks)))
+        self.assertEqual(w.tbl_merge_tasks.rowCount(), 0)
+        self.assertEqual(len(w._merge_tasks), 4)
+        self.assertEqual(w._merge_set_queue_state(str(a)), ("已加入队列", False))
+        self.assertTrue((b / "左" / "a.mp4").exists())
+        self.assertEqual(Path(w._merge_set_root()), a.parent)
+
+    def test_forget_segment_selected_set(self):
+        from src.session_backup import save_session_snapshot, has_batch_snapshot, load_session_snapshot
+        w = self.w
+        w._task_progress_active = False
+        a, b = [str(Path(self.tmp, name)) for name in ("车20", "车21")]
+        w._visible_set_folder = w._last_batch = b
+        w.settings.source_set_history = [a, b]
+        w.files = [str(Path(self.tmp, "test.mp4"))]
+        w._history.append([])
+        for folder in (a, b):
+            for _ in range(2):
+                self.assertTrue(save_session_snapshot(w._jobs, {}, w.files, batch_dir=folder)[0])
+        w._save_session()
+        w._schedule_session_save()
+        w._set_work.append(_SetScan(tuple(w.files), b, {}))
+        w._scan_waiting = True
+        self.assertEqual(w._forget_set_record(a, merge=False), "")
+        self.assertTrue(w._scan_waiting)
+        self.assertFalse(has_batch_snapshot(a))
+        self.assertTrue(has_batch_snapshot(b))
+        self.assertTrue(load_session_snapshot())
+        self.assertTrue(w._jobs)
+        w._active_set_scan = w._set_work[0]
+        self.assertTrue(w._forget_set_record(b, merge=False))
+        self.assertTrue(has_batch_snapshot(b))
+        w._active_set_scan = None
+        self.assertEqual(w._forget_set_record(b, merge=False), "")
+        self.assertFalse(w._scan_waiting or w._set_work)
+        self.assertFalse(w.files or w._jobs or w._history or w._visible_set_folder)
+        self.assertFalse(w._session_timer.isActive())
+        self.assertIsNone(load_session_snapshot())
+        w._save_session()
+        self.assertFalse(has_batch_snapshot(b))
+        self.assertFalse(w.settings.source_set_history)
+
     def test_merge_targets_ignore_join_temp_artifacts(self):
         """失败合并留下的隐藏临时目录不能冒充镜头任务。"""
         w = self.w
