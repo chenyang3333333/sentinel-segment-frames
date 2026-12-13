@@ -65,16 +65,16 @@ class JobProgressUiTest(unittest.TestCase):
     def test_each_page_keeps_its_own_frame_source(self):
         w = self.w
         w.ck_combined_frames_segment.setChecked(False)
-        w.ck_dense_segment.setChecked(True)
+        self.assertFalse(hasattr(w, "ck_dense_segment"))
+        self.assertTrue(w.cmb_master.isHidden())
+        self.assertEqual(w.btn_scan.size(), w.btn_start_unstarted.size())
         saved = w._session_context()["settings"]
         w.ck_combined_frames_segment.setChecked(True)
-        w.ck_dense_segment.setChecked(False)
+        saved["dense_frames_from_segment"] = False
         w._apply_set_settings(saved)
         self.assertFalse(w.ck_combined_frames_segment.isChecked())
-        self.assertTrue(w.ck_dense_segment.isChecked())
         w.ck_extract.setChecked(False)
         self.assertFalse(w.ck_combined_frames_segment.isEnabled())
-        self.assertTrue(w.ck_dense_segment.isEnabled())
         settings = w.collect_settings()
         self.assertFalse(settings.frames_from_segment(standalone=False))
         self.assertTrue(settings.frames_from_segment(standalone=True))
@@ -163,8 +163,14 @@ class JobProgressUiTest(unittest.TestCase):
         w = self.w
         self.assertIn("扫描优先", w.ck_parallel_scan.text())
         w.ck_parallel_scan.setChecked(True)
-        w.ck_parallel_scan.setChecked(False)
-        self.assertIn("输出优先", w.status_label.text())
+        w.ck_merge_priority.click()
+        self.assertTrue(w.settings.merge_priority)
+        self.assertFalse(w.settings.parallel_scan)
+        w.ck_output_priority.click()
+        self.assertIn("分段抽帧优先", w.status_label.text())
+        self.assertFalse(w.settings.merge_priority)
+        self.assertFalse(hasattr(w, "btn_manual_clock"))
+        self.assertFalse(w.ck_fine_clock.isChecked())
         w.ck_parallel_scan.setChecked(True)
         self.assertIn("扫描优先", w.status_label.text())
         self.assertTrue(w.settings.parallel_scan)
@@ -178,7 +184,10 @@ class JobProgressUiTest(unittest.TestCase):
         w._task_progress_active = False
         w._batch_run_active = False
         w._active_phase = "scan"
-        w._phase_profile = SimpleNamespace(segment_workers=3, scan_workers=4)
+        w._rescan_inflight["test.mp4"] = "clock"
+        self.addCleanup(w._rescan_inflight.clear)
+        w._phase_profile = replace(w._phase_profile, segment_workers=3, scan_workers=4)
+        w.settings.scan_concurrency = 4
         w._adaptive_limits = AdaptiveConcurrency(1, 1)
         w._system_cpu_sampler = mock.Mock()
         w._system_cpu_sampler.sample.return_value = 40.0
@@ -201,8 +210,9 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertFalse(w._segmentation_output_busy())
 
     def test_scan_queue_keeps_its_own_worker_snapshot(self):
-        """扫描任务按入队时的扫描路数启动，不读取后来页面上的新值。"""
+        """自定义扫描任务按入队时的扫描路数启动。"""
         w = self.w
+        w.settings.performance_mode = "custom"
         work = _SetScan(
             (str(Path(self.tmp, "a.mp4")),), self.tmp, {},
             force=False, scan_workers=1)
@@ -231,7 +241,7 @@ class JobProgressUiTest(unittest.TestCase):
             w._schedule_next_merge()
         later.assert_called_once_with(80, w._run_next_merge)
 
-    def test_phase_start_remeasures_disk_and_resets_adaptive_limits(self):
+    def test_phase_start_reuses_disk_and_resets_adaptive_limits(self):
         w = self.w
         w.worker = None
         w._merge_active.clear()
@@ -244,7 +254,7 @@ class JobProgressUiTest(unittest.TestCase):
                 mock.patch.object(w, "_refresh_phase_profile", return_value=profile), \
                 mock.patch("src.ui.main_window.QTimer.singleShot"):
             w._activate_phase("scan", log=False)
-        clear.assert_called_once()
+        clear.assert_not_called()
         self.assertEqual(
             w._adaptive_limits.heavy, max(1, profile.segment_workers))
         self.assertEqual(
@@ -1121,7 +1131,10 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertEqual(w.cmb_preset.currentText(), "medium")
         self.assertEqual(w.sp_crf.value(), 18)
         # 编码期间不再暂停预览：选段和播放保持可用。
-        self.assertFalse(w.cmb_encoder.isEnabled())
+        self.assertTrue(w.cmb_encoder.isEnabled())
+        self.assertTrue(w.sp_crf.isEnabled())
+        self.assertTrue(w.cmb_preset.isEnabled())
+        self.assertFalse(w.sp_conc.isEnabled())
         with mock.patch.object(w.vplayer, "is_playing", return_value=True), \
                 mock.patch.object(w.vplayer, "toggle") as toggle:
             w._pause_preview_for_low_spec()
@@ -1154,17 +1167,17 @@ class JobProgressUiTest(unittest.TestCase):
             w._set_performance_mode("auto")
         self.assertEqual(w.settings.performance_mode, "auto")
         self.assertEqual(w.btn_perf.text(), "性能：自动")
-        self.assertFalse(w.cmb_encoder.isEnabled())
+        self.assertTrue(w.cmb_encoder.isEnabled())
         # 自动档不再改预览画质，自定义时选的 720p 保持不变。
         self.assertEqual(w.vplayer.quality_height(), 720)
 
-    def test_manual_auto_mode_keeps_the_automatic_encoder_strategy(self):
+    def test_auto_budget_preserves_selected_encoder(self):
         w = self.w
         w.settings.performance_mode = "custom"
         w.settings.hardware_encoder = "h264_nvenc"
         w.settings.auto_encoder_choice = "h264_qsv"
         w._set_performance_mode("auto")
-        self.assertEqual(w.settings.hardware_encoder, "auto")
+        self.assertEqual(w.settings.hardware_encoder, "h264_nvenc")
         self.assertEqual(w.settings.auto_encoder_choice, "h264_qsv")
         w._set_performance_mode("custom")
         self.assertEqual(w.settings.hardware_encoder, "h264_nvenc")
@@ -1175,6 +1188,8 @@ class JobProgressUiTest(unittest.TestCase):
         job = {"no": 1, "ranges": "00:00:00-00:02:00"}
         output = _SetOutput(("left.mp4",), "a", [job], [(job, False)], settings)
         unknown = _SetScan(("right.mp4",), "b", {})
+        # 没有合并任务时，合并优先保留其余队列的相对顺序。
+        w.settings.merge_priority = True
         w._set_work.extend([output, unknown, replace(output, folder="c")])
         with mock.patch.object(w, "_active_eta_seconds", return_value=60), \
                 mock.patch.object(w, "_task_eta_rate", return_value=2):
@@ -1240,8 +1255,8 @@ class JobProgressUiTest(unittest.TestCase):
     def test_auto_profile_aggressively_fills_page_concurrency(self):
         w = self.w
         phase = replace(
-            w._phase_profile, segment_workers=3, scan_workers=1,
-            merge_probe_workers=6, merge_workers=2)
+            w._phase_profile, physical_cores=6, memory_gb=32, segment_workers=3, scan_workers=1,
+            merge_probe_workers=6, merge_workers=2, io_cap=4)
         profile = {
             "slots": 3, "phase": phase, "encoder": "cpu", "gpu": 0,
             "cores": 12, "memory": 32.0, "disks": ["ssd"],
@@ -1249,13 +1264,13 @@ class JobProgressUiTest(unittest.TestCase):
         w.settings.hardware_encoder = "cpu"
         w._apply_auto_profile(profile, log=False)
         self.assertEqual(w.settings.concurrency, 4)
-        self.assertEqual(w.settings.scan_concurrency, 3)
+        self.assertEqual(w.settings.scan_concurrency, 4)
         self.assertEqual(w.settings.merge_scan_concurrency, 4)
         self.assertEqual(w.settings.merge_concurrency, 2)
         self.assertEqual(
             (w.sp_conc.value(), w.sp_scan_conc.value(),
              w.sp_merge_scan.value(), w.sp_merge_conc.value()),
-            (4, 3, 4, 2))
+            (4, 4, 4, 2))
         self.assertFalse(w.sp_scan_conc.isEnabled())
         self.assertFalse(w.sp_merge_scan.isEnabled())
         self.assertFalse(w.sp_merge_conc.isEnabled())

@@ -67,10 +67,12 @@ class AdaptiveConcurrency:
         self.scan = max(1, int(scan))
         self._last_change = 0.0
         self._low_since = 0.0
+        self._rate = 0.0
+        self._declines = 0
 
     def update(self, *, base_heavy: int, base_scan: int, cpu_percent: float,
                available_gb: float, output_active: bool, now: float | None = None,
-               allow_scan_boost: bool = True) -> AdaptiveTarget:
+               allow_scan_boost: bool = True, throughput: float | None = None) -> AdaptiveTarget:
         now = time.monotonic() if now is None else float(now)
         base_heavy = max(1, min(4, int(base_heavy)))
         base_scan = max(1, min(4, int(base_scan)))
@@ -78,13 +80,23 @@ class AdaptiveConcurrency:
         memory = max(0.0, float(available_gb))
 
         heavy = min(self.heavy, base_heavy)
+        # 比较同档连续采样；稳定满载不用降档，内存保护始终有效。
+        measured = output_active and throughput is not None and throughput > 0
+        if measured:
+            slower = self._rate > 0 and throughput < self._rate * 0.8
+            self._declines = self._declines + 1 if slower and cpu >= 78 else 0
+            if not self._declines:
+                self._rate = throughput if not self._rate else 0.7 * self._rate + 0.3 * throughput
+        else:
+            self._rate = 0.0
+            self._declines = 0
         if memory and memory < 1.5:
             heavy = 1
         elif memory and memory < 2.5:
             heavy = min(heavy, 1)
-        elif (memory and memory < 4.0) or cpu >= 88.0:
+        elif (memory and memory < 4.0) or (cpu >= 88.0 and not measured) or self._declines >= 2:
             heavy = max(1, heavy - 1)
-        elif cpu >= 78.0:
+        elif cpu >= 78.0 and not measured:
             heavy = max(1, min(heavy, base_heavy - 1 or 1))
 
         low_load = (cpu <= 62.0
@@ -92,7 +104,7 @@ class AdaptiveConcurrency:
         if low_load:
             if self._low_since <= 0:
                 self._low_since = now
-            if now - self._low_since >= 18.0 and now - self._last_change >= 12.0:
+            if now - self._low_since >= 5.0 and now - self._last_change >= 5.0:
                 heavy = min(base_heavy, heavy + 1)
         else:
             self._low_since = 0.0
@@ -100,8 +112,8 @@ class AdaptiveConcurrency:
         if output_active:
             scan = 1 if cpu >= 70.0 or (memory and memory < 4.0) else min(2, base_scan)
         elif (allow_scan_boost and low_load and self._low_since > 0
-              and now - self._low_since >= 10.0):
-            scan = min(4, max(base_scan, 2 + (1 if cpu <= 45.0 else 0)))
+              and now - self._low_since >= 5.0):
+            scan = min(4, max(self.scan, base_scan, 3 if cpu <= 45.0 else 2))
         else:
             scan = base_scan
         if memory and memory < 2.0:
@@ -109,9 +121,13 @@ class AdaptiveConcurrency:
 
         changed = heavy != self.heavy or scan != self.scan
         if changed:
+            if heavy != self.heavy:
+                self._rate = 0.0
+                self._declines = 0
             self.heavy, self.scan = heavy, scan
             self._last_change = now
-            self._low_since = 0.0
+            if not low_load:
+                self._low_since = 0.0
         reasons = []
         if cpu >= 78:
             reasons.append("CPU 高")

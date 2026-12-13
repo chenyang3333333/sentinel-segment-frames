@@ -98,9 +98,9 @@ class RescanScheduleTest(unittest.TestCase):
         self.win.worker = object()
         self._queue_all(_paths(4))
         self.assertIn("扫描中 1 路", self.win.btn_scan.text())
-        self.assertIn("排队 3 路", self.win.btn_scan.text())
-        self.assertIn("低优先级，最多 1 路并发", self.win.status_label.text())
-        self.assertIn("分段输出继续", self.win.status_label.text())
+        self.assertIn("排队 3 路", self.win.status_label.text())
+        self.assertIn("最多 1 路并发", self.win.status_label.text())
+        self.assertNotIn("分段输出继续", self.win.status_label.text())
         self.win.worker = None
 
     def test_完成一条立刻补位(self):

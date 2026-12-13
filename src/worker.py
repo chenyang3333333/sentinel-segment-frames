@@ -13,7 +13,8 @@ import threading
 import time
 import traceback
 from collections import Counter, OrderedDict, deque
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait, FIRST_COMPLETED
 from dataclasses import asdict, replace
 from fractions import Fraction
 
@@ -23,7 +24,7 @@ from . import sampling
 from .config import Settings, params_fingerprint, sampling_arg
 from .clock import (_Ocr, _frame_probe, clock_ranges_to_pts, clock_stamp,
                     find_pts_for_epoch, load_cached_clock, read_clock)
-from .extractor import extract_segment
+from .extractor import extract_segment, _offsets
 from .ffmpeg_bin import update_volume_cap_override, volume_cap_override
 from .joiner import overlaps_filled_gap, read_join_gaps
 from .landing_cache import LandingCache
@@ -35,7 +36,7 @@ from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_META, DIR_PENDING, DIR_RECORD,
                        task_identity, task_segment_name, task_storage_name,
                        update_frames, update_row_from_file, write_manifest)
 from .paths import logs_dir  # noqa: F401  (保留给日志路径扩展)
-from .phase_policy import automatic_phase_budget, detect_phase_profile
+from .phase_policy import detect_phase_profile
 from .pending import descriptor_base, frame_retry_records, mark_frame_fixed, read_descriptor, resolve_in_place
 from .planner import (PlanStats, Segment, parse_ranges, plan, plan_ranges,
                       resolve_targets)
@@ -47,7 +48,7 @@ from .proc_guard import (GATE, STALLS, kill_all,
 from .probe import keyframe_stats, list_keyframes, probe_media, verify_segment
 from .quality import pct_to_qv
 from .segmenter import (benchmark_auto_encoder, container_for, retime_segment,
-                        run_segment, selected_encoder, tail_error)
+                        run_segment, selected_encoder, tail_error, measured, tuned_phase)
 from .task_outputs import remember_frame_export
 from .timecode import format_clock, job_clock_ranges, marked_master_range, parse_clock_ranges
 from .verify import verify_output_osd
@@ -171,6 +172,7 @@ class OsdUnreadableError(RuntimeError):
 
 
 class JobWorker(QThread):
+    encoder_detected = pyqtSignal(object)
     log_signal = pyqtSignal(str, str)            # level, message
     file_started = pyqtSignal(int, str)          # row, path
     task_started = pyqtSignal(int, int)          # task row (0-based), task count
@@ -246,6 +248,8 @@ class JobWorker(QThread):
                  queued_next_job: dict | None = None):
         super().__init__(parent)
         self._file_state = threading.local()
+        self._cut_pool = None
+        self._verify_slots = threading.BoundedSemaphore(max(1, min(3, (os.cpu_count() or 4) // 4)))
         self.files = list(files)
         self.settings = settings
         self.output_root = output_root
@@ -262,6 +266,9 @@ class JobWorker(QThread):
         self._pending_detail_settings: dict | None = None
         self.scan_priority_hold = threading.Event()
         self.scan_priority_waiting = threading.Event()
+        self._priority_lock = threading.Lock()
+        self._output_threads = set()
+        self._parked_threads = set()
         self._runtime_concurrency = max(
             1, min(4, int(volume_cap or self.settings.concurrency or 1)))
         self._master: dict | None = None          # 当前任务主镜头算出的切分基准
@@ -296,6 +303,8 @@ class JobWorker(QThread):
         self._pause.set()                        # set 表示允许继续
         self._lock = threading.Lock()
         self._segment_activity_lock = threading.Lock()
+        self._media_seconds = 0.0
+        self._sample_started = time.monotonic()
         self._segment_activity_at = 0.0
         self._stats_lock = threading.Lock()
         self._verify_lock = threading.Lock()
@@ -325,6 +334,18 @@ class JobWorker(QThread):
         self._last_extract_timings: dict[str, float] = {}
 
     # ---------- 控制 ----------
+    def sample_throughput(self):
+        """每秒处理的视频秒数，排除不同镜头的绝对时间戳起点。"""
+        with self._segment_activity_lock:
+            now = time.monotonic()
+            elapsed = now - self._sample_started
+            if elapsed < 2:
+                return None
+            rate = self._media_seconds / elapsed
+            self._media_seconds = 0.0
+            self._sample_started = now
+            return rate or None
+
     def _emit_segment_activity(self, _seconds: float | None = None) -> None:
         """把 FFmpeg 实际进度低频转成阶段心跳，避免正常长段被看门狗误杀。"""
         now = time.monotonic()
@@ -570,7 +591,8 @@ class JobWorker(QThread):
 
     # ---------- 主流程 ----------
     def run(self) -> None:
-        with volume_cap_override(self._runtime_concurrency, owner=self):
+        manual = self.settings.performance_mode == "custom"
+        with volume_cap_override(self._runtime_concurrency if manual else None, owner=self):
             self._run()
 
     def set_runtime_concurrency(self, value: int) -> None:
@@ -600,15 +622,71 @@ class JobWorker(QThread):
         self.settings = replace(self.settings, **changes)
         return True
 
-    def _yield_to_priority_scan(self) -> bool:
-        if self.scan_priority_hold.is_set():
+    def _sync_priority_waiting(self):
+        # 只有全部镜头、切段和预取线程都已收尾，才能交出共享额度。
+        if (self.scan_priority_hold.is_set() and self._parked_threads
+                and self._output_threads <= self._parked_threads):
             self.scan_priority_waiting.set()
-            try:
-                while self.scan_priority_hold.is_set() and not self.cancelled:
-                    self._cancel.wait(0.1)
-            finally:
-                self.scan_priority_waiting.clear()
-        return not self.cancelled
+        else:
+            self.scan_priority_waiting.clear()
+
+    @contextmanager
+    def _output_participant(self):
+        ident = threading.get_ident()
+        with self._priority_lock:
+            self._output_threads.add(ident)
+        try:
+            yield self._yield_to_priority_scan()
+        finally:
+            with self._priority_lock:
+                self._output_threads.discard(ident)
+                self._sync_priority_waiting()
+
+    def _yield_to_priority_scan(self) -> bool:
+        if not self.scan_priority_hold.is_set():
+            return not self.cancelled
+        ident = threading.get_ident()
+        with self._priority_lock:
+            self._parked_threads.add(ident)
+            self._sync_priority_waiting()
+        while True:
+            with self._priority_lock:
+                if not self.scan_priority_hold.is_set() or self.cancelled:
+                    self._parked_threads.discard(ident)
+                    self._sync_priority_waiting()
+                    return not self.cancelled
+            self._cancel.wait(0.05)
+
+    def _calibrate_encoder(self):
+        s = self.settings
+        if s.precision_mode == "copy" or self.task == "frames":
+            return
+        if s.performance_mode != "auto" and s.hardware_encoder != "auto":
+            return
+        source = self.files[0] if self.files else ""
+        if not os.path.isfile(source):
+            return
+        try:
+            codec = benchmark_auto_encoder(
+                s, source, cancel=self._cancel, persist=False,
+                on_progress=lambda i, n, name, state, elapsed: self.log_signal.emit(
+                    "info", f"编码检测 {i}/{n} {name} {'测速中' if state == 'start' else state}"))
+        except Exception as exc:
+            self.log_signal.emit("warn", f"编码测速失败，使用保守并发：{exc}")
+            s.encoder_trials = {}
+            if s.hardware_encoder == "auto":
+                s.auto_encoder_choice = "cpu"
+            return
+        if self.cancelled:
+            return
+        result = measured(s, codec)
+        if not result and s.performance_mode == "auto":
+            s.concurrency = self._runtime_concurrency = 1
+            self.log_signal.emit("info", "当前编码器没有本机并发记录，暂用 1 路，可手动重新检测")
+        if result and s.performance_mode == "auto":
+            self._runtime_concurrency = s.concurrency = result["workers"]
+            s.gpu_sessions = 0 if codec == "cpu" else result["workers"]
+        self.encoder_detected.emit(replace(s))
 
     def _run(self) -> None:  # noqa: C901
         ok_count, fail_count = 0, 0
@@ -642,7 +720,7 @@ class JobWorker(QThread):
             self._cpu_count = cpu
             STALLS.take()                     # 清掉上轮的看门狗记录
             self.log_signal.emit(
-                "info", f"阶段策略：{self._phase_profile.summary()}")
+                "info", f"分段/抽帧准备 · 并发上限 {base_limit} 路")
             if self.task == "frames":
                 self._run_frames_only()
                 return
@@ -670,22 +748,16 @@ class JobWorker(QThread):
                 self.log_signal.emit("error", msg)
                 self.finished_all.emit(False, msg)
                 return
-            if self.settings.hardware_encoder == "auto":
-                needs_probe = (not self.settings.auto_encoder_choice
-                               or not self.settings.auto_encoder_signature)
-                if needs_probe:
-                    self.log_signal.emit("info", "自动编码器首次本机测速中…")
-                choice = benchmark_auto_encoder(
-                    self.settings, self.files[0] if self.files else "")
-                if needs_probe:
-                    self.log_signal.emit(
-                        "ok", f"自动编码器已选择并保存：{choice}")
+            self._calibrate_encoder()
+            if self.cancelled:
+                self.finished_all.emit(False, "已停止")
+                return
             encoder = selected_encoder(self.settings)
             configured_gpu = int(self.settings.gpu_sessions or 0)
             GATE.set_gpu_sessions(
                 configured_gpu or (1 if encoder in ("h264_qsv", "h264_mf") else 2))
             if configured_gpu:
-                self.log_signal.emit("info", f"GPU 编码并发：手动 {configured_gpu} 路")
+                self.log_signal.emit("info", f"GPU 编码并发上限：{configured_gpu} 路")
             # 自动测速后按最终编码器重算分段阶段。
             self._phase_profile = detect_phase_profile(
                 encoder=encoder, gpu_sessions=GATE.gpu_sessions,
@@ -693,17 +765,18 @@ class JobWorker(QThread):
                 output_paths=[self.batch_dir or self.output_root],
                 logical_cores=cpu)
             if self.settings.performance_mode == "auto":
-                self._phase_profile = automatic_phase_budget(self._phase_profile)
+                self._phase_profile = tuned_phase(self._phase_profile, self.settings)
             GATE.set_probe_cap(min(4, self._phase_profile.follower_workers))
             final_job_limit = (
                 self._runtime_concurrency
                 if self.settings.performance_mode == "custom"
                 else self._phase_profile.segment_workers)
             GATE.set_job_limit(final_job_limit)
-            base_limit = GATE.heavy_capacity
+            # 检测结果通过排队信号同步到 UI，旧的瞬时额度不能固化为整批上限。
+            base_limit = final_job_limit
             self._base_limit = base_limit
             self.log_signal.emit(
-                "info", f"分段阶段已切换：{self._phase_profile.summary()}")
+                "info", f"分段编码 {encoder} · 并发上限 {base_limit} 路")
             master_prep_started = time.monotonic()
             self._prepare_first_master(jobs[0] if jobs else {})
             self.log_signal.emit(
@@ -721,8 +794,7 @@ class JobWorker(QThread):
                 if not self._yield_to_priority_scan():
                     break
                 if self._take_detail_settings():
-                    if self.settings.hardware_encoder == "auto":
-                        benchmark_auto_encoder(self.settings, self.files[0] if self.files else "")
+                    self._calibrate_encoder()
                     encoder = selected_encoder(self.settings)
                     GATE.set_gpu_sessions(self.settings.gpu_sessions or (
                         1 if encoder in ("h264_qsv", "h264_mf") else 2))
@@ -732,11 +804,12 @@ class JobWorker(QThread):
                         output_paths=[self.batch_dir or self.output_root],
                         logical_cores=cpu)
                     if self.settings.performance_mode == "auto":
-                        self._phase_profile = automatic_phase_budget(self._phase_profile)
+                        self._phase_profile = tuned_phase(self._phase_profile, self.settings)
                     GATE.set_probe_cap(min(4, self._phase_profile.follower_workers))
                     if self.settings.performance_mode == "auto":
                         GATE.set_job_limit(self._phase_profile.segment_workers)
-                    base_limit = GATE.heavy_capacity
+                    base_limit = (self._runtime_concurrency if self.settings.performance_mode == "custom"
+                                  else self._phase_profile.segment_workers)
                     self._base_limit = base_limit
                     self.log_signal.emit("info", "已应用新的详细设置，本任务四路使用同一套参数")
                 active_task = ji - 1
@@ -1123,7 +1196,7 @@ class JobWorker(QThread):
 
     def _start_next_master_prefetch(self, job: dict | None) -> None:
         """三路跟随开始后，只预取下一条主镜头。"""
-        if not job or self.cancelled or self._warm_stop.is_set():
+        if not job or self.cancelled or self._warm_stop.is_set() or self.scan_priority_hold.is_set():
             return
         if self._phase_profile.prefetch_lookahead <= 0:
             return
@@ -1144,8 +1217,13 @@ class JobWorker(QThread):
                 "info", f"{label}主镜头预取完成：{requests} 个端点｜"
                       f"{time.monotonic() - started:.1f}s")
 
+        def warm_if_allowed():
+            with self._output_participant() as ready:
+                if ready and not self._warm_stop.is_set():
+                    _run()
+
         self._warm_thread = threading.Thread(
-            target=_run, name="sentinel-next-master-prefetch", daemon=True)
+            target=warm_if_allowed, name="sentinel-next-master-prefetch", daemon=True)
         self._warm_thread.start()
 
     def _warm_master_job(self, job: dict) -> int:
@@ -1467,7 +1545,7 @@ class JobWorker(QThread):
         fixed: list[int] = []
         self.seg_progress.emit(row, 0, len(selected))
         for i, r in enumerate(selected, start=1):
-            if self.cancelled:
+            if not self._yield_to_priority_scan():
                 break
             seg = by_idx.get(r.seg_index)
             retry = retries.get(r.seg_index)
@@ -1891,6 +1969,10 @@ class JobWorker(QThread):
         }
 
         def run_one(row: int, path: str, thread_budget: int) -> bool:
+            with self._output_participant() as ready:
+                return ready and process_camera(row, path, thread_budget)
+
+        def process_camera(row: int, path: str, thread_budget: int) -> bool:
             if self.cancelled:
                 return False
             self._thread_budget_hint = max(1, min(32, int(thread_budget)))
@@ -1954,8 +2036,9 @@ class JobWorker(QThread):
         self._parallel_followers = True
         parallel_threads = max(
             2, min(self._phase_profile.follower_encoder_threads,
-                   self._cpu_count // max(2, len(items))))
+                   cpu // max(2, len(items))))
         pool = ThreadPoolExecutor(max_workers=max(2, len(items)))
+        self._cut_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="shared-cut")
         try:
             main_future = pool.submit(run_one, main_row, main_path, parallel_threads)
             while not self._master_plan_ready.wait(timeout=0.2):
@@ -1994,6 +2077,8 @@ class JobWorker(QThread):
             self._master_plan_ready.set()
             self._master_verify_ready.set()
             pool.shutdown(wait=True, cancel_futures=self.cancelled)
+            self._cut_pool.shutdown(wait=True, cancel_futures=True)
+            self._cut_pool = None
         return state
 
     def _process_file(self, row: int, path: str, job_dir: str = "",
@@ -2337,17 +2422,24 @@ class JobWorker(QThread):
         aligned = bool(master and self._master is not None and clock_sec)
         if follow and self._parallel_followers:
             while not self._master_verify_ready.wait(timeout=0.2):
-                if self.cancelled:
+                if not self._yield_to_priority_scan():
                     self.file_done.emit(row, False, "已停止")
                     return False
         if aligned or self._should_verify_output_osd():
             with self._verify_lock:
                 master_outputs = (self._master.setdefault("verified_outputs", {})
                                   if aligned else None)
+            # 主镜头已发布基准，跟随镜头只读。OCR 不占用偏移集合的锁。
+            while not self._verify_slots.acquire(timeout=0.1):
+                if not self._yield_to_priority_scan():
+                    return False
+            try:
                 osd_failed = self._verify_output_rows(
                     rows, job_dir, master_outputs=master_outputs,
                     follow=follow, meta_dir=meta_dir,
                     start_only=not s.strict_end_osd)
+            finally:
+                self._verify_slots.release()
         if is_master:
             self._master_verify_ready.set()
         self._phase_stats["OSD验收"] = time.monotonic() - osd_started_at
@@ -2459,6 +2551,8 @@ class JobWorker(QThread):
         """逐段核验正式视频首末 OSD；返回验收失败段号。"""
         failed: set[int] = set()
         for r in rows:
+            if not self._yield_to_priority_scan():
+                break
             if (r.status not in ("done", "skipped")
                     or not r.clock_start or not r.clock_end):
                 continue
@@ -2504,17 +2598,15 @@ class JobWorker(QThread):
                     # 每路各自允许 ±1 秒，但三路不能同时出现 +1 和 -1：
                     # 只要求"已见偏移"的极差 ≤1（0/+1 或 0/-1 的任意组合都通过）。
                     # 主轨不登记偏移，由第一路跟随机位写入，后两路按跨度判断。
-                    offsets = self._master.setdefault("end_offsets", {})
-                    seen = offsets.get(r.seg_index)
-                    if seen is None:
-                        seen = set()
-                        offsets[r.seg_index] = seen
-                    trial = {*seen, offset}
-                    if max(trial) - min(trial) > 1:
-                        offset_mismatch = (sorted(seen), offset)
-                        checked["ok"] = False
-                    else:
-                        seen.add(offset)
+                    with self._verify_lock:
+                        offsets = self._master.setdefault("end_offsets", {})
+                        seen = offsets.setdefault(r.seg_index, set())
+                        trial = {*seen, offset}
+                        if max(trial) - min(trial) > 1:
+                            offset_mismatch = (sorted(seen), offset)
+                            checked["ok"] = False
+                        else:
+                            seen.add(offset)
             if not checked["ok"]:
                 last_rule = (f"主镜头末帧 {master_last}（允许差 1 秒）" if master_last else
                              f"期望 {checked['expected_last']} 或终点边界 "
@@ -3333,7 +3425,7 @@ class JobWorker(QThread):
                       do_frames: bool, phase_stats: dict[str, float] | None = None,
                       *, on_first_launch=None
                       ) -> None:
-        """切段与抽帧重叠执行，按段号消费，切完待抽的段也占用提交槽位。"""
+        """新任务按完成顺序消费，编号及清单仍按原段序，旧图续跑按段序。"""
         if not pending and not do_frames:
             return
         s = self.settings
@@ -3357,7 +3449,10 @@ class JobWorker(QThread):
         if workers > 1:
             self.log_signal.emit(
                 "info", f"输入和输出均为快盘，允许 {workers} 个分段并行重编码")
-        if precision == "copy" or workers == 1:
+        trial = measured(s, "cpu") if not custom and selected_encoder(s) == "cpu" else {}
+        if trial and precision != "copy":
+            thread_budget = trial["threads"]
+        elif precision == "copy":
             thread_budget = None
         else:
             hint = self._thread_budget_hint
@@ -3370,7 +3465,7 @@ class JobWorker(QThread):
                            self._cpu_count // max(1, workers)))
         # 阶段档位是当前阶段允许同时运行的媒体进程总数；抽帧窗口可以预排，
         # 但真正进入 ffmpeg 时也要服从同一个上限，不能再额外多开一路。
-        pipeline_limit = min(disk_limit, workers)
+        pipeline_limit = min(disk_limit, phase_cap)
         window = [workers + int(do_frames)]
         pipeline_stop = threading.Event()
         launch_lock = threading.Lock()
@@ -3383,6 +3478,13 @@ class JobWorker(QThread):
                 phase_stats[name] = phase_stats.get(name, 0.0) + max(0.0, seconds)
 
         def _cut(item):
+            with self._output_participant() as ready:
+                if not ready:
+                    item[3].status = "cancelled"
+                    return item[3]
+                return _cut_started(item)
+
+        def _cut_started(item):
             seg, out_path, name, r = item
             try:
                 if not self._wait_if_paused(pipeline_stop):
@@ -3406,6 +3508,16 @@ class JobWorker(QThread):
                     if on_first_launch is not None:
                         on_first_launch(requested_at, launched_at)
 
+                last_position = None
+
+                def progress(seconds):
+                    nonlocal last_position
+                    if last_position is not None and 0 < seconds - last_position <= seg.dur:
+                        with self._segment_activity_lock:
+                            self._media_seconds += seconds - last_position
+                    last_position = seconds
+                    self._emit_segment_activity(seconds)
+
                 hard_scale = 1.0
                 for attempt in (1, 2):
                     requested_at = time.monotonic()
@@ -3413,7 +3525,7 @@ class JobWorker(QThread):
                         info, seg, out_path, ext, s,
                         absolute_ts=s.keep_pts, cancel=self._cancel, log_path=log_path,
                         precision=precision, tag=f"段{seg.idx:04d}",
-                        on_progress=self._emit_segment_activity,
+                        on_progress=progress,
                         on_process=on_process if on_first_launch is not None else None,
                         hard_scale=hard_scale,
                     )
@@ -3477,10 +3589,33 @@ class JobWorker(QThread):
         done_segs = 0
         self.seg_progress.emit(row, 0, total_segs)   # 本文件开跑：界面百分比归零
 
-        pool = ThreadPoolExecutor(max_workers=4)
+        pool = self._cut_pool or ThreadPoolExecutor(max_workers=4)
         queue = deque(sorted(pending, key=lambda item: item[0].idx))
         order = sorted(rows, key=lambda item: item.seg_index)
         arg = sampling_arg(s) if do_frames else 0.0
+        fresh = len(pending) == len(rows) and (
+            not do_frames or not os.path.isdir(frames_root)
+            or not any(name.lower().endswith((".jpg", ".jpeg", ".png"))
+                       for name in os.listdir(frames_root)))
+        starts = {}
+        plan = RunState(meta_dir) if meta_dir and do_frames else None
+        if do_frames and (fresh or (plan and plan.data.get("reserved_frames"))):
+            cursor = 0
+            for entry in order:
+                segment = by_idx[entry.seg_index]
+                offsets = _offsets(s.sampling_mode, arg, segment, info.fps_float,
+                                   s.skip_first_frame, self._sampling_span(segment))
+                starts[entry.seg_index] = cursor
+                if offsets:
+                    cursor = (cursor or offsets[0][0] - 1) + len(offsets)
+            # 中途退出时后段可能先落盘，续跑按同一份编号表填空，不追到末尾。
+            allocation = [s.sampling_mode, arg, s.skip_first_frame, s.image_format,
+                          [list(pair) for pair in starts.items()], cursor]
+            if plan and fresh:
+                plan.data["reserved_frames"] = allocation
+                plan.save()
+            elif plan and plan.data.get("reserved_frames") != allocation:
+                starts.clear()
         inflight: dict[int, Future] = {}
         previous_job_limit = GATE.job_limit
 
@@ -3498,8 +3633,19 @@ class JobWorker(QThread):
             self._apply_dynamic_load(self._cpu_count, pipeline_limit, thread_budget)
             _submit_more()
             for r in order:
-                if not self._wait_if_paused():
+                if not self._yield_to_priority_scan() or not self._wait_if_paused():
                     break
+                if fresh:
+                    while inflight and not self.cancelled:
+                        if not self._yield_to_priority_scan():
+                            break
+                        ready, _ = wait(inflight.values(), timeout=0.2, return_when=FIRST_COMPLETED)
+                        if ready:
+                            r = next(f.result() for f in inflight.values() if f in ready)
+                            break
+                        _submit_more()
+                    if self.cancelled:
+                        break
                 seg_index = r.seg_index
                 future = inflight.get(seg_index)
                 if future is not None:
@@ -3508,6 +3654,8 @@ class JobWorker(QThread):
                             r = future.result(timeout=0.2)
                             break
                         except TimeoutError:
+                            if not self._yield_to_priority_scan():
+                                break
                             if self._runtime_changed.is_set():
                                 self._runtime_changed.clear()
                                 _submit_more()
@@ -3515,13 +3663,19 @@ class JobWorker(QThread):
                     if not self._wait_if_paused():
                         break
                 self._after_segment(row, r)
+                if not self._yield_to_priority_scan():
+                    break
                 if (do_frames and not self.cancelled
                         and r.status in ("done", "skipped")):
                     seg = by_idx.get(seg_index)
                     if seg is not None:
                         frames_started_at = time.monotonic()
-                        self._extract_one(row, info, seg, r, frames_root, job_dir,
-                                          meta_dir, frames_log_dir)
+                        self._file_state.reserved_start = starts.get(seg_index)
+                        try:
+                            self._extract_one(row, info, seg, r, frames_root, job_dir,
+                                              meta_dir, frames_log_dir)
+                        finally:
+                            self._file_state.reserved_start = None
                         _phase_add("抽帧", time.monotonic() - frames_started_at)
                         for name, seconds in self._last_extract_timings.items():
                             _phase_add(f"抽帧-{name}", seconds)
@@ -3544,9 +3698,18 @@ class JobWorker(QThread):
                 self.seg_progress.emit(row, done_segs, total_segs)
         finally:
             pipeline_stop.set()
-            pool.shutdown(wait=True, cancel_futures=True)
+            if pool is self._cut_pool:
+                for future in inflight.values():
+                    future.cancel()
+                for future in inflight.values():
+                    if not future.cancelled():
+                        future.result()
+            else:
+                pool.shutdown(wait=True, cancel_futures=True)
             with self._runtime_lock:
-                limit = previous_job_limit
+                limit = self._base_limit if pool is self._cut_pool else previous_job_limit
+                if self._dynamic_load_level:
+                    limit = 1
                 if custom:
                     limit = 1 if self._dynamic_load_level else self._runtime_concurrency
                 GATE.set_job_limit(limit)
@@ -3640,6 +3803,8 @@ class JobWorker(QThread):
     def _extract_one(self, row: int, info, seg, r: SegmentRow,
                      frames_root: str, task_dir: str, meta_dir: str = "",
                      log_dir: str = "", force: bool = False, photo_prefix: str = "") -> None:
+        if not self._yield_to_priority_scan():
+            return
         s = self.settings
         self._last_extract_timings = {}
         if r.status not in ("done", "skipped"):
@@ -3684,12 +3849,15 @@ class JobWorker(QThread):
             r.frames_extracted = 0
             segment_source = seg_path if prefer_segment else ""
             source_label = "分段视频优先" if segment_source else "原视频"
-            seq_start = max(self._next_seq(frames_dir, prefix, ext),
-                            self._next_seq(frames_dir, self._cam_name, ext)
-                            if self._cam_name else 0)
+            seq_start = getattr(self._file_state, "reserved_start", None)
+            if seq_start is None:
+                seq_start = max(self._next_seq(frames_dir, prefix, ext),
+                                self._next_seq(frames_dir, self._cam_name, ext)
+                                if self._cam_name else 0)
             # 仅切换来源时复用本段的原编号，避免同一段追加一套同样张数的图片。
             previous_mode = str(prev.get("mode") or "")
-            if (previous_mode != mode_key
+            if (getattr(self._file_state, "reserved_start", None) is None
+                    and previous_mode != mode_key
                     and previous_mode.rsplit(":", 1)[0] == mode_key.rsplit(":", 1)[0]):
                 names = self._index_names(meta_dir, frames_dir, seg.idx)
                 pattern = re.compile(rf"{re.escape(prefix)}_(\d+){re.escape(ext)}")

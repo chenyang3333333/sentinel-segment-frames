@@ -220,7 +220,7 @@ class MasterFollowTest(unittest.TestCase):
         self.assertEqual(self.w._jobs[-1]["master"], self.right)
         self.assertEqual(self.w.cmb_master.currentData(), "")
 
-    def test_digits_update_master_even_when_preview_starts_a_scan(self):
+    def test_digits_update_master_and_only_idle_preview_starts_a_scan(self):
         w = self.w
         front = self.left.replace("左.mp4", "前.mp4")
         rear = self.left.replace("左.mp4", "后.mp4")
@@ -257,7 +257,10 @@ class MasterFollowTest(unittest.TestCase):
                             event = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_0 + digit,
                                               Qt.KeyboardModifier.NoModifier)
                             self.assertTrue(w.eventFilter(w, event))
-                            self.assertIn(path, w._rescan_inflight)
+                            if processing:
+                                self.assertFalse(w._rescan_inflight)
+                            else:
+                                self.assertIn(path, w._rescan_inflight)
                             self.assertEqual(w.cur_path, path)
                             self.assertEqual(w.cmb_master.currentData(), path)
                             self.assertEqual([t.key for t in w.timeline.tracks if t.master], [path])

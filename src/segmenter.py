@@ -8,6 +8,10 @@
 from __future__ import annotations
 
 import os
+import hashlib
+from functools import lru_cache
+import json
+from concurrent.futures import ThreadPoolExecutor
 import platform
 import re
 import subprocess
@@ -17,10 +21,10 @@ import time
 from dataclasses import replace
 
 from .config import Settings, encoder_profile, save_settings
-from .ffmpeg_bin import run_ffmpeg
+from .ffmpeg_bin import run_ffmpeg, ffmpeg_version
 from .planner import Segment
 from .probe import MediaInfo, probe_media
-from .proc_guard import encode_threads
+from .proc_guard import encode_threads, available_memory_gb, _Gate
 
 _COPY_CONTAINERS = {
     "mp4": "mp4", "m4v": "mp4", "mov": "mp4",
@@ -144,6 +148,7 @@ def selected_encoder(settings: Settings) -> str:
 _encoder_codec_args = encoder_codec_args
 
 
+@lru_cache(maxsize=1)
 def _encoder_signature() -> str:
     gpu = ""
     if os.name == "nt":
@@ -157,7 +162,8 @@ def _encoder_signature() -> str:
             gpu = result.stdout.strip()
         except Exception:  # noqa: BLE001
             gpu = ""
-    return f"{platform.platform()}|{os.cpu_count()}|{gpu}"
+    raw = f"v3|{platform.node()}|{platform.processor()}|{os.cpu_count()}|{gpu}|{ffmpeg_version()}"
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def _quality_ssim(reference: str, candidate: str) -> float:
@@ -171,109 +177,139 @@ def _quality_ssim(reference: str, candidate: str) -> float:
     return float(match.group(1)) if match else 0.0
 
 
-def benchmark_auto_encoder(settings: Settings, source: str = "", *,
-                           force: bool = False, sample_seconds: float = 18.0,
-                           on_progress=None,
-                           cancel: threading.Event | None = None,
-                           persist: bool = True) -> str:
-    """首次自动模式测速；结果持久化，后续启动直接复用。
+def trial_key(settings, encoder):
+    return json.dumps(encoder_profile(settings, encoder), sort_keys=True)
 
-    force=True 用于用户主动「重新检测」：忽略缓存，但本会话已失败的编码器
-    不再重测，避免在同一个不可用的硬件上反复循环。
-    on_progress(当前序号, 总数, 编码器, 状态, 已用秒数) 用于界面提示。
-    cancel 置位时尽快退出并回退 CPU。
-    """
-    signature = _encoder_signature()
-    if settings.auto_encoder_signature != signature:
-        _FAILED_ENCODERS.clear()
-        _ENCODER_AVAILABLE.clear()
-    if (not force and settings.auto_encoder_choice
-            and settings.auto_encoder_signature == signature):
-        if on_progress:
-            on_progress(1, 1, settings.auto_encoder_choice, "cached", 0.0)
-        return settings.auto_encoder_choice
-    candidates = ["cpu", *[item for item in _HARDWARE_ENCODERS
-                           if item not in _FAILED_ENCODERS]]
-    total = max(1, len(candidates))
+
+def measured(settings, encoder):
+    records = settings.encoder_trials
+    row = records.get(encoder) if isinstance(records, dict) else None
+    if (isinstance(row, dict)
+            and row.get("workers") in (1, 2, 3, 4)
+            and type(row.get("threads")) is int and 0 <= row["threads"] <= 64):
+        return row
+    return {}
+
+
+def tuned_phase(phase, settings):
+    from .phase_policy import automatic_phase_budget
+    phase = automatic_phase_budget(phase)
+    row = measured(settings, phase.encoder)
+    if settings.precision_mode == "copy":
+        return phase
+    if not row:
+        if settings.auto_encoder_signature:
+            return replace(phase, segment_workers=1)
+        return phase
+    threads = row["threads"] or phase.main_encoder_threads
+    return replace(phase, segment_workers=row["workers"], main_encoder_threads=threads,
+                   follower_encoder_threads=row["threads"] or phase.follower_encoder_threads)
+
+
+def signature_for(settings):
+    return _encoder_signature()
+
+
+def benchmark_auto_encoder(settings: Settings, source: str = "", *,
+                           force: bool = False, sample_seconds: float = 6.0,
+                           on_progress=None, cancel=None, persist: bool = True) -> str:
+    """按同一片段的总吞吐选档。取消或整轮失败时保留原配置。"""
+    if force:
+        _encoder_signature.cache_clear()
+    signature = signature_for(settings)
+    configured = settings.hardware_encoder
+    auto = configured == "auto"
+    if not force and settings.auto_encoder_signature and settings.auto_encoder_choice:
+        if settings.auto_encoder_signature != signature:
+            settings.encoder_trials = {}
+            settings.auto_encoder_choice = "cpu"
+            settings.gpu_sessions = 1
+            if on_progress:
+                on_progress(1, 1, "本机档案不匹配，请手动重新检测", "提示", 0)
+        return settings.auto_encoder_choice if auto else configured
+    _FAILED_ENCODERS.clear()
+    _ENCODER_AVAILABLE.clear()
+    candidates = ["cpu", *_HARDWARE_ENCODERS] if auto else [configured]
     seconds = max(2.0, float(sample_seconds))
-    source_ok = bool(source and os.path.isfile(source))
-    seek = 0.0
-    if source_ok:
-        try:
-            media = probe_media(source)
-            duration = max(0.0, float(media.duration))
-            seconds = min(seconds, max(2.0, duration))
-            seek = max(0.0, (duration - seconds) / 2.0)
-        except Exception:  # noqa: BLE001
-            pass
-    timings: dict[str, float] = {}
-    qualities: dict[str, float] = {}
-    canceled = False
-    started_all = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="sentinel_encoder_probe_") as folder:
-        for index, encoder in enumerate(candidates, 1):
-            if cancel is not None and cancel.is_set():
-                canceled = True
-                break
+    inputs = ["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30"]
+    if source and os.path.isfile(source):
+        media = probe_media(source)
+        seconds = min(seconds, media.duration)
+        inputs = ["-ss", _fmt_seconds((media.duration - seconds) / 2), "-i", source]
+    started = time.monotonic()
+    records = {}
+    # 空闲检测使用独立额度，避免上一批的单路上限让多路样本实际串行。
+    gate = _Gate()
+    gate.set_limit(4)
+    with tempfile.TemporaryDirectory(prefix="sentinel_encoder_probe_") as folder, ThreadPoolExecutor(4) as pool:
+        reference = os.path.join(folder, "cpu-1-0.mp4")
+        for index, codec in enumerate(candidates, 1):
+            best = {}
+            samples = []
+            for count in range(1, 5):
+                if cancel and cancel.is_set():
+                    return selected_encoder(settings)
+                free = available_memory_gb()
+                if count > 1 and 0 < free < 2 + count * 0.6:
+                    break
+                threads = 0
+                if codec == "cpu":
+                    threads = max(1, min(16, (os.cpu_count() or 4) // count))
+                    threads = min(threads, encode_threads() or threads)
+                if on_progress:
+                    on_progress(index, len(candidates), f"{codec} × {count} 路", "start",
+                                time.monotonic() - started)
+                args = [*inputs, "-t", _fmt_seconds(seconds), *_encoder_codec_args(codec, settings),
+                        "-pix_fmt", "yuv420p", "-bf", "0", "-an"]
+                if threads:
+                    args += ["-threads", str(threads)]
+                files = [os.path.join(folder, f"{codec}-{count}-{n}.mp4") for n in range(count)]
+                before = time.monotonic()
+                jobs = [pool.submit(run_ffmpeg, [*args, path], cancel=cancel,
+                                    benchmark_gate=gate, volume_cap=count,
+                                    hard_timeout=max(60, seconds * 15), tag=f"encoder-probe-{codec}")
+                        for path in files]
+                results = [job.result() for job in jobs]
+                elapsed = max(0.001, time.monotonic() - before)
+                if cancel and cancel.is_set():
+                    return selected_encoder(settings)
+                if any(rc for rc, _ in results):
+                    break
+                try:
+                    if any(not os.path.getsize(path) or
+                           abs(probe_media(path).duration - seconds) > 0.5 for path in files):
+                        break
+                except (RuntimeError, OSError, ValueError):
+                    break
+                if auto and codec != "cpu" and count == 1:
+                    if "cpu" not in records or _quality_ssim(reference, files[0]) < 0.97:
+                        break
+                speed = seconds * count / elapsed
+                samples.append([count, threads, round(speed, 4)])
+                if best and speed < best["speed"] * 1.05:
+                    break
+                best = dict(workers=count, threads=threads, speed=speed,
+                            profile=trial_key(settings, codec), samples=samples)
+            if best:
+                records[codec] = best
             if on_progress:
-                on_progress(index, total, encoder, "start",
-                            time.monotonic() - started_all)
-            out = os.path.join(folder, f"{encoder}.mp4")
-            if source_ok:
-                args = [
-                    "-ss", _fmt_seconds(seek), "-i", source,
-                    "-t", _fmt_seconds(seconds),
-                    *_encoder_codec_args(encoder, settings),
-                    "-pix_fmt", "yuv420p", "-an", out,
-                ]
-            else:
-                args = [
-                    "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
-                    "-t", _fmt_seconds(seconds),
-                    *_encoder_codec_args(encoder, settings),
-                    "-pix_fmt", "yuv420p", "-an", out,
-                ]
-            started = time.monotonic()
-            rc, _err = run_ffmpeg(
-                args, hard_timeout=max(90.0, seconds * 15.0),
-                tag=f"encoder-probe-{encoder}")
-            if rc != 0 or not os.path.isfile(out) or os.path.getsize(out) <= 0:
-                if encoder != "cpu":
-                    mark_encoder_failed(settings, encoder)
-                continue
-            try:
-                info = probe_media(out)
-                if info.duration <= 0 or abs(info.duration - seconds) > 1.0:
-                    continue
-            except Exception:  # noqa: BLE001
-                continue
-            timings[encoder] = time.monotonic() - started
-            qualities[encoder] = 1.0
-            if on_progress:
-                on_progress(index, total, encoder, "done",
-                            time.monotonic() - started_all)
-        cpu_out = os.path.join(folder, "cpu.mp4")
-        if os.path.isfile(cpu_out):
-            for encoder, out in (
-                    (name, os.path.join(folder, f"{name}.mp4"))
-                    for name in _HARDWARE_ENCODERS):
-                if os.path.isfile(out):
-                    qualities[encoder] = _quality_ssim(cpu_out, out)
-    cpu_time = timings.get("cpu")
-    hardware = [(seconds, codec) for codec, seconds in timings.items()
-                if codec != "cpu" and qualities.get(codec, 0.0) >= 0.97]
-    best = min(hardware)[1] if hardware else "cpu"
-    if cpu_time and timings.get(best, cpu_time) >= cpu_time * 0.9:
-        best = "cpu"
-    if canceled:
-        best = "cpu"
-    settings.auto_encoder_choice = best
+                status = f"推荐 {best['workers']} 路" if best else "未通过"
+                on_progress(index, len(candidates), codec, status, time.monotonic() - started)
+    if cancel and cancel.is_set():
+        return selected_encoder(settings)
+    if not records:
+        raise RuntimeError("编码测速未通过，请检查素材、驱动和编码参数")
+    choice = max(records, key=lambda c: records[c]["speed"])
+    if auto and records["cpu"]["speed"] >= records[choice]["speed"] * 0.9:
+        choice = "cpu"
+    if not auto and signature == settings.auto_encoder_signature:
+        records = {**settings.encoder_trials, **records}
+    settings.encoder_trials = records
     settings.auto_encoder_signature = signature
+    settings.auto_encoder_choice = choice
     if persist:
         save_settings(settings)
-    if on_progress:
-        on_progress(total, total, best, "finished", time.monotonic() - started_all)
-    return best
+    return choice
 
 
 def container_for(source_path: str, mode: str = "auto") -> str:

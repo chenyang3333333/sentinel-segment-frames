@@ -469,13 +469,25 @@ class GateTest(unittest.TestCase):
                 mock.patch.dict(_DISK_BUS_CACHE, clear=True):
             self.assertTrue(disk_is_slow(root))
 
+    def test_partitions_share_physical_budget(self):
+        from unittest import mock
+        from src.proc_guard import _VolumeBudget
+        budget = _VolumeBudget()
+        with mock.patch("src.proc_guard._disk_key", return_value="disk:3"), \
+                mock.patch("src.proc_guard.volume_cap", return_value=1):
+            keys = budget.acquire(["D:/source", "E:/output"])
+            self.assertEqual(keys, ["disk:3"])
+            self.assertEqual(budget._counts, {"disk:3": 1})
+            budget.release(keys)
+            self.assertFalse(budget._counts)
+
     def test_volume_budget_serializes_same_disk(self):
         """同一块机械盘/网络盘只放 1 个后台媒体进程。"""
         from unittest import mock
         from src.proc_guard import _VolumeBudget
 
         budget = _VolumeBudget()
-        with mock.patch("src.proc_guard._volume_key",
+        with mock.patch("src.proc_guard._disk_key",
                         side_effect=lambda p: p.split("\\")[0]), \
                 mock.patch("src.proc_guard.volume_cap", return_value=1):
             self.assertEqual(budget.acquire([r"D:\a.mp4", r"D:\b.mp4"]), ["D:"])
@@ -501,7 +513,7 @@ class GateTest(unittest.TestCase):
         from src.proc_guard import _VolumeBudget
 
         budget = _VolumeBudget()
-        with mock.patch("src.proc_guard._volume_key",
+        with mock.patch("src.proc_guard._disk_key",
                         side_effect=lambda p: p.split("\\")[0]), \
                 mock.patch("src.proc_guard.volume_cap", return_value=1):
             self.assertEqual(budget.acquire([r"D:\a.mp4"]), ["D:"])
@@ -514,7 +526,7 @@ class GateTest(unittest.TestCase):
         from src.proc_guard import _VolumeBudget
 
         budget = _VolumeBudget()
-        with mock.patch("src.proc_guard._volume_key",
+        with mock.patch("src.proc_guard._disk_key",
                         side_effect=lambda p: p.split("\\")[0]), \
                 mock.patch("src.proc_guard.volume_cap", return_value=1):
             self.assertEqual(

@@ -76,6 +76,72 @@ class PipelineTest(unittest.TestCase):
         self.w.log_signal.connect(lambda lv, m: self.logs.append(f"[{lv}] {m}"),
                                   Qt.ConnectionType.DirectConnection)
 
+    def test_priority_waits_for_all_started_segments_and_blocks_refill(self):
+        w = self.w
+        running = threading.Barrier(5)
+        release = [threading.Event() for _ in range(4)]
+        fifth = threading.Event()
+
+        def run(index):
+            with w._output_participant() as allowed:
+                if allowed and index < 4:
+                    running.wait(5)
+                    release[index].wait(5)
+                elif allowed:
+                    fifth.set()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tasks = [pool.submit(run, i) for i in range(5)]
+            try:
+                running.wait(5)
+                w.scan_priority_hold.set()
+                for i in range(3):
+                    release[i].set()
+                    tasks[i].result(2)
+                self.assertFalse(w.scan_priority_waiting.is_set())
+                release[3].set()
+                self.assertTrue(w.scan_priority_waiting.wait(2))
+                self.assertFalse(fifth.is_set())
+            finally:
+                w.scan_priority_hold.clear()
+                for event in release:
+                    event.set()
+            tasks[4].result(2)
+            self.assertTrue(fifth.is_set())
+            self.assertFalse(w.scan_priority_waiting.is_set())
+
+    def test_priority_resumes_inside_one_file_without_repeating_a_cut(self):
+        segs = [_seg(i) for i in range(1, 5)]
+        rows = [_row(i, self.tmp) for i in range(1, 5)]
+        pending = [(s, os.path.join(self.tmp, r.rel_path), r.rel_path, r)
+                   for s, r in zip(segs, rows)]
+        calls = []
+        w = self.w
+        w._runtime_concurrency = 1
+        def cut(info, seg, path, *args, **kwargs):
+            calls.append(seg.idx)
+            if seg.idx == 1:
+                w.scan_priority_hold.set()
+            with open(path, "wb") as out:
+                out.write(b"x")
+            return 0, ""
+
+        def run():
+            with w._output_participant():
+                w._run_pipeline(0, SimpleNamespace(fps_float=30.0), rows, pending,
+                                {s.idx: s for s in segs}, self.tmp, "copy", self.tmp,
+                                self.tmp, self.tmp, self.tmp, False)
+
+        with mock.patch("src.worker.run_segment", cut), ThreadPoolExecutor(1) as pool:
+            task = pool.submit(run)
+            try:
+                self.assertTrue(w.scan_priority_waiting.wait(3))
+                self.assertEqual(calls, [1])
+            finally:
+                w.scan_priority_hold.clear()
+            task.result(5)
+            self.assertEqual(calls, [1, 2, 3, 4])
+
     def test_frames_start_before_last_segment_finishes(self):
         """第 1 段的抽帧必须早于最后一段切完 —— 这就是「分流」的意义。"""
         n = 6
@@ -348,7 +414,10 @@ class PipelineTest(unittest.TestCase):
         mapping.assert_called_once_with(self.tmp)
 
     def test_frames_follow_segment_order(self):
-        """抽帧顺序必须是 1、2、3…，乱序会把图片序号排乱。"""
+        """已有旧图、没有预留表时，乱序切完也要按段号续排。"""
+        os.makedirs(os.path.join(self.tmp, "img"))
+        with open(os.path.join(self.tmp, "img", "existing.jpg"), "wb") as image:
+            image.write(b"old")
         n = 5
         segs = [_seg(i) for i in range(1, n + 1)]
         rows = [_row(i, self.tmp) for i in range(1, n + 1)]
@@ -378,6 +447,33 @@ class PipelineTest(unittest.TestCase):
                                  self.tmp, self.tmp, True)
 
         self.assertEqual(order, list(range(1, n + 1)))
+
+    def test_short_segment_extracts_before_long_with_reserved_numbers(self):
+        segs = [_seg(1), _seg(2)]
+        rows = [_row(i, self.tmp) for i in (1, 2)]
+        pending = [(s, os.path.join(self.tmp, r.rel_path), r.rel_path, r)
+                   for s, r in zip(segs, rows)]
+        done = threading.Event()
+        extracted = []
+        def cut(info, seg, path, *args, **kwargs):
+            if seg.idx == 1:
+                done.wait(3)
+            with open(path, "wb") as f:
+                f.write(b"x")
+            return 0, ""
+        def extract(row, info, seg, r, *args):
+            extracted.append((seg.idx, self.w._file_state.reserved_start))
+            r.frames_extracted = 1
+            done.set()
+        self.settings.skip_first_frame = False
+        self.settings.frame_interval = 1.0
+        with mock.patch("src.worker.run_segment", cut), \
+                mock.patch.object(self.w, "_extract_one", extract):
+            self.w._run_pipeline(0, SimpleNamespace(fps_float=30.0), rows, pending,
+                                 {s.idx:s for s in segs}, self.tmp, "copy", self.tmp,
+                                 self.tmp, self.tmp, self.tmp, True)
+        self.assertEqual(extracted, [(2, 1), (1, 0)])
+        self.assertEqual([r.seg_index for r in rows], [1, 2])
 
     def test_more_segments_than_window(self):
         """段数多于在途窗口时不能死等：提交窗口必须边消费边补。
@@ -411,7 +507,7 @@ class PipelineTest(unittest.TestCase):
                                  self.tmp, os.path.join(self.tmp, "img"),
                                  self.tmp, self.tmp, True)
 
-        self.assertEqual(done, list(range(1, n + 1)), "流水线没能把所有段跑完")
+        self.assertEqual(sorted(done), list(range(1, n + 1)), "流水线没能把所有段跑完")
 
     def test_encoded_pipeline_uses_phase_workers_without_disk_recheck(self):
         self.w._low_spec = False
@@ -451,7 +547,7 @@ class PipelineTest(unittest.TestCase):
                         rows, list(reversed(pending)), {s.idx: s for s in segs},
                         self.tmp, "encode", self.tmp, self.tmp, self.tmp, self.tmp, True)
                 executor.assert_called_once_with(max_workers=4)
-                self.assertEqual(consumed, list(range(1, 9)))
+                self.assertEqual(sorted(consumed), list(range(1, 9)))
                 self.assertEqual(
                     set(budgets),
                     {(self.w._phase_profile.segment_workers,

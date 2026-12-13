@@ -105,13 +105,15 @@ class Settings:
     auto_scan_after_merge: bool = False   # 整组合并完成后按素材套自动加入扫描队列
     auto_encoder_choice: str = ""          # 自动模式首次测速后持久化的实际编码器
     auto_encoder_signature: str = ""       # 硬件/驱动/FFmpeg签名，变化后重新测速
+    encoder_trials: dict = field(default_factory=dict)  # 各编码器独立的实测并发档案
     custom_performance_profile: dict = field(default_factory=dict)
     eta_seconds_per_span: float = 0.0      # 跨启动保留的任务耗时/内容秒数
     eta_samples: int = 0
     base_wallclock: str = ""              # 视频 0 点对应的墙钟时间，可空
     verify_after: bool = True
     strict_end_osd: bool = False          # 成品验收读取末帧 OSD；默认仅验起始时间
-    parallel_scan: bool = False           # 输出/合并运行时是否允许同时扫描
+    parallel_scan: bool = False           # 兼容原来的扫描优先设置
+    merge_priority: bool = False
     detect_freezes: bool = False          # 深度扫描：检测画面冻结/卡顿
     freeze_min_duration: float = 0.5      # 冻结最短持续秒数
     switch_clear_tasks: bool = False      # 切换套时清空目标套任务与缓存
@@ -138,7 +140,9 @@ class Settings:
         self.encoder_profiles["cpu"]["preset"] = str(self.preset or "medium")
 
     def frames_from_segment(self, *, standalone: bool) -> bool:
-        if standalone or self.combined_frames_from_segment is None:
+        if standalone:
+            return True
+        if self.combined_frames_from_segment is None:
             return self.dense_frames_from_segment
         return self.combined_frames_from_segment
 

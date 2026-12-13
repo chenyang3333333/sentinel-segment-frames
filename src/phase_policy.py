@@ -104,7 +104,7 @@ def automatic_phase_budget(profile: PhaseProfile) -> PhaseProfile:
     if profile.physical_cores < 6 or 0.0 < profile.memory_gb < 8.0:
         return profile
     return replace(profile, segment_workers=4,
-                   scan_workers=max(3, min(4, profile.scan_workers)),
+                   scan_workers=max(2, min(4, profile.io_cap)),
                    merge_workers=max(2, profile.merge_workers),
                    merge_probe_workers=max(4, profile.merge_probe_workers))
 

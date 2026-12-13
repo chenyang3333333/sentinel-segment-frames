@@ -12,6 +12,21 @@ from src.proc_guard import _Gate
 
 
 class AdaptiveConcurrencyTest(unittest.TestCase):
+    def test_idle_cpu_does_not_toggle_scan_while_heavy_recovers(self):
+        control = AdaptiveConcurrency(heavy=1, scan=2)
+        values = [control.update(base_heavy=4, base_scan=2, cpu_percent=1,
+                                 available_gb=8.8, output_active=False, now=t).scan
+                  for t in range(10, 41, 5)]
+        self.assertEqual(values, [2, 3, 3, 3, 3, 3, 3])
+
+    def test_busy_encoder_only_reduces_after_sustained_decline(self):
+        control = AdaptiveConcurrency(heavy=3, scan=1)
+        results = [control.update(base_heavy=3, base_scan=1, cpu_percent=95,
+                                  available_gb=10, output_active=True,
+                                  throughput=speed, now=i*5).heavy
+                   for i, speed in enumerate((5, 5, 3, 3))]
+        self.assertEqual(results, [3, 3, 3, 2])
+
     def test_high_cpu_reduces_heavy_slots_immediately(self):
         control = AdaptiveConcurrency(heavy=3, scan=2)
         target = control.update(
@@ -41,6 +56,9 @@ class AdaptiveConcurrencyTest(unittest.TestCase):
             available_gb=12, output_active=False, now=30)
         self.assertEqual(second.scan, 3)
         self.assertEqual(second.heavy, 3)
+        self.assertEqual(control.update(
+            base_heavy=3, base_scan=1, cpu_percent=40, available_gb=12,
+            output_active=False, now=32).scan, 3)
 
     def test_output_active_keeps_scan_low_even_when_cpu_is_idle(self):
         control = AdaptiveConcurrency(heavy=2, scan=3)

@@ -131,7 +131,8 @@ class SegmentCommandTest(unittest.TestCase):
     def test_auto_encoder_benchmarks_once_and_persists_fastest(self):
         settings = replace(
             Settings(), hardware_encoder="auto", auto_encoder_choice="")
-        clocks = iter([0, 1, 11, 12, 14, 15, 20, 21, 26, 27, 29])
+        clocks = iter([0] + [v for duration in (10, 6, 5, 5, 2)
+                             for v in (0, duration, 0, duration * 2)])
 
         def fake_ffmpeg(args, **_kwargs):
             with open(args[-1], "wb") as f:
@@ -141,6 +142,7 @@ class SegmentCommandTest(unittest.TestCase):
         with mock.patch("src.segmenter.run_ffmpeg", side_effect=fake_ffmpeg), \
                 mock.patch("src.segmenter.probe_media",
                            return_value=SimpleNamespace(duration=2.0)), \
+                mock.patch("src.segmenter.available_memory_gb", return_value=16), \
                 mock.patch("src.segmenter.time.monotonic",
                            side_effect=lambda: next(clocks)), \
                 mock.patch("src.segmenter._encoder_signature",
@@ -152,10 +154,36 @@ class SegmentCommandTest(unittest.TestCase):
         self.assertEqual(choice, "h264_mf")
         self.assertEqual(settings.auto_encoder_choice, "h264_mf")
 
+    def test_quality_edit_reuses_budget_until_manual_detection(self):
+        settings = Settings(hardware_encoder="cpu")
+        def encode(args, **kwargs):
+            self.assertIn("libx264", args)
+            if "-2-" in args[-1]:
+                return 1, ""
+            with open(args[-1], "wb") as f:
+                f.write(b"video")
+            return 0, ""
+        with mock.patch("src.segmenter._encoder_signature", return_value="machine"), \
+                mock.patch("src.segmenter.probe_media", return_value=SimpleNamespace(duration=6)), \
+                mock.patch("src.segmenter.run_ffmpeg", side_effect=encode) as run:
+            benchmark_auto_encoder(settings, persist=False)
+            self.assertEqual(settings.encoder_trials["cpu"]["workers"], 1)
+            run.reset_mock()
+            benchmark_auto_encoder(settings, persist=False)
+            run.assert_not_called()
+            settings.encoder_profiles["cpu"]["quality"] = 16
+            benchmark_auto_encoder(settings, persist=False)
+            run.assert_not_called()
+            benchmark_auto_encoder(settings, persist=False, force=True)
+            self.assertIn("16", run.call_args.args[0])
+
     def test_saved_auto_encoder_is_reused_without_rebenchmark(self):
         settings = replace(
             Settings(), hardware_encoder="auto",
             auto_encoder_choice="h264_mf", auto_encoder_signature="sig")
+        from src.segmenter import signature_for
+        with mock.patch("src.segmenter._encoder_signature", return_value="sig"):
+            settings.auto_encoder_signature = signature_for(settings)
         with mock.patch("src.segmenter._encoder_signature",
                         return_value="sig"), \
                 mock.patch("src.segmenter.run_ffmpeg") as ffmpeg:

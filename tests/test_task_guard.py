@@ -615,6 +615,95 @@ class TaskGuardTest(unittest.TestCase):
                 os.path.join(self.tmp, "101"), [{"no": 1}], [background]))
         self.assertEqual(save.call_args.args[2], [background])
 
+    def test_priority_drains_then_falls_back_to_other_work(self):
+        w = self.w
+        w.settings.parallel_scan = False
+        w.settings.merge_priority = True
+        scan = _SetScan(("a",), self.tmp, {})
+        merge = _SetMerge((), self.tmp, [{"folder": "m"}], [], Settings(), self.tmp, "copy", "cpu")
+        w._set_work.extend([scan, merge])
+        with mock.patch.object(w, "_save_set_queue"), mock.patch.object(w, "_run_next_merge"), \
+                mock.patch.object(w, "_begin_set_scan") as begin:
+            self.assertTrue(w._start_next_set_work())
+            begin.assert_not_called()
+            self.assertEqual(w._merge_queue, ["m"])
+            w._merge_queue.clear()
+            self.assertTrue(w._start_next_set_work())
+            begin.assert_called_once_with(scan)
+
+    def test_no_background_scan_while_output_or_merge_is_active(self):
+        w = self.w
+        with mock.patch.object(w._scan_pool, "start") as start:
+            for phase in ("idle", "merge", "segment"):
+                w._active_phase = phase
+                with mock.patch.object(w._system_cpu_sampler, "sample") as sample:
+                    w._refresh_adaptive_limits()
+                    sample.assert_not_called()
+            w._merge_queue.append("m")
+            w._load_defects("a")
+            start.assert_not_called()
+            w._load_clock("a")
+            self.assertFalse(start.call_args.args[0].scan)
+            w._merge_queue.clear()
+            w._clock_single_inflight.clear()
+
+    def test_merge_drains_four_without_starting_fifth(self):
+        w = self.w
+        w.settings.parallel_scan = True
+        w._set_work.append(_SetScan(("a",), self.tmp, {}))
+        w._merge_tasks = [{"folder": "fifth", "source_root": self.tmp}]
+        w._merge_queue = ["fifth"]
+        w._merge_active = {str(i): mock.Mock(paused=False) for i in range(4)}
+        with mock.patch.object(w, "_start_merge_folder") as start, \
+                mock.patch.object(w, "_save_set_queue"), mock.patch.object(w, "_continue_work_queue"):
+            while w._merge_active:
+                w._run_next_merge()
+                self.assertEqual(w._merge_queue, ["fifth"])
+                w._merge_active.popitem()
+            w._run_next_merge()
+            start.assert_not_called()
+            self.assertFalse(w._merge_queue)
+            self.assertEqual(w._set_work[0].tasks[0]["folder"], "fifth")
+            w._set_work.clear()
+
+    def test_merge_priority_and_scan_resume(self):
+        w = self.w
+        scan = _SetScan(("a", "b"), self.tmp, {})
+        merge = _SetMerge((), self.tmp, [{"folder": "m"}], [], Settings(), self.tmp, "copy", "cpu")
+        w.settings.merge_priority = True
+        w._active_set_scan = scan
+        w._rescan_queue = [("b", "clock")]
+        w._rescan_inflight = {str(i): "clock" for i in range(4)}
+        w._set_work.append(merge)
+        with mock.patch.object(w, "_save_completed_scan"), mock.patch.object(w, "_save_set_queue"), \
+                mock.patch.object(w, "_run_next_merge") as start:
+            with mock.patch.object(w, "_launch_scan") as launch:
+                while w._rescan_inflight:
+                    w._pump_rescan()
+                    self.assertIs(w._active_set_scan, scan)
+                    w._rescan_inflight.popitem()
+                launch.assert_not_called()
+            w._pump_rescan()
+            self.assertIsNone(w._active_set_scan)
+            self.assertEqual(w._set_work[0].remaining, (("b", "clock"),))
+            self.assertTrue(w._service_priority_scan())
+            start.assert_called_once()
+            self.assertEqual(w._merge_queue, ["m"])
+        w._merge_queue.clear()
+        w._set_work.clear()
+
+    def test_fine_scan_is_a_single_output_prerequisite(self):
+        w = self.w
+        output = _SetOutput(("a", "b"), self.tmp, [], [], Settings(), True, "b")
+        w._set_work.append(output)
+        with mock.patch.object(w, "_save_set_queue"), mock.patch.object(w, "_start_batch") as start:
+            self.assertTrue(w._start_next_set_work())
+            start.assert_called_once_with(["b"], "clock", force=True, limit=1)
+            self.assertIs(w._set_work[0], output)
+            self.assertFalse(output.fine_path)
+        w._active_set_scan = None
+        w._set_work.clear()
+
     def test_priority_scan_waits_for_output_boundary_and_releases_worker(self):
         source = os.path.join(self.tmp, "前.mp4")
         with open(source, "wb") as f:
@@ -863,6 +952,32 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual(w.timeline.view_span, 20.0)
         seek.assert_called_once_with(42.0, immediate=True)
 
+    def test_new_rows_restore_start_and_append_without_resuming(self):
+        w = self.w
+        w.files = [os.path.join(self.tmp, "前.mp4")]
+        w._jobs = [{"no": 1}, {"no": 2}]
+        w.worker = JobWorker([], Settings(), self.tmp)
+        w._task_progress_active = True
+        w._task_run_rows = [0]
+        w._current_task_index = 0
+        w._batch_run_active = True
+        w._pending_job_rows.append(1)
+        button = w.btn_start_unstarted
+        with mock.patch.object(w, "_set_worker_paused") as pause, mock.patch.object(w, "_start_task") as start:
+            for no, paused in ((3, False), (4, True)):
+                w._batch_run_paused = w._batch_queue_paused = paused
+                w._jobs.append({"no": no})
+                w._refresh_jobs()
+                self.assertEqual(button.text(), "开始处理")
+                self.assertTrue(button.isEnabled())
+                button.click()
+                self.assertEqual(list(w._pending_job_rows), list(range(1, no)))
+                self.assertEqual(button.text(), "继续处理" if paused else "暂停任务")
+                self.assertEqual(w._batch_queue_paused, paused)
+            pause.assert_not_called()
+            start.assert_not_called()
+        w.worker = None
+
     def test_batch_button_resumes_same_worker_without_starting_again(self):
         w = self.w
         worker = JobWorker([], Settings(), self.tmp)
@@ -893,6 +1008,7 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual(list(w._pending_job_rows), [1])
         w.worker = None
         w._task_progress_active = False
+        w._task_results[0] = "completed"
         with mock.patch.object(w, "_start_task") as launch:
             w._continue_work_queue()
             launch.assert_not_called()

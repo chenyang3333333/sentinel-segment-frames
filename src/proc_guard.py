@@ -65,8 +65,7 @@ _LIVE_LOCK = threading.Lock()
 _PAUSED = threading.Event()
 _PAUSE_LOCK = threading.Lock()
 _SUSPENDED: set[int] = set()
-_THREAD_CAP: int | None = None
-_THREAD_CAP_LOCK = threading.Lock()
+_THREAD_BUDGET = threading.local()
 
 
 class _Gate:
@@ -627,8 +626,19 @@ def clear_volume_throughput_cache(paths=()) -> None:
             _DISK_SLOW_CACHE.pop(key, None)
 
 
+def _disk_key(path: str) -> str:
+    """本地同盘分区共享配额，网络盘或设备查询失败时回退到卷。"""
+    key = _volume_key(path)
+    if os.name != "nt" or len(key) != 2:
+        return key
+    root = _drive_root(path).upper()
+    _storage_bus_type(root)
+    with _SYSTEM_INFO_LOCK:
+        return _DISK_IDS.get(root, key)
+
+
 class _VolumeBudget:
-    """按卷限制后台媒体的并发读写；多个卷按固定顺序申请，避免互相死锁。"""
+    """一次拿齐所有相关磁盘的额度，等待期间不占有其他磁盘。"""
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
@@ -639,23 +649,22 @@ class _VolumeBudget:
         for path in paths:
             if not path:
                 continue
-            key = _volume_key(path)
+            key = _disk_key(path)
             if key:
                 cap = volume_cap(path)
                 if cap_override is not None:
                     cap = max(cap, max(1, min(4, int(cap_override))))
-                entries[key] = cap
-        acquired: list[str] = []
+                entries[key] = min(entries.get(key, cap), cap)
         with self._condition:
-            for key in sorted(entries):
-                while self._counts.get(key, 0) >= entries[key]:
-                    if cancel is not None and cancel.is_set():
-                        self._release_locked(acquired)
-                        return None
-                    self._condition.wait(timeout=0.2)
+            while any(self._counts.get(k, 0) >= cap for k, cap in entries.items()):
+                if cancel is not None and cancel.is_set():
+                    return None
+                self._condition.wait(timeout=0.2)
+            if cancel is not None and cancel.is_set():
+                return None
+            for key in entries:
                 self._counts[key] = self._counts.get(key, 0) + 1
-                acquired.append(key)
-        return acquired
+        return sorted(entries)
 
     def _release_locked(self, keys: list[str]) -> None:
         for key in keys:
@@ -844,8 +853,7 @@ def encode_threads(cpu: int | None = None) -> int:
         value = 4
     else:
         value = 0
-    with _THREAD_CAP_LOCK:
-        cap = _THREAD_CAP
+    cap = getattr(_THREAD_BUDGET, "cap", None)
     if cap and value:
         return max(1, min(value, cap))
     return cap or value
@@ -853,15 +861,14 @@ def encode_threads(cpu: int | None = None) -> int:
 
 def set_encode_thread_cap(value: int | None) -> None:
     """运行中降载：限制后续 x264 进程线程数，None 恢复自动策略。"""
-    global _THREAD_CAP
-    with _THREAD_CAP_LOCK:
-        _THREAD_CAP = None if value is None else max(1, min(64, int(value)))
+    _THREAD_BUDGET.cap = None if value is None else max(1, min(64, int(value)))
 
 
 _SYSTEM_INFO_LOCK = threading.Lock()
 _TOTAL_MEMORY_GB = 0.0
 _DISK_SLOW_CACHE: dict[str, bool | None] = {}
 _DISK_BUS_CACHE: dict[str, int | None] = {}
+_DISK_IDS: dict[str, str] = {}
 
 
 def total_memory_gb() -> float:
@@ -971,6 +978,14 @@ def _storage_bus_type(root: str) -> int | None:
                 query.QueryType = 0
                 buffer = ctypes.create_string_buffer(1024)
                 returned = ctypes.c_ulong(0)
+                # IOCTL_STORAGE_GET_DEVICE_NUMBER，仅查询设备号，不读取磁盘内容。
+                identity = (ctypes.c_ulong * 3)()
+                if (device_io(handle, 0x002D1080, None, 0, ctypes.byref(identity),
+                              ctypes.sizeof(identity), ctypes.byref(returned), None)
+                        and returned.value >= 12 and identity[0] == 7
+                        and identity[1] != 0xFFFFFFFF):
+                    with _SYSTEM_INFO_LOCK:
+                        _DISK_IDS[root.upper()] = f"disk:{identity[1]}"
                 ok = device_io(
                     handle, 0x002D1400, ctypes.byref(query),
                     ctypes.sizeof(query), ctypes.cast(buffer, ctypes.c_void_p),

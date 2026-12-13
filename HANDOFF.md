@@ -1,5 +1,39 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-13 2.1.4 → 2.1.5
+
+- main 的本次发行包含 2.1.2 之后的本地改动。分段页新增任务后批量按钮优先提交未开始项，原批次和队列保持暂停或运行状态。原窗口退出后重新打开 dist/哨兵分段抽帧_单文件.exe 生效。
+- Windows x64，D:\开发环境\Python311\python.exe 3.11.9，PyQt6 6.12.1，PyInstaller 6.22.3。依赖、FFmpeg 和环境配置见 2.1.3。根目录 python -B main.py 启动，追加 --selftest 自检。打包用 python -m PyInstaller sentinel.spec --distpath build/local215/pkg --workpath build/local215/work，重建请另选空目录。
+- 回归环境同 2.1.4，新增用例可运行 python -B -m unittest tests.test_task_guard.TaskGuardTest.test_new_rows_restore_start_and_append_without_resuming。共 368 项通过，进程相关测试组出现两条未关闭读取流的 ResourceWarning，后续可跟踪。未在其他机器上做长片压测。
+- 源码、目录版和仅含单文件的 build/local215/solo 均 --selftest 通过。dist 单文件 214665748 字节，SHA256 36652CA034559A27ACB854BC48F0C00C460E1CE29C1AC21F9D0F827B6679A756。目录版主程序 SHA256 B4110480C1F8A5DAEA2257BA502E7BFA5060BA2AD8358D0A2F8366D1CF4ED75E。回退先退出程序并备份两版 config 和输出目录的 _记录，将 build/local215/previous 中单文件放回 dist，目录版主程序和 _internal 放回 dist/哨兵分段抽帧，配置和任务按原位置恢复。
+
+## 2026-12-13 本地 2.1.3 → 2.1.4
+
+- 已按要求清空本地任务记录。原快照、素材套标识和四个测试恢复目录移到 build/local214b/task-backup 下，退出程序后可按其相对路径恢复，恢复前先备份同名新文件。dist/output 原本为空。未动开发验证脚本、手册、测速记录或外部盘。
+
+- 已更新源码和两版 dist。按小任务交接，切换优先级不会终止运行中的媒体进程，等所有已启动的路收尾。切回后继续余下分段、抽帧、扫描步骤或合并镜头。主镜头选择移至输入队列右键，轨道显示“主”。自动挡使用已有测速结果和资源上限，自定义可指定路数。
+- 环境、依赖清单和 FFmpeg 来源沿用下节。Windows x64，在项目根目录用 D:\开发环境\Python311\python.exe -B main.py 启动，加 --selftest 检查。用同一 Python 执行 -m PyInstaller sentinel.spec --distpath build/local214b/pkg --workpath build/local214b/work，重复构建用新空目录。
+- 278 项回归通过。隔离配置及日志，QT_QPA_PLATFORM=offscreen，模拟 NVMe 总线，测试间处理 Qt 延迟删除。示例 python -B -m unittest tests.test_pipeline tests.test_task_guard tests.test_rescan_schedule tests.test_adaptive_load。另在 Windows 下检查三个页签，1120×700、1366×768、1660×980，100%、125%、150%。下一步用不同电脑和真实四路长片验证交接耗时及吞吐。
+- 源码、目录版和仅含单文件的 build/local214b/solo 启动 --selftest 均为 2.1.4 OK。单文件 214666709 字节 SHA256 9D760984A4397803EEE425D9F027ACCDD2269AFAF7786626B9F708B72A40FEA8，目录版 EXE SHA256 04F3842DCB317C2C39C49E615C1A4ADA83C582802E067BA4B115C3A6F003DCA5。
+- 仅本地更新，双击 dist/哨兵分段抽帧_单文件.exe。回退时退出程序，备份 dist/config、目录版配置和输出目录的 _记录。将 build/local214b/previous 的单文件放回 dist，另一个 EXE 和 _internal 放回 dist/哨兵分段抽帧，配置及记录按原位恢复。
+
+## 2026-12-13 本地 2.1.2 → 2.1.3
+
+- 全局互斥优先级为分段抽帧、扫描、合并。任务、扫描步骤、合并镜头在安全边界交接，未开始的工作保留。移除手动补时间点入口，开始处理旁的精扫跳时仅针对提交时选中镜头。三个页签支持滚动，校验区增加间距。
+- 自动档允许指定编码器和参数。首次按所选配置测 1～4 路，硬件自动比较可用编码器，固定编码器只测选中项。已有结果复用，修改参数不触发测速，需点性能菜单的重新检测。机器签名不匹配或缺少记录时保守使用单路。测速结果存入 settings.json 的 encoder_trials。
+- 多镜头共用四线程切段池，新任务按完成顺序抽帧，state.json 保存原段序编号，旧图无预留表按原序续跑。主镜头验收后跟随镜头限量并行验收，偏移集合加锁。按实际进度和内存调节负载，Windows 按设备号共享磁盘额度，识别失败按卷回退。
+- Windows x64，D:\开发环境\Python311\python.exe 3.11.9，PyInstaller 6.22.3，PyQt6 6.12.1，OpenCV 5.1.0.95，ONNX Runtime 1.32.0，RapidOCR 1.4.4。依赖见 requirements.txt 和 requirements-windows-x64.lock.txt，复用 third_party/ffmpeg（N-126497-g5b614efc7e）。从项目根目录运行 python -B main.py，源码自检加 --selftest。打包用 python -m PyInstaller sentinel.spec --distpath build/local213/pkg --workpath build/local213/work，重建请使用新的空目录。
+- 验证通过 371 项（处理 207、队列 65、UI 99，隔离配置目录，界面测试使用 QT_QPA_PLATFORM=offscreen）。示例 python -B -m unittest tests.test_pipeline tests.test_segmenter tests.test_adaptive_load。Windows 隐藏窗口以 1120×700、1366×768、1660×980 和 100%、125%、150% 检查布局。合成片测试 CPU、QSV、MFT，NVENC、AMF 在本机未通过，未跨电脑或用真实四路长片做压力验证。下一步建议实测长队列切换和异机吞吐。
+- 源码和两版 EXE --selftest 均 2.1.3/OK，单文件从仅含 EXE 的 build/local213/solo 验证。已替换 dist 固定产物，单文件 214665940 字节 SHA256 905F87FB30452CFA0854585BF1F13E9F4112A403333976CD7D5FCC9223E80E17，目录版 EXE 7179805 字节 SHA256 A689562039B6B3A6EA68671E2BBD97BB388E40ABD88A27720B0D54F08E66BA8D。
+- 本次仅本地更新。双击 dist/哨兵分段抽帧_单文件.exe 启动。回退先退出并备份 dist/config 和输出根目录的 _记录，再将 build/local213/previous 中单文件放回 dist，另一个 EXE 和 _internal 放回 dist/哨兵分段抽帧。配置及任务备份按原位恢复。
+
+## 2026-12-13 本机更新至 2.1.2
+
+- 源码 1.9.0 → 2.1.2（6315f6a）。Windows x64，D:\开发环境\Python311\python.exe 3.11.9，PyInstaller 6.22.3，依赖见 requirements-windows-x64.lock.txt，FFmpeg 位于 third_party/ffmpeg。
+- 根目录执行 python -m PyInstaller sentinel.spec --distpath build/update1213/pkg --workpath build/update1213/work，重建请换空目录。python main.py --selftest、目录版及独立空目录中的单文件版 --selftest 均通过。已替换 dist 两版并核对 SHA256，未跑实际素材。
+- 单文件 F7060F301BB0D53052182CD3EF3B8971CED446C50FB8B8DEE2CE467444EC1522，目录版 EXE 5E27136A5E7EC74D3717245E393E52711D1CD300B79ABABE4391614B0CF8ACC1。
+- 双击 dist/哨兵分段抽帧_单文件.exe 启动。回退时关闭程序，备份 dist/config 后从 build/update1213/previous 恢复单文件至 dist，另一个 EXE 和 _internal 至 dist/哨兵分段抽帧。配置可从备份原位恢复。
+
 ## 2026-12-12 2.1.2 分段调度与切套
 
 - 核对了在用单文件版的旧调度策略。i5-12400F 上旧版自定义 4 路实际受自动策略 3 路限制，当前源码按自定义 4 路提交，仍保留可用内存和前台资源保护。

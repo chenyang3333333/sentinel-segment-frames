@@ -1,5 +1,36 @@
 # 开发日志
 
+## 2026-12-13 2.1.4 → 2.1.5
+
+- 分段页有未提交的新任务时，批量按钮立即显示“开始处理”。点击只追加未开始的任务，保留正在处理的任务及队列暂停状态。提交后恢复“暂停任务”或“继续处理”。
+- 本地两版 EXE 已更新。Windows x64，Python 3.11.9，PyQt6 6.12.1，PyInstaller 6.22.3，依赖沿用 2.1.4。279 项界面和调度测试、89 项进程管理和编码输出测试通过。源码及两个 EXE 自检通过。
+
+## 2026-12-13 本地 2.1.3 → 2.1.4
+
+- 本地清理后核对 11 项任务记录及测试恢复目录已归档，dist 输出目录为空，保留配置。
+
+- 有优先任务时，合并镜头和原视频扫描步骤只收尾不补位。分段、抽帧、OSD 验收在段间等待，协调各镜头和预取线程，释放后从剩余工作继续。优先队列清空后继续其他类别。
+- 自动模式只记录当前阶段上限，空闲不浮动，低负载恢复等待缩到 5 秒，修复低负载反复降路。扫描按盘和内存分配，快盘可到四路。处理时预览不再触发全片扫描。
+- 本次任务按方案 B 分两行，隐藏主镜头下拉，右键输入队列可选自动或指定。独立抽帧使用已有段视频，去除来源勾选，分段同时抽帧仍可选来源。
+- Windows x64，Python 3.11.9，PyQt6 6.12.1，PyInstaller 6.22.3，其他依赖沿用 2.1.3。278 项回归通过，三档缩放布局检查及源码、目录版、独立单文件版自检通过。未做多机长片压测。
+
+## 2026-12-13 本地 2.1.2 → 2.1.3
+
+- 全局互斥优先级为分段抽帧、扫描、合并。任务、扫描步骤、合并镜头在安全边界交接，未开始的工作保留。移除手动补时间点入口，开始处理旁的精扫跳时仅针对提交时选中镜头。三个页签支持滚动，校验区增加间距。
+- 自动档允许指定编码器和参数。首次按所选配置测 1～4 路，硬件自动比较可用编码器，固定编码器只测选中项。已有结果复用，修改参数不触发测速，需点性能菜单的重新检测。机器签名不匹配或缺少记录时保守使用单路。测速结果存入 settings.json 的 encoder_trials。
+- 多镜头共用四线程切段池，新任务按完成顺序抽帧，state.json 保存原段序编号，旧图无预留表按原序续跑。主镜头验收后跟随镜头限量并行验收，偏移集合加锁。按实际进度和内存调节负载，Windows 按设备号共享磁盘额度，识别失败按卷回退。
+- Windows x64，D:\开发环境\Python311\python.exe 3.11.9，PyInstaller 6.22.3，PyQt6 6.12.1，OpenCV 5.1.0.95，ONNX Runtime 1.32.0，RapidOCR 1.4.4。依赖见 requirements.txt 和 requirements-windows-x64.lock.txt，复用 third_party/ffmpeg（N-126497-g5b614efc7e）。从项目根目录运行 python -B main.py，源码自检加 --selftest。打包用 python -m PyInstaller sentinel.spec --distpath build/local213/pkg --workpath build/local213/work，重建请使用新的空目录。
+- 验证通过 371 项（处理 207、队列 65、UI 99，隔离配置目录，界面测试使用 QT_QPA_PLATFORM=offscreen）。示例 python -B -m unittest tests.test_pipeline tests.test_segmenter tests.test_adaptive_load。Windows 隐藏窗口以 1120×700、1366×768、1660×980 和 100%、125%、150% 检查布局。合成片测试 CPU、QSV、MFT，NVENC、AMF 在本机未通过，未跨电脑或用真实四路长片做压力验证。下一步建议实测长队列切换和异机吞吐。
+- 源码和两版 EXE --selftest 均 2.1.3/OK，单文件从仅含 EXE 的 build/local213/solo 验证。已替换 dist 固定产物，单文件 214665940 字节 SHA256 905F87FB30452CFA0854585BF1F13E9F4112A403333976CD7D5FCC9223E80E17，目录版 EXE 7179805 字节 SHA256 A689562039B6B3A6EA68671E2BBD97BB388E40ABD88A27720B0D54F08E66BA8D。
+- 本次仅本地更新。双击 dist/哨兵分段抽帧_单文件.exe 启动。回退先退出并备份 dist/config 和输出根目录的 _记录，再将 build/local213/previous 中单文件放回 dist，另一个 EXE 和 _internal 放回 dist/哨兵分段抽帧。配置及任务备份按原位恢复。
+
+## 2026-12-13 本机更新至 2.1.2
+
+- 源码 1.9.0 → 2.1.2（6315f6a）。Windows x64，D:\开发环境\Python311\python.exe 3.11.9，PyInstaller 6.22.3，依赖见 requirements-windows-x64.lock.txt，FFmpeg 位于 third_party/ffmpeg。
+- 根目录执行 python -m PyInstaller sentinel.spec --distpath build/update1213/pkg --workpath build/update1213/work，重建请换空目录。python main.py --selftest、目录版及独立空目录中的单文件版 --selftest 均通过。已替换 dist 两版并核对 SHA256，未跑实际素材。
+- 单文件 F7060F301BB0D53052182CD3EF3B8971CED446C50FB8B8DEE2CE467444EC1522，目录版 EXE 5E27136A5E7EC74D3717245E393E52711D1CD300B79ABABE4391614B0CF8ACC1。
+- 双击 dist/哨兵分段抽帧_单文件.exe 启动。回退时关闭程序，备份 dist/config 后从 build/update1213/previous 恢复单文件至 dist，另一个 EXE 和 _internal 至 dist/哨兵分段抽帧。配置可从备份原位恢复。
+
 ## 2026-12-12 2.1.2 分段调度与切套
 
 - 自定义模式按所选分段路数更新调度预算。新增各镜头的主镜头基准、落点完成和首个 FFmpeg 启动计时，可区分计算与资源等待。

@@ -221,8 +221,7 @@ def media_process(cmd: list[str], *, foreground: bool = False,
     foreground = foreground or _PREVIEW_COMMANDS.get()
     if cancel is not None and cancel.is_set():
         raise InterruptedError("媒体操作已取消")
-    if not GATE.acquire(cancel, foreground=foreground, kind=kind):
-        raise InterruptedError("媒体操作已取消")
+    admitted = False
     volume_keys: list[str] = []
     proc = None
     try:
@@ -236,6 +235,9 @@ def media_process(cmd: list[str], *, foreground: bool = False,
                 if keys is None:
                     raise InterruptedError("媒体操作已取消")
                 volume_keys = keys
+        admitted = GATE.acquire(cancel, foreground=foreground, kind=kind)
+        if not admitted:
+            raise InterruptedError("媒体操作已取消")
         flags = _CREATE_NO_WINDOW | (0 if foreground else _BELOW_NORMAL)
         options["creationflags"] = options.get("creationflags", 0) | flags
         proc = subprocess.Popen(cmd, **options)
@@ -252,7 +254,8 @@ def media_process(cmd: list[str], *, foreground: bool = False,
                         pipe.close()
         finally:
             release_volumes(volume_keys)
-            GATE.release(foreground=foreground, kind=kind)
+            if admitted:
+                GATE.release(foreground=foreground, kind=kind)
 
 
 def run_media(cmd: list[str], *, timeout: float, foreground: bool = False,
@@ -351,6 +354,7 @@ def run_ffmpeg(
     kind: str = "encode",
     io_paths: tuple[str, ...] | None = None,
     volume_cap: int | None = None,
+    benchmark_gate=None,
 ) -> tuple[int, str]:
     """执行 ffmpeg，带看门狗，返回 (退出码, stderr 全文)。
 
@@ -370,8 +374,8 @@ def run_ffmpeg(
         return -2, ""
 
     # 全局闸门：切段、抽帧、扫描和预览共用一套预算，排队时也认取消
-    if not GATE.acquire(cancel, kind=kind):
-        return -2, ""
+    gate = benchmark_gate if benchmark_gate is not None else GATE
+    admitted = False
 
     volume_keys: list[str] = []
     err_lines: list[str] = []
@@ -387,6 +391,9 @@ def run_ffmpeg(
             if keys is None:
                 return -2, ""
             volume_keys = keys
+        admitted = gate.acquire(cancel, kind=kind)
+        if not admitted:
+            return -2, ""
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -445,11 +452,17 @@ def run_ffmpeg(
         reader.join(timeout=2)
         drain.join(timeout=2)
     finally:
-        if proc is not None:
-            _stop(proc)
-            unregister(proc.pid)
-        release_volumes(volume_keys)
-        GATE.release(kind=kind)
+        try:
+            if proc is not None:
+                _stop(proc)
+                unregister(proc.pid)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+        finally:
+            release_volumes(volume_keys)
+            if admitted:
+                gate.release(kind=kind)
 
     stderr_text = "".join(err_lines)
     if log_path:
