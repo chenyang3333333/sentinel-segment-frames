@@ -441,7 +441,7 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
                     seq_start: int = 0,
                     on_note=None,
                     sampling_duration: float | None = None,
-                    segment_source: str = "") -> ExtractResult:
+                    segment_source: str = "", excluded=()) -> ExtractResult:
     """抽一段的帧，返回 ExtractResult（含失败清单），并写 _index.csv。
 
     alt_source 传本段已切好的段文件路径：源视频某张抽不出来时，退回段文件取，
@@ -466,6 +466,10 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
     scale = _scale_filter(width, height, long_edge)
 
     pairs = _offsets(mode, value, seg, fps, skip_first, sampling_duration)
+    if excluded:
+        omitted = {item["seq"] for item in excluded}
+        pairs = [(seq, off) for seq, off in pairs if seq not in omitted]
+        dense_threshold = 0
     if seq_start and pairs:
         # 让本段第一张正好落在 seq_start+1：跳过首帧时段内起号是 2，也要接得上
         offset = int(seq_start) - (pairs[0][0] - 1)

@@ -58,6 +58,8 @@ class SegmentRow:
     ts_offset: float = -1.0      # 段文件时间戳基准（画面时间当天秒）；<0 表示用实际起点
     pts_start: float = -1.0      # 实际写入文件的首帧 PTS 基准（keep_pts 时=ts_base，否则=0）；<0 表示旧清单未记录
 
+    excluded_samples: list = field(default_factory=list)
+
     def to_csv_row(self) -> list:
         return [
             self.plan_id, self.source_file, f"{self.source_duration:.3f}", self.source_fps,
@@ -319,6 +321,7 @@ def update_frames(job_dir: str, rows: list[SegmentRow]) -> None:
         if r is None:
             continue
         item["frames_extracted"] = r.frames_extracted
+        item["excluded_samples"] = r.excluded_samples
         if r.frames_expected >= 0:
             item["frames_expected"] = r.frames_expected
         item["frames_dir"] = r.frames_dir

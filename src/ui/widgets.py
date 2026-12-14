@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QGridLayout, QHBoxLay
                              QVBoxLayout, QWidget)
 
 from ..paths import long_path
+from ..visual_scan import COLORS, LABELS
 from ..preview_frames import FrameWindow, load_frame_window
 from ..preview_proxy import QUALITY_CHOICES, ready as proxy_ready
 from ..timecode import format_tc, format_tc_short, parse_timecode
@@ -214,7 +215,7 @@ class TimelineWidget(QWidget):
 
     PAD = 10
     LEFT = 72                               # 多轨时左侧镜头名栏的宽度
-    JUMP_FORWARD = QColor("#ff6b5a")        # 画面时钟前跳：那段时间的画面不存在
+    JUMP_FORWARD = QColor("#ffd34e")        # 画面时钟前跳：那段时间的画面不存在
     DEFECT = QColor("#c07bff")              # 码流丢帧：这几帧真的没录上
     SEL_TINT = "#477ed2"                    # 蓝色强调当前片段
 
@@ -633,6 +634,15 @@ class TimelineWidget(QWidget):
             })
 
         for ev in track.defects:
+            kind = ev.get("kind")
+            if ev.get("visual") and kind in COLORS:
+                pts = float(ev["pts"])
+                marks.append({
+                    "pts": pts, "span": float(ev["span"]), "anchor": "start",
+                    "color": QColor(COLORS[kind]), "kind": kind, "rank": 2e9,
+                    "tip": f"{LABELS[kind]} · {ev['level']} · {format_tc(pts)}\n{ev['detail']}",
+                })
+                continue
             try:
                 pts = float(ev.get("pts") or 0.0)
                 missing = int(ev.get("missing") or 0)

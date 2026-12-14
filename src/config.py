@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field, fields
 
 from .paths import config_dir
@@ -73,6 +74,13 @@ class Settings:
     snap_policy: str = "floor"            # floor | nearest | ceil
     land_frames: bool = True              # 按画面时间逐帧落点（抵消录像机对时跳变、丢帧）
     scan_jumps: bool = True               # 全片扫描画面时钟跳变，换算按跳变分段
+    visual_mode: str = "smart"
+    visual_sensitivity: str = "normal"
+    visual_checks: list = field(default_factory=lambda: [
+        "clock", "drop", "jump", "freeze", "black", "sync", "join"])
+    visual_gpu: bool = True
+    visual_cache: bool = True
+    anomaly_policy: str = "warn"
     min_tail: float = 30.0                # 尾段短于该秒数则并入上一段，0 表示不处理
     # 抽帧
     extract_frames: bool = True
@@ -151,6 +159,21 @@ def config_path() -> str:
     return os.path.join(config_dir(), CONFIG_NAME)
 
 
+def action_base(text: str) -> str:
+    """动作选项不带任务区分号，场地和天气不参与处理。"""
+    value = text.strip()
+    return re.sub(r"(?:-[1-9]\d*)+$", "", value).rstrip() or value
+
+
+def clean_action_history(history):
+    if not isinstance(history, dict):
+        return {}
+    if not isinstance(history.get("action"), list):
+        return history
+    actions = (action_base(v) for v in history["action"] if isinstance(v, str) and v.strip())
+    return {**history, "action": list(dict.fromkeys(actions))[:30]}
+
+
 def load_settings() -> Settings:
     s = Settings()
     path = config_path()
@@ -174,6 +197,7 @@ def load_settings() -> Settings:
     for k, v in data.items():
         if k in known and v is not None:
             setattr(s, k, v)
+    s.batch_name_history = clean_action_history(s.batch_name_history)
     s.encoder_profiles = normalize_encoder_profiles(
         data.get("encoder_profiles"),
         legacy_crf=data.get("crf"),
@@ -246,6 +270,7 @@ def set_sampling_arg(s: Settings, value: float) -> None:
 
 
 def save_settings(s: Settings) -> None:
+    s.batch_name_history = clean_action_history(s.batch_name_history)
     try:
         with open(config_path(), "w", encoding="utf-8") as f:
             json.dump(dict(asdict(s), preview_quality=0), f, ensure_ascii=False, indent=2)

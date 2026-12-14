@@ -33,13 +33,15 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
 
 from .. import sampling
 from ..adaptive_load import AdaptiveConcurrency, SystemCpuSampler
-from ..config import (ENCODER_CHOICES, Settings, encoder_profile, load_settings,
+from ..config import (ENCODER_CHOICES, Settings, action_base, clean_action_history, encoder_profile, load_settings,
                       sampling_arg, save_settings, set_sampling_arg)
 from ..clock import (ClockAnchor, _SCAN_VERSION, _Ocr, _frame_probe, clock_ranges_to_pts,
                      clear_cache as clear_clock_cache,
                      find_pts_for_epoch, load_cached_clock,
                      read_clock)
 from ..integrity import describe_defect, scan_integrity
+from .. import visual_scan as visual
+from .scan_review import ScanReview
 from ..joblist import read_task_names
 from ..joiner import _private_join_report, join_report_path, join_set_root, read_join_gaps, run_join
 from ..landing_cache import LandingCache
@@ -695,9 +697,17 @@ class _ClockTask(QRunnable):
                     self.path,
                     read_clock(self.path, duration, force=self.force, scan=self.scan, fine=self.fine,
                                persist=self.scan,
-                               on_progress=lambda text: self.signals.progress.emit(self.path, text)))
+                               on_progress=self._progress))
             except Exception as exc:  # noqa: BLE001
                 self.signals.error.emit(self.path, str(exc))
+
+
+    def _progress(self, text):
+        pause = getattr(self, "pause_event", None)
+        while pause and pause.is_set():
+            if self.cancel_event.wait(.15):
+                raise InterruptedError("扫描结束")
+        self.signals.progress.emit(self.path, text)
 
 
 class _DefectTask(QRunnable):
@@ -732,15 +742,37 @@ class _DefectTask(QRunnable):
                     pass
             try:
                 label = "深度扫描" if self.deep else "码流"
-                self.signals.done.emit(
-                    self.path,
-                    scan_integrity(
-                        self.path, duration, fps,
-                        on_progress=lambda ratio: self.signals.progress.emit(
-                            self.path,
-                            f"{label} {int(max(0.0, min(0.99, ratio)) * 100)}%"),
-                        deep=self.deep, freeze_min_duration=self.freeze_min,
-                        cancel=self.cancel))
+                options = getattr(self, "options", None)
+                scale = .08 if options and options().enabled else 1.
+                report = scan_integrity(
+                    self.path, duration, fps,
+                    on_progress=lambda ratio: self.signals.progress.emit(
+                        self.path, f"{label} {int(max(0., min(.99, ratio*scale))*100)}%"),
+                    deep=self.deep, freeze_min_duration=self.freeze_min,
+                    cancel=self.cancel)
+                if options:
+                    report.visual_error = False
+                    report.signature = visual.fingerprint(self.path)
+                    while True:
+                        opts = options()
+                        try:
+                            report.visual, report.engine = visual.scan_video(
+                                self.path, duration or report.duration, fps or report.fps, opts,
+                                lambda ratio, engine: self.signals.progress.emit(
+                                    self.path, f"画面 {int(8+ratio*91)}% · {engine}"),
+                                self.cancel, self.pause_event, self.force_visual, current=options)
+                            if opts == options():
+                                break
+                        except InterruptedError:
+                            if self.cancel.is_set() or opts == options():
+                                raise
+                        except Exception as exc:
+                            report.visual, report.engine = [], f"画面扫描失败：{exc}"
+                            report.visual_error = True
+                            break
+                    if "drop" not in opts.checks:
+                        report.defects = []
+                self.signals.done.emit(self.path, report)
             except Exception as exc:  # noqa: BLE001
                 self.signals.error.emit(self.path, str(exc))
 
@@ -860,7 +892,7 @@ class _TrackTask(QRunnable):
         self.signals.done.emit(self.path, payload)
 
 
-class MainWindow(QMainWindow):
+class MainWindow(ScanReview, QMainWindow):
     def __init__(self):
         super().__init__()
         if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
@@ -868,6 +900,9 @@ class MainWindow(QMainWindow):
             if app is not None:
                 app.setQuitOnLastWindowClosed(False)
         self.settings: Settings = load_settings()
+        self._scan_pause = threading.Event()
+        self._visual_cancel = threading.Event()
+        self._visual_options = visual.Options()
         self._active_phase = "idle"
         self._phase_progress_at = {"segment": 0.0, "scan": 0.0, "merge": 0.0}
         self._phase_profile = detect_phase_profile(
@@ -1104,6 +1139,8 @@ class MainWindow(QMainWindow):
                 self.ck_combined_frames_segment.toggled):
             signal.connect(self._reload_detail_settings)
         self._activate_phase("idle", log=False)
+        self.ck_deep_scan.toggled.connect(self._visual_settings_changed)
+        self._visual_settings_changed()
         self._resource_timer = QTimer(self)
         self._resource_timer.setInterval(750)
         self._resource_timer.timeout.connect(self._sync_resource_budget)
@@ -1546,7 +1583,7 @@ class MainWindow(QMainWindow):
                     self._task_results[row] = "failed"
                     self._task_result_roots[row] = root
                     self._task_progress_values[row] = 100
-                elif result in ("pending", "failed", "stopped"):
+                elif result in ("pending", "failed", "stopped", "held"):
                     self._task_results[row] = result
                     self._task_result_roots[row] = root
                     self._task_progress_values[row] = 100
@@ -1563,7 +1600,7 @@ class MainWindow(QMainWindow):
             if status.issues:
                 self._task_issues[row] = {
                     (data[0], data[1]): _TaskIssue(*data) for data in status.issues}
-            if normalized in ("completed", "pending", "failed", "stopped"):
+            if normalized in ("completed", "pending", "failed", "stopped", "held"):
                 self._task_progress_values[row] = 100
 
     def _output_root_for_current_set(self, root: str = "") -> str:
@@ -1730,7 +1767,8 @@ class MainWindow(QMainWindow):
             key: data.get(key)
             for key in ("jumps", "defects", "sub", "integrity",
                         "duration", "fps", "done", "clock_done",
-                        "clock_failed", "defect_done", "defect_failed", "selection_map")
+                        "clock_failed", "defect_done", "defect_failed", "selection_map",
+                        "visual", "timing", "visual_engine", "scan_signature", "scan_ignored", "scan_profile")
             if key in data
         }
         anchor = data.get("anchor")
@@ -2960,6 +2998,7 @@ class MainWindow(QMainWindow):
         self._select_saved_job(data)
         self._restore_saved_set_view(data)
         self._refresh_scan_buttons()
+        self._refresh_review_count()
         self._update_scan_labels()
         for button in (self.btn_mark_reset, self.btn_mark_undo):
             button.setEnabled(self._jobs_running_in_other_set is not None or not self._task_progress_active)
@@ -3115,9 +3154,18 @@ class MainWindow(QMainWindow):
                     key: record.get(key)
                     for key in ("jumps", "defects", "sub", "integrity",
                                 "duration", "fps", "done", "clock_done",
-                                "clock_failed", "defect_done", "defect_failed", "selection_map")
+                                "clock_failed", "defect_done", "defect_failed", "selection_map",
+                        "visual", "timing", "visual_engine", "scan_signature", "scan_ignored", "scan_profile")
                     if key in record
                 }
+                signature = clean.get("scan_signature")
+                if signature:
+                    try:
+                        if list(signature)[1:] != visual.fingerprint(target)[1:]:
+                            continue
+                        clean["scan_signature"] = [self._merge_set_key(target), *signature[1:]]
+                    except (OSError, TypeError):
+                        continue
                 anchor_data = record.get("anchor")
                 anchor = None
                 if isinstance(anchor_data, dict):
@@ -3612,8 +3660,7 @@ class MainWindow(QMainWindow):
 
         self.ck_deep_scan = QCheckBox("深度扫描")
         self.ck_deep_scan.setToolTip(
-            "勾选：码流检查后额外全片解码，用 freezedetect 检测画面冻结/卡顿。\n"
-            "更慢；静态场景可能报“疑似冻结”，不会直接判定码流损坏。")
+            "全帧提高分析分辨率并加密画面时钟采样，取消勾选恢复扫描设置中的模式。")
         self.ck_deep_scan.setChecked(False)
 
         self.ck_extract = QCheckBox("同时抽帧")
@@ -3684,6 +3731,7 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.ck_extract, 1, 1)
         controls.addWidget(self.ck_combined_frames_segment, 1, 2)
         controls.setColumnStretch(3, 1)
+        self._add_scan_controls(controls)
         bv.addLayout(controls)
         self.btn_del_job = QPushButton("删除所选")
         self.btn_del_job.setToolTip("删掉选中的任务行（可按住 Ctrl 多选）")
@@ -6262,6 +6310,7 @@ class MainWindow(QMainWindow):
         if self._set_work:
             self._save_set_queue()
         save_settings(s)
+        self._visual_settings_changed()
         self._schedule_session_save()
 
     def _populate_settings_controls(self) -> None:
@@ -6341,6 +6390,8 @@ class MainWindow(QMainWindow):
             "verify_after", "strict_end_osd", "keep_pts", "land_frames", "scan_jumps",
             "concurrency", "scan_concurrency", "container_mode",
             "parallel_scan", "merge_priority", "detect_freezes", "performance_mode",
+            "visual_mode", "visual_sensitivity", "visual_checks", "visual_gpu",
+            "visual_cache", "anomaly_policy",
         )
 
     def _apply_set_settings(self, data: dict | None) -> None:
@@ -6790,6 +6841,7 @@ class MainWindow(QMainWindow):
             self._merge_ramp_generation += 1
             self._run_next_merge()
         self._rescan_limit = self._configured_scan_workers()
+        self._visual_settings_changed()
         if self._rescan_queue:
             self._pump_rescan()
         save_settings(s)
@@ -6939,6 +6991,8 @@ class MainWindow(QMainWindow):
     def _phase_watchdog(self) -> None:
         """阶段状态已空但队列泵未继续时，自动释放并启动下一项。"""
         phase = self._active_phase
+        if phase == "scan" and self._scan_pause.is_set():
+            return
         if phase == "segment":
             busy = (self.worker is not None or bool(self._pending_job_rows)
                     or self._batch_run_active)
@@ -7320,6 +7374,7 @@ class MainWindow(QMainWindow):
         self._seg_owner = []
         self.lbl_jumps.setText("时钟 --")
         self.lbl_defects.setText("码流 --")
+        self._refresh_review_count()
         self._refresh_scan_buttons()
         self.vplayer.stop()
         self._refresh_master_combo()
@@ -7825,10 +7880,17 @@ class MainWindow(QMainWindow):
             data = self._track_data.setdefault(p, {})
             t.jumps = [self._display_event(p, ev)
                        for ev in (data.get("jumps") or [])
-                       if isinstance(ev, dict)]
+                       if isinstance(ev, dict) and f"clock:{float(ev.get('pts', 0)):.4f}"
+                       not in data.get("scan_ignored", [])]
             t.defects = [self._display_event(p, ev, "span")
                          for ev in (data.get("defects") or [])
-                         if isinstance(ev, dict)]
+                         if isinstance(ev, dict) and visual.event_key(ev) not in data.get("scan_ignored", [])]
+            forward = {round(float(ev.get("pts", 0)), 4) for ev in t.jumps}
+            for ev in visual.findings(data):
+                if ev["kind"] in visual.COLORS:
+                    shown = self._display_event(p, ev, "span")
+                    if ev["kind"] != "clock" or round(shown["pts"], 4) not in forward:
+                        t.defects.append(shown)
             if "join_gaps" not in data:
                 data["join_gaps"] = read_join_gaps(p)
             t.clock_errors = []
@@ -8403,8 +8465,10 @@ class MainWindow(QMainWindow):
         return self._start_next_set_work()
 
     def _begin_set_scan(self, work: _SetScan) -> None:
+        self._scan_pause.clear()
         self._active_set_scan = work
         self._activate_phase("scan")
+        self._visual_settings_changed()
         scan_workers = self._configured_scan_workers()
         if self.settings.performance_mode == "custom" and work.scan_workers:
             scan_workers = self._memory_limited_workers(work.scan_workers)
@@ -8611,6 +8675,11 @@ class MainWindow(QMainWindow):
         self._cancel_preview_proxy()
         # 码流索引通常几毫秒完成，先清空它，时钟长扫描随后执行。
         kinds = ("defects", "clock") if kind == "both" else (kind,)
+        if kind == "both":
+            opts = self._visual_options
+            kinds = tuple(k for k in kinds if
+                          (k == "clock" and ("clock" in opts.checks or "sync" in opts.checks))
+                          or (k == "defects" and ("drop" in opts.checks or opts.enabled)))
         ordered = list(paths)
         if self.cur_path in ordered:
             ordered.remove(self.cur_path)
@@ -8618,9 +8687,10 @@ class MainWindow(QMainWindow):
         tasks: list[tuple[str, str]] = list(remaining)
         for scan_kind in kinds:
             for path in ordered:
-                if not force and (scan_kind != "defects" or not self.settings.detect_freezes):
+                if not force and (kind == "clock" or not self._visual_options.enabled and not self.settings.detect_freezes):
                     age = self._recently_rescanned(path)
-                    if age is not None:
+                    if age is not None and (kind == "clock" or
+                            self._track_data.get(path, {}).get("scan_profile") == repr(self._visual_options)):
                         self.log("info", f"跳过 {os.path.basename(path)}："
                                          f"{age:.0f} 秒前刚扫过，文件未变化")
                         continue
@@ -8652,6 +8722,8 @@ class MainWindow(QMainWindow):
 
     def _pump_rescan(self) -> None:
         """把待扫队列填进扫描池：在跑的不超过池大小，剩下的排队等位。"""
+        if self._scan_pause.is_set() and self._rescan_queue:
+            return
         scan = self._active_set_scan
         if (self._rescan_queue and scan and not scan.fine_path
                 and self._prefer_other(_SetScan)):
@@ -8698,7 +8770,10 @@ class MainWindow(QMainWindow):
             task = _ClockTask(
                 path, info.duration if info else 0.0, force=True,
                 volume_cap=self._rescan_limit if self.settings.performance_mode == "custom" else None,
-                fine=self._active_set_scan is not None and path == self._active_set_scan.fine_path)
+                fine=(self._visual_options.mode == "deep" or
+                      self._active_set_scan is not None and path == self._active_set_scan.fine_path))
+            task.pause_event = self._scan_pause
+            task.cancel_event = self._visual_cancel
             task.signals.done.connect(self._on_rescan_clock)
             task.signals.error.connect(self._on_rescan_error)
             task.signals.progress.connect(self._on_clock_progress)
@@ -8707,9 +8782,12 @@ class MainWindow(QMainWindow):
             task = _DefectTask(
                 path, info.duration if info else 0.0,
                 info.fps_float if info else 0.0,
-                deep=bool(self.settings.detect_freezes),
+                deep=False, cancel=self._visual_cancel,
                 freeze_min=float(self.settings.freeze_min_duration or 0.5),
                 volume_cap=self._rescan_limit if self.settings.performance_mode == "custom" else None)
+            task.options = lambda: self._visual_options
+            task.pause_event = self._scan_pause
+            task.force_visual = bool(self._active_set_scan and self._active_set_scan.force)
             task.signals.done.connect(self._on_rescan_defects)
             task.signals.error.connect(self._on_rescan_error)
             task.signals.progress.connect(self._on_defect_progress)
@@ -8806,7 +8884,12 @@ class MainWindow(QMainWindow):
             item.setText(f"{clock}｜{codec}")
             queue_note = (f"\n等待空闲扫描位（当前最多并发 {scan_limit} 路）"
                           if queued_clock or queued_defect else "")
-            item.setToolTip(f"{path}\n{clock}｜{codec}{queue_note}")
+            engine = data.get("visual_engine") or ""
+            if engine:
+                count = len(data.get("visual") or [])
+                if count:
+                    item.setText(f"{clock}｜{codec} · 画面 {count}")
+            item.setToolTip(f"{path}\n{clock}｜{codec}{queue_note}\n{engine}".rstrip())
 
     def _refresh_scan_buttons(self) -> None:
         waiting = self._current_set_work(_SetScan) is not None
@@ -8819,12 +8902,17 @@ class MainWindow(QMainWindow):
             else f"扫描中 {active_count} 路" if scanning
             else "扫描全队列")
         self.btn_scan.setEnabled(not waiting and not scanning)
+        self.btn_scan_pause.setEnabled(bool(self._rescan_queue or self._rescan_inflight))
+        self.btn_scan_pause.setText("继续扫描" if self._scan_pause.is_set() else "暂停扫描")
         self._update_scan_queue_status()
         self._refresh_source_set_header()
 
     def _update_scan_queue_status(self) -> None:
         """扫描运行中明确显示并发额度和等待数量。"""
         if not self._scan_visible():
+            return
+        if self._scan_pause.is_set():
+            self.status_label.setText("扫描已暂停")
             return
         active = len(self._rescan_inflight)
         queued = len({path for path, _kind in self._rescan_queue})
@@ -8852,7 +8940,15 @@ class MainWindow(QMainWindow):
             return
         scan = self._active_set_scan
         visible = self._scan_visible()
-        if scan is not None:
+        self._scan_pause.clear()
+        if scan and getattr(self, "_restart_scan_options", False):
+            self._restart_scan_options = False
+            self._start_batch(list(scan.files), "both", force=False, limit=self._rescan_limit)
+            return
+        visual_total = 0
+        if scan:
+            self._finish_visual_scan(scan, visible)
+            visual_total = sum(len(r.get("visual", [])) for r in self._set_scan_updates.values())
             self._save_completed_scan(scan)
             self._active_set_scan = None
             self._set_scan_updates.clear()
@@ -8869,10 +8965,10 @@ class MainWindow(QMainWindow):
                 else "码流 100%" + (f" · {n_def} 处" if n_def else ""))
         summary = "重扫结束，部分检查失败" if self._rescan_failures else "重扫完成"
         self.log("info", f"{summary}：{file_total} 个视频"
-                         f"（画面时钟跳变 {n_jump} 处，码流异常 {n_def} 处）")
+                         f"（画面时钟跳变 {n_jump} 处，码流异常 {n_def} 处，画面异常 {visual_total} 处）")
         self._notify_completion(
             summary,
-            f"{file_total} 个视频｜画面时钟跳变 {n_jump} 处｜码流异常 {n_def} 处")
+            f"{file_total} 个视频｜画面时钟跳变 {n_jump} 处｜码流异常 {n_def} 处｜画面异常 {visual_total} 处")
         self._activate_phase("idle", log=False)
         self._refresh_merge_start_button()
         if self._service_priority_scan():
@@ -8889,6 +8985,15 @@ class MainWindow(QMainWindow):
         self._track_pending.discard(path)
         record = self._scan_result_data(path)
         self._record_clock_result(path, anchor, record=record)
+        if "scan_signature" not in record and self._rescan_hash.get(path):
+            try:
+                record["scan_signature"] = visual.fingerprint(path)
+                info = ((self._active_set_scan.media if self._active_set_scan else self.cache)
+                        .get(path) or {}).get("info")
+                if info:
+                    record.update(duration=info.duration, fps=info.fps_float)
+            except OSError:
+                pass
         if record["clock_failed"]:
             self._rescan_failures.add("clock")
         n = len(record["jumps"])
@@ -8925,12 +9030,25 @@ class MainWindow(QMainWindow):
         self._track_pending.discard(path)
         self._defect_cache[path] = report
         data = self._scan_result_data(path)
+        if hasattr(report, "visual"):
+            if data.get("scan_signature") != report.signature:
+                data.pop("scan_ignored", None)
+            data["duration"] = report.duration or data.get("duration", 0)
+            data["fps"] = report.fps or data.get("fps", 0)
+            data["visual"] = report.visual
+            data["scan_profile"] = repr(self._visual_options)
+            data["scan_signature"] = report.signature
+            data["visual_engine"] = report.engine
+            if report.visual_error:
+                self._rescan_failures.add("defects")
+            self.log("warn" if report.visual_error else "info",
+                     f"{os.path.basename(path)}：{report.engine}，画面异常 {len(report.visual)} 处")
         data["defects"] = [d.to_dict() for d in report.defects]
         data["freezes"] = [d.to_dict() for d in report.freezes]
         data["integrity"] = report.message
         data["done"] = True
         data["defect_done"] = True
-        data["defect_failed"] = report.frames <= 0
+        data["defect_failed"] = report.frames <= 0 or bool(getattr(report, "visual_error", False))
         if data["defect_failed"]:
             self._rescan_failures.add("defects")
         self._rescan_stats[1] += len(report.defects)
@@ -9193,7 +9311,7 @@ class MainWindow(QMainWindow):
         task = _DefectTask(
             path, info.duration if info else 0.0,
             info.fps_float if info else 0.0,
-            deep=bool(self.settings.detect_freezes),
+            deep=False,
             freeze_min=float(self.settings.freeze_min_duration or 0.5))
         task.signals.done.connect(self._on_defect_done)
         task.signals.error.connect(self._on_defect_error)
@@ -10455,6 +10573,12 @@ class MainWindow(QMainWindow):
                         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     elif j in (4, 5):
                         item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    if j == 0:
+                        warnings = self._job_findings(job)
+                        if warnings:
+                            item.setText(f"{v} ⚠")
+                            item.setForeground(QColor("#ffb24e"))
+                            item.setToolTip("\n".join(warnings[:30]))
                     self.tbl_jobs.setItem(i, j, item)
                 button = QPushButton("开始")
                 button.setProperty("rowAction", True)
@@ -10643,8 +10767,8 @@ class MainWindow(QMainWindow):
         if not rows:
             QMessageBox.information(self, "批量取名", "任务已交给后台处理，请等处理结束。")
             return
-        history = self.settings.batch_name_history
-        history = history if isinstance(history, dict) else {}
+        history = clean_action_history(self.settings.batch_name_history)
+        self.settings.batch_name_history = history
 
         def recent(key):
             values = history.get(key)
@@ -10671,6 +10795,7 @@ class MainWindow(QMainWindow):
         names = []
         for job in self._jobs:
             parts = str(job.get("name") or "").split("_", 2)
+            parts[0] = action_base(parts[0])
             if (len(parts) == 3 and parts[2] not in known_weather
                     and (parts[1] in known_weather or parts[2] in known_sites)):
                 parts[1], parts[2] = parts[2], parts[1]
@@ -10824,12 +10949,16 @@ class MainWindow(QMainWindow):
             result.clear()
             site_text, weather_text = scene.currentText().strip(), weather.currentText().strip()
             valid = True
-            for action in edits:
-                text = action.currentText().strip()
+            for row, action in zip(rows, edits):
+                text = action_base(action.currentText())
                 name, error = ("", "")
                 if text:
                     if site_text and weather_text:
                         name, error = self._check_job_name("_".join((text, site_text, weather_text)))
+                        original = self._jobs[row].get("name") or ""
+                        old_action, sep, rest = original.partition("_")
+                        if name == action_base(old_action) + sep + rest:
+                            name = original
                     else:
                         error = "请填写场地和天气"
                 action.setToolTip(error or name or "选择或输入动作，留空可跳过")
@@ -11497,6 +11626,8 @@ class MainWindow(QMainWindow):
         result = self._task_results.get(row)
         if result == "pending":
             return "待调整"
+        if result == "held":
+            return "异常暂缓"
         if result == "completed":
             return "100%"
         if result == "failed":
@@ -11548,6 +11679,7 @@ class MainWindow(QMainWindow):
         self.lbl_task_summary.setText(
             f"导出结果  已完成 {counts['completed']} 条 · 待调整 {counts['pending']} 条 · "
             f"失败 {counts['failed']} 条"
+            + (f" · 异常暂缓 {counts['held']} 条" if counts["held"] else "")
             + (f" · 已停止 {counts['stopped']} 条" if counts["stopped"] else ""))
         self.btn_summary_output.setEnabled(bool(root and os.path.isdir(root)))
         self.btn_summary_issues.setEnabled(any(
@@ -12313,6 +12445,15 @@ class MainWindow(QMainWindow):
                         if 0 <= row < len(source_jobs)]
         self._claim_queued_output(root, pending, claimed_jobs)
         if replace_previous and only_row is not None:
+            if s.anomaly_policy == "hold":
+                hit = visual.serious_overlap(jobs[0], visual.saved_findings(root, pending))
+                if hit:
+                    self.log("warn", f"重试暂缓，保留已有成品：{hit}")
+                    self.status_label.setText("异常暂缓，已保留原成品")
+                    self._starting_job_row = -1
+                    self._refresh_task_progress_cell(only_row)
+                    self._sync_job_buttons()
+                    return
             options = {"background": background} if background else {}
             if not self._trash_job_outputs([only_row], "重试任务", root=root, **options):
                 return
@@ -12429,6 +12570,9 @@ class MainWindow(QMainWindow):
         # 后台连续启动时只复用界面设置，任务终态取本次启动前最新的记录。
         context = dict(self._background_set_context)
         context["task_states"] = self._saved_task_states(root)
+        latest = load_session_snapshot(batch_dir=root) or {}
+        if set(latest.get("files") or []) == set(files) and latest.get("scan_records"):
+            context["scan_records"] = latest["scan_records"]
         return save_session_snapshot(jobs, self._background_set_marks, files,
                                      batch_dir=root, context=context)
 
@@ -13304,6 +13448,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
+        self._visual_cancel.set()
+        self._scan_pause.clear()
         self._performance_cancel.set()
         self._discard_ahead()
         self._arm_exit_watchdog()

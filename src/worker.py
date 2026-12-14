@@ -26,6 +26,7 @@ from .config import Settings, params_fingerprint, sampling_arg
 from .clock import (_Ocr, _frame_probe, clock_ranges_to_pts, clock_stamp,
                     find_pts_for_epoch, load_cached_clock, read_clock)
 from .extractor import extract_segment, _offsets
+from .visual_scan import excluded_samples, saved_findings, serious_overlap
 from .ffmpeg_bin import run_ffmpeg, update_volume_cap_override, volume_cap_override
 from .joiner import overlaps_filled_gap, read_join_gaps
 from .landing_cache import LandingCache
@@ -372,6 +373,7 @@ class JobWorker(QThread):
         self.batch_dir = batch_dir                # 任务文件夹的父目录（输出根），空则用 output_root
         self.master = master or ""                # 没有 jobs 时的主镜头（兼容旧调用）
         self.jobs = list(jobs or [])              # [{ranges, master, label}, ...]
+        self._scan_findings = {}
         self._queued_next_job = dict(queued_next_job) if queued_next_job else None
         self.ahead_in: EncodeAhead | None = None
         self.ahead_out: EncodeAhead | None = None
@@ -920,6 +922,7 @@ class JobWorker(QThread):
             self.log_signal.emit(
                 "info", f"运行 {run_id}｜主目录 {self.batch_dir}｜{len(jobs)} 条任务"
                         f"（视频/照片按镜头直接铺在主目录里）")
+            held_count = 0
             for ji, job in enumerate(jobs, 1):
                 if not self._yield_to_priority_scan():
                     break
@@ -945,6 +948,17 @@ class JobWorker(QThread):
                 active_task = ji - 1
                 self._progress_job = active_task
                 self.task_started.emit(active_task, len(jobs))
+                if self.settings.anomaly_policy in ("hold", "skip"):
+                    self._scan_findings = saved_findings(self.batch_dir, self.files)
+                    if self.settings.anomaly_policy == "hold":
+                        hit = serious_overlap(job, self._scan_findings)
+                        if hit:
+                            held_count += 1
+                            done += len(self.files)
+                            self.log_signal.emit("warn", f"任务 {ji} 暂缓：{hit}。复核后可单独开始。")
+                            self.task_finished.emit(active_task, "held")
+                            active_task = None
+                            continue
                 self._apply_dynamic_load(cpu, base_limit)
                 # 每条任务都重新定基准：主镜头和时间段都可能换成另一组
                 self._master = None
@@ -1067,6 +1081,8 @@ class JobWorker(QThread):
             set_encode_thread_cap(None)
             self._write_mapping(self.batch_dir)
             msg = f"完成 {ok_count} 个文件" + (f" · 失败 {fail_count} 个" if fail_count else "")
+            if held_count:
+                msg += f" · 异常暂缓 {held_count} 条"
             if len(jobs) > 1:
                 msg += f" · {len(jobs)} 个任务"
             stalls = STALLS.take()
@@ -1665,6 +1681,8 @@ class JobWorker(QThread):
             root = os.sep.join(parts[:-3]) if "_记录" in parts[:-1] else os.path.dirname(
                 os.path.dirname(meta_dir))
         source_root = os.path.abspath(root)
+        if self.settings.anomaly_policy == "skip":
+            self._scan_findings = saved_findings(source_root, [path])
         root = (os.path.abspath(self.frames_output_root)
                 if self.frames_output_root else source_root)
         same_output = os.path.normcase(root) == os.path.normcase(source_root)
@@ -1773,7 +1791,7 @@ class JobWorker(QThread):
                     force=r.seg_index in force_retry)
             finally:
                 r.rel_path = rel_path
-            want = wanted_by_idx[r.seg_index]
+            want = wanted_by_idx[r.seg_index] - len(r.excluded_samples)
             if r.frames_extracted != want or self.cancelled:
                 r.status = "failed"
                 r.error = ("已停止" if self.cancelled else
@@ -2650,6 +2668,7 @@ class JobWorker(QThread):
                 want = seg.photo_limit if seg.photo_limit >= 0 else sampling.expected_count(
                     s.sampling_mode, arg, self._sampling_span(seg),
                     r.frames, info.fps_float, s.skip_first_frame)
+                want -= len(r.excluded_samples)
                 r.frames_expected = want
                 if r.seg_index in osd_failed:
                     file_ok = False
@@ -3596,6 +3615,7 @@ class JobWorker(QThread):
                 want = sampling.expected_count(
                     self.settings.sampling_mode, arg, self._sampling_span(seg), r.frames,
                     info.fps_float, self.settings.skip_first_frame)
+                want -= len(r.excluded_samples)
                 if r.frames_extracted != want:
                     r.status = "failed"
                     r.error = f"抽帧 {r.frames_extracted} 张，应为 {want} 张"
@@ -3916,6 +3936,7 @@ class JobWorker(QThread):
                             r.frames,
                             info.fps_float,
                             s.skip_first_frame)
+                        want -= len(r.excluded_samples)
                         if r.frames_extracted != want:
                             r.status = "failed"
                             r.error = (f"抽帧 {r.frames_extracted} 张，"
@@ -4060,6 +4081,16 @@ class JobWorker(QThread):
         want = seg.photo_limit if seg.photo_limit >= 0 else sampling.expected_count(
             s.sampling_mode, arg, self._sampling_span(seg), r.frames,
             info.fps_float, s.skip_first_frame)
+        r.excluded_samples = []
+        if s.anomaly_policy == "skip" and info.path in self._scan_findings:
+            events = self._scan_findings[info.path][2]
+            pairs = _offsets(s.sampling_mode, arg, seg, info.fps_float,
+                             s.skip_first_frame, self._sampling_span(seg))
+            r.excluded_samples = excluded_samples(events, pairs, seg.start, info.fps_float)
+            if r.excluded_samples:
+                want -= len(r.excluded_samples)
+                mode_key += ":skip:" + hashlib.sha256(json.dumps(r.excluded_samples).encode()).hexdigest()
+                self.log_signal.emit("warn", f"段 {seg.idx:04d} 按异常策略跳过 {len(r.excluded_samples)} 张，原因见清单")
         r.frames_expected = want
         try:
             prev = RunState(meta_dir).data.get("frames", {}).get(str(seg.idx), {})
@@ -4117,6 +4148,7 @@ class JobWorker(QThread):
                     seq_start=seq_start,
                     on_note=lambda msg: self.log_signal.emit("info", msg),
                     segment_source=preferred_segment,
+                    excluded=r.excluded_samples,
                     on_progress=getattr(self._file_state, "frame_progress", None),
                 )
 

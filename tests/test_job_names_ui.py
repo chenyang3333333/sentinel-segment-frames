@@ -98,6 +98,25 @@ class JobNamesTest(unittest.TestCase):
         self.assertEqual(self.w.tbl_jobs.item(2, 0).text(), "04")
 
     # ---------------------------------------------------------------- 命名入口
+    def test_action_cache_hides_numbers_without_renumbering_jobs(self):
+        w = self.w
+        w.settings.batch_name_history = {"action": ["并排停放-1", "并排停放-2", "靠近-4", "并排停放"]}
+        original = ["并排停放-3_停车场-2_多云", "并排停放-1_停车场-2_多云", "靠近-4_停车场-2_多云"]
+        for job, name in zip(w._jobs, original):
+            job["name"] = name
+        def confirm(dialog):
+            table = dialog.findChild(QTableWidget)
+            combo = table.cellWidget(0, 1)
+            self.assertEqual(combo.currentText(), "并排停放")
+            items = [combo.itemText(i) for i in range(combo.count())]
+            self.assertEqual(items.count("并排停放"), 1)
+            self.assertFalse(any(v.startswith(("并排停放-", "靠近-")) for v in items))
+            return QDialog.DialogCode.Accepted
+        with mock.patch.object(QDialog, "exec", new=confirm):
+            w.pick_structured_task_names()
+        self.assertEqual([j["name"] for j in w._jobs], original)
+        self.assertEqual(load_settings().batch_name_history["action"], ["并排停放", "靠近"])
+
     def test_batch_name_order_presets_and_manual_history(self):
         w = self.w
         w._jobs[0]["name"] = "徘徊_阴天_地上停车场"
