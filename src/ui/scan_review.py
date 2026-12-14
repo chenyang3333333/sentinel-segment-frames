@@ -28,11 +28,14 @@ class ScanReview:
         self.btn_review = QPushButton("异常列表")
         self.btn_scan_pause = QPushButton("暂停扫描")
         self.btn_scan_pause.setEnabled(False)
-        for btn, slot, row, col in ((self.btn_visual, self._edit_visual, 0, 3),
-                                    (self.btn_review, self._review_events, 1, 3),
-                                    (self.btn_scan_pause, self._toggle_scan_pause, 0, 4)):
+        buttons = ((self.btn_visual, self._edit_visual),
+                   (self.btn_scan_pause, self._toggle_scan_pause),
+                   (self.btn_review, self._review_events))
+        for col, (btn, slot) in enumerate(buttons, 1):
             btn.clicked.connect(slot)
-            grid.addWidget(btn, row, col)
+            btn.setFixedHeight(32)
+            grid.setColumnStretch(col, 1)
+            grid.addWidget(btn, 0, col)
 
     def _visual_settings_changed(self, *_):
         s = self.settings
@@ -40,7 +43,7 @@ class ScanReview:
         threads = max(1, min(4, (profile.physical_cores-1)//max(1, self._configured_scan_workers())))
         previous = self._visual_options
         self._visual_options = vs.Options(
-            "deep" if self.ck_deep_scan.isChecked() else s.visual_mode,
+            "deep" if s.detect_freezes else s.visual_mode,
             s.visual_sensitivity, tuple(s.visual_checks or ()), s.visual_gpu, s.visual_cache,
             float(s.freeze_min_duration or .5), self._resolved_encoder_key(), threads,
             max(1, int(s.gpu_sessions or (2 if "nvenc" in self._resolved_encoder_key() else 1))),
@@ -93,6 +96,9 @@ class ScanReview:
             b.setChecked(getattr(s, "visual_"+k) if k in ("gpu", "cache") else k in s.visual_checks)
             grid.addWidget(b, i//3, i%3)
             boxes[k] = b
+        fine = QCheckBox("开始处理前精扫当前镜头跳时")
+        fine.setChecked(s.fine_clock_before_start)
+        layout.addWidget(fine)
         hint = QLabel("快速模式仅检查时间和码流。智能、深度模式检查每帧。\n"
                       "画面异常为推断结果。跳过采样可能减少交付图片，请先复核。")
         layout.addWidget(hint)
@@ -115,7 +121,8 @@ class ScanReview:
         s.anomaly_policy = policy.currentData()
         s.visual_checks = [k for k in CHECKS if boxes[k].isChecked()]
         s.visual_gpu, s.visual_cache = boxes["gpu"].isChecked(), boxes["cache"].isChecked()
-        self.ck_deep_scan.setChecked(mode.currentData() == "deep")
+        s.detect_freezes = mode.currentData() == "deep"
+        s.fine_clock_before_start = fine.isChecked()
         self._visual_settings_changed()
         self._reload_detail_settings()
         save_settings(s)
@@ -149,7 +156,7 @@ class ScanReview:
 
     def _refresh_review_count(self):
         count = sum(1 for p in self.files for _ in vs.findings(self._track_data.get(p, {})))
-        self.btn_review.setText(f"异常 {count}" if count else "异常列表")
+        self.btn_review.setText(f"异常列表 ({count})" if count else "异常列表")
 
     def _job_findings(self, job):
         result = []

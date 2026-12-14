@@ -38,6 +38,42 @@ class ScanQueueStartTest(unittest.TestCase):
         self.load_patch.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_output_start_blocks_new_and_restored_scan(self):
+        w = self.w
+        path = os.path.join(self.tmp, "后.mp4")
+        with open(path, "wb") as stream:
+            stream.write(b"fixture")
+        w.files = [path]
+        w.ed_out.setText(self.tmp)
+        w.ck_output_priority.setChecked(True)
+        w._starting_job_row = 0
+        with mock.patch.object(w, "_begin_set_scan") as begin:
+            w.scan_all_queue()
+            w.scan_all_queue()
+            begin.assert_not_called()
+            self.assertEqual(len(w._set_work), 1)
+            self.assertEqual(w.btn_scan.text(), "扫描已排队")
+            w._starting_job_row = -1
+            w._continue_work_queue()
+            begin.assert_called_once()
+
+    def test_manual_scan_waits_for_output_handover(self):
+        w = self.w
+        path = os.path.join(self.tmp, "右.mp4")
+        with open(path, "wb") as stream:
+            stream.write(b"fixture")
+        w.files = [path]
+        w.ed_out.setText(self.tmp)
+        w.ck_output_priority.setChecked(True)
+        w._task_progress_active = True
+        with mock.patch.object(w, "_begin_set_scan") as begin:
+            w.scan_all_queue()
+            w._continue_work_queue()
+            begin.assert_not_called()
+            w._task_progress_active = False
+            w._continue_work_queue()
+            begin.assert_called_once()
+
     def test_idle_scan_starts_directly_without_cross_set_queue(self):
         source = os.path.join(self.tmp, "前_merged.mp4")
         with open(source, "wb") as stream:

@@ -183,15 +183,157 @@ def _rescue_frame(source: str, abs_sec: float, out_path: str, seg: Segment,
 
 
 
+def clock_sampling(seg, mode, value, fps):
+    """画面秒与媒体时长不一致时按时钟寻帧。手选物理段仍按帧长采样。"""
+    return (mode == "time" and value >= 1 and float(value).is_integer()
+            and fps > 0 and seg.frames > 0 and not seg.sample_span
+            and seg.ts_offset >= 0 and seg.ts_end > seg.ts_offset
+            and abs(seg.ts_end - seg.ts_offset - seg.dur) > .5 / fps)
+
+
+def _find_clock_frame(read, target, guess, low, high, cancel):
+    """先试上次命中点外推的位置；跨秒时二分，识别失败时检查相邻帧。"""
+    pending = [(low, high, guess)]
+    unknown = 0
+    while pending:
+        lo, hi, pos = pending.pop()
+        while lo <= hi:
+            if cancel is not None and cancel.is_set():
+                return None
+            pos = min(hi, max(lo, pos))
+            stamp = read(pos)
+            if stamp is None:
+                unknown += 1
+                if unknown >= 12:
+                    return None
+                pending.append((pos+1, hi, pos+1))
+                hi = pos-1
+                pos = hi
+                continue
+            delta = (stamp-target+43200) % 86400-43200
+            if not delta:
+                return pos
+            if delta < 0:
+                lo = pos+1
+            else:
+                hi = pos-1
+            pos = (lo+hi)//2
+    return None
+
+
+def _clock_extract(source, segment_source, seg, pairs, fps, frames_dir, prefix, ext,
+                   quality, scale, log_path, retries, cancel, on_progress,
+                   base_wallclock, index_path, failure_path):
+    from tempfile import TemporaryDirectory
+    from .clock import _Ocr
+    reader = _Ocr()
+    result = ExtractResult(strategy="clock")
+    rows = []
+    start = time.monotonic()
+    last, last_target = -1, None
+    limit = min(seg.frames, round(seg.dur*fps))-1
+    if not pairs:
+        _write_index(index_path, [])
+        return result
+    with TemporaryDirectory(dir=frames_dir, prefix=".clock-") as temp:
+        probe = os.path.join(temp, "probe"+ext)
+        # 一次解码取得整秒候选，保留真实 PTS。只在候选漏秒时单独寻帧。
+        candidates = {}
+        if len(pairs) >= 3 and seg.dur <= len(pairs)*4:
+            physical = replace(seg, start=0., end=seg.dur) if segment_source else seg
+            dense = extract_segment_dense(
+                segment_source or source, physical, temp, list(range(math.ceil(seg.dur))),
+                quality, scale, ext, fps, log_path, cancel, seg.dur, physical_pts=True)
+            if len(dense["files"]) == len(dense["pts"]):
+                for path, t in zip(dense["files"], dense["pts"]):
+                    if cancel is not None and cancel.is_set():
+                        return result
+                    if not 0 <= t < seg.dur:
+                        continue
+                    with open(path, "rb") as f:
+                        stamp = reader.read(f.read())
+                    if stamp is not None:
+                        key = stamp.hour*3600 + stamp.minute*60 + stamp.second
+                        candidates.setdefault(key, (round(t*fps), path))
+
+        def read(frame):
+            # 微小回退避免毫秒取整把精确帧推到下一帧。
+            off = max(0., frame/fps - .0001)
+            for path, at in ((segment_source, off), (source, seg.start+off)):
+                if not path or (cancel is not None and cancel.is_set()):
+                    continue
+                ok, _ = grab_frame(path, at, probe, quality, scale, log_path, retries, cancel=cancel)
+                if ok:
+                    with open(probe, "rb") as f:
+                        stamp = reader.read(f.read())
+                    if stamp is not None:
+                        return stamp.hour*3600 + stamp.minute*60 + stamp.second
+            return None
+
+        for i, (seq, offset) in enumerate(pairs):
+            if cancel is not None and cancel.is_set():
+                break
+            target = round(seg.ts_base+offset)
+            guess = (round(offset*fps) if last_target is None
+                     else last + round((target-last_target)*fps))
+            # 在相邻秒范围内复核；为前进跳时留出时间差。
+            radius = math.ceil((2+abs(seg.ts_end-seg.ts_base-seg.dur))*fps)
+            frame, selected = candidates.get(target % 86400, (-1, probe))
+            if not last < frame <= limit or abs(frame-guess) > radius:
+                selected = probe
+                right = min(limit, guess+radius)
+                following = candidates.get((target+1) % 86400)
+                if following and last+1 < following[0] <= right:
+                    right = following[0]-1
+                    guess = (last+1+right)//2
+                frame = _find_clock_frame(read, target, guess, max(last+1, guess-radius),
+                                          right, cancel)
+            if cancel is not None and cancel.is_set():
+                break
+            clock = format_tc(target % 86400)
+            if frame is None:
+                result.failures.append(dict(idx=seq, offset=offset, abs=seg.start+offset,
+                                            clock=clock, error="未找到可确认该画面秒的帧"))
+            else:
+                last, last_target = frame, target
+                path = os.path.join(frames_dir, f"{prefix}_{seq:04d}{ext}")
+                os.replace(selected, os.path.join(temp, os.path.basename(path)))
+                item = (path, seg.start+frame/fps)
+                result.items.append(item)
+                row = _rows_for([item], [seq], seg, base_wallclock)[0]
+                row[6:] = [clock, "画面时钟核验"]
+                rows.append(row)
+            if on_progress:
+                on_progress((i+1)/len(pairs))
+        if cancel is not None and cancel.is_set():
+            return ExtractResult(strategy="clock")
+        # 补抽失败时保留旧版索引及其图片，不混用两次的序号。
+        if result.failures and os.path.isfile(index_path):
+            _write_failures(failure_path, result.failures)
+            result.items.clear()
+            return result
+        for path, _ in result.items:
+            os.replace(os.path.join(temp, os.path.basename(path)), path)
+    _write_index(index_path, rows)
+    if result.failures:
+        _write_failures(failure_path, result.failures)
+    elif os.path.isfile(failure_path):
+        _write_failures(failure_path, [])
+    result.timings["画面时钟抽帧"] = time.monotonic()-start
+    return result
+
+
 def _offsets(mode: str, value: float, seg: Segment, fps: float,
              skip_first: bool, sampling_duration: float | None = None
              ) -> list[tuple[int, float]]:
     span = (float(sampling_duration)
             if sampling_duration is not None and sampling_duration > 0
             else seg.dur)
+    if clock_sampling(seg, mode, value, fps):
+        span = seg.ts_end - seg.ts_offset
     if fps > 0 and seg.frames > 0:
         pairs = sampling.build_offsets(mode, value, span, seg.frames, fps, skip_first)
-        if seg.bound_photos:
+        if seg.bound_photos and not clock_sampling(seg, mode, value, fps):
             pairs = [(number, offset) for number, offset in pairs if offset < seg.dur - 1e-6]
         return pairs if seg.photo_limit < 0 else pairs[:seg.photo_limit]
     if mode != "time":
@@ -216,15 +358,16 @@ def _write_failures(path: str, rows: list[dict]) -> None:
         pass
 
 
-def _dense_filter(step: float, scale: str | None, fps: float = 30.0) -> str:
+def _dense_filter(step: float, scale: str | None, fps: float = 30.0, physical_pts=False) -> str:
     """密集采样滤镜：选每个目标秒后的第一帧，再按目标时间轴重排。
 
     不能用 fps 滤镜：它按最近帧重采样，运动画面会和逐张 seek 的首帧语义差一帧。
     select 选择“距上一采样达到一步”的第一帧，与 grab_frame 的落帧口径一致。
     """
     threshold = max(1e-6 / max(fps, 1.0), step - 0.5 / max(fps, 1.0))
-    parts = [f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{threshold:.10g})'",
-             f"setpts=N*{step:.10g}/TB"]
+    parts = [f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{threshold:.10g})'"]
+    if not physical_pts:
+        parts.append(f"setpts=N*{step:.10g}/TB")
     if scale:
         parts.append(scale)
     parts.append("showinfo")
@@ -280,7 +423,8 @@ def extract_segment_dense(source: str, seg: Segment, frames_dir: str,
                           scale: str | None = None, ext: str = ".jpg",
                           fps: float = 30.0, log_path: str | None = None,
                           cancel: threading.Event | None = None,
-                          sampling_duration: float | None = None, on_progress=None) -> dict:
+                          sampling_duration: float | None = None, on_progress=None,
+                          physical_pts: bool = False) -> dict:
     """一次解码抽完一整段。返回 {ok, files, pts, error}；失败由调用方回退稀疏。"""
     if len(offsets) < 2 or fps <= 0:
         return {"ok": False, "files": [], "pts": [], "error": "可用采样点太少"}
@@ -292,8 +436,9 @@ def extract_segment_dense(source: str, seg: Segment, frames_dir: str,
     span = (float(sampling_duration)
             if sampling_duration is not None and sampling_duration > 0
             else seg.dur)
+    vf = _dense_filter(step, scale, fps, physical_pts)
     args = ["-ss", f"{seg.start:.6f}", "-t", f"{span + 1.0 / fps:.6f}",
-            "-i", source, "-vf", _dense_filter(step, scale, fps), "-fps_mode", "vfr",
+            "-i", source, "-vf", vf, "-fps_mode", "vfr",
             "-frames:v", str(len(offsets)), "-start_number", "1"]
     if ext == ".png":
         args += ["-pix_fmt", "rgb24", "-compression_level", "6"]
@@ -474,6 +619,11 @@ def extract_segment(source: str, seg: Segment, frames_dir: str, interval: float,
         # 让本段第一张正好落在 seq_start+1：跳过首帧时段内起号是 2，也要接得上
         offset = int(seq_start) - (pairs[0][0] - 1)
         pairs = [(seq + offset, off) for seq, off in pairs]
+    if clock_sampling(seg, mode, value, fps):
+        return _clock_extract(source, segment_source, seg, pairs, fps, frames_dir, prefix,
+                              ext, quality, scale, log_path, retries, cancel, on_progress,
+                              base_wallclock, os.path.join(idx_dir, index_name),
+                              os.path.join(idx_dir, failures_name))
     # 时间型采样一次解码；先写 _dense_*，三道闸门全过才改名，否则回退逐张 seek。
     # 默认 1 秒/张只有几十张，旧阈值会一直走逐张 seek，每个段启动几十个 ffmpeg。
     span = (sampling_duration

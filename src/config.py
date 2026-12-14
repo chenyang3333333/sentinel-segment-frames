@@ -75,6 +75,7 @@ class Settings:
     land_frames: bool = True              # 按画面时间逐帧落点（抵消录像机对时跳变、丢帧）
     scan_jumps: bool = True               # 全片扫描画面时钟跳变，换算按跳变分段
     visual_mode: str = "smart"
+    fine_clock_before_start: bool = False
     visual_sensitivity: str = "normal"
     visual_checks: list = field(default_factory=lambda: [
         "clock", "drop", "jump", "freeze", "black", "sync", "join"])

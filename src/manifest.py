@@ -59,6 +59,8 @@ class SegmentRow:
     pts_start: float = -1.0      # 实际写入文件的首帧 PTS 基准（keep_pts 时=ts_base，否则=0）；<0 表示旧清单未记录
 
     excluded_samples: list = field(default_factory=list)
+    ts_end: float = -1.0
+    sample_span: float = 0.0
 
     def to_csv_row(self) -> list:
         return [
@@ -299,6 +301,18 @@ def segments_from_payload(payload: dict):
     for item in payload.get("segments") or []:
         start = float(item.get("actual_start", 0.0))
         end = float(item.get("actual_end", start + float(item.get("duration", 0.0))))
+        ts_end = float(item.get("ts_end", -1.0))
+        # 旧清单只在明确少抽时恢复原画面区间，避免改变已完成的手选段。
+        if ("ts_end" not in item and item.get("frames_expected", -1) > item.get("frames_extracted", 0)
+                and item.get("clock_start") and item.get("clock_end")):
+            from datetime import datetime
+            try:
+                span = (datetime.fromisoformat(item["clock_end"])
+                        - datetime.fromisoformat(item["clock_start"])).total_seconds()
+                if span > 0:
+                    ts_end = float(item.get("ts_offset", -1.0)) + span
+            except (TypeError, ValueError):
+                pass
         segs.append(Segment(
             idx=int(item.get("seg_index", len(segs) + 1)),
             start=start, end=end,
@@ -306,6 +320,7 @@ def segments_from_payload(payload: dict):
             target_end=float(item.get("target_end", end)),
             frames=int(item.get("frames", 0)),
             ts_offset=float(item.get("ts_offset", -1.0)),
+            ts_end=ts_end, sample_span=float(item.get("sample_span", 0.0)),
         ))
     return segs
 
@@ -322,6 +337,8 @@ def update_frames(job_dir: str, rows: list[SegmentRow]) -> None:
             continue
         item["frames_extracted"] = r.frames_extracted
         item["excluded_samples"] = r.excluded_samples
+        item["ts_end"] = r.ts_end
+        item["sample_span"] = r.sample_span
         if r.frames_expected >= 0:
             item["frames_expected"] = r.frames_expected
         item["frames_dir"] = r.frames_dir

@@ -159,6 +159,28 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertTrue(w.btn_task_center.isEnabled())
         w.worker = None
 
+    def test_scan_button_order_and_settings(self):
+        from PyQt6.QtWidgets import QCheckBox, QComboBox
+        w = self.w
+        w.tabs.setCurrentIndex(1)
+        w.show()
+        QApplication.processEvents()
+        buttons = [w.btn_scan, w.btn_visual, w.btn_scan_pause, w.btn_review]
+        self.assertTrue(all(b.isVisible() for b in buttons))
+        self.assertEqual(len({b.y() for b in buttons}), 1)
+        self.assertTrue(all(a.x()+a.width() <= b.x() for a,b in zip(buttons, buttons[1:])))
+        def choose(dialog):
+            mode = dialog.findChildren(QComboBox)[0]
+            mode.setCurrentIndex(mode.findData("deep"))
+            next(b for b in dialog.findChildren(QCheckBox) if "精扫" in b.text()).setChecked(True)
+            return QDialog.DialogCode.Accepted
+        with mock.patch.object(QDialog, "exec", new=choose), mock.patch(
+                "src.ui.scan_review.save_settings") as save:
+            w.btn_visual.click()
+            save.assert_called_with(w.settings)
+        self.assertEqual(w.btn_visual.text(), "深度扫描 ⚙")
+        self.assertTrue(w.settings.fine_clock_before_start)
+
     def test_scan_priority_modes_are_explicit(self):
         w = self.w
         self.assertIn("扫描优先", w.ck_parallel_scan.text())
@@ -170,7 +192,9 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertIn("分段抽帧优先", w.status_label.text())
         self.assertFalse(w.settings.merge_priority)
         self.assertFalse(hasattr(w, "btn_manual_clock"))
-        self.assertFalse(w.ck_fine_clock.isChecked())
+        self.assertFalse(w.settings.fine_clock_before_start)
+        self.assertFalse(hasattr(w, "ck_deep_scan"))
+        self.assertFalse(hasattr(w, "ck_fine_clock"))
         w.ck_parallel_scan.setChecked(True)
         self.assertIn("扫描优先", w.status_label.text())
         self.assertTrue(w.settings.parallel_scan)

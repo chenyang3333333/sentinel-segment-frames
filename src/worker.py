@@ -25,7 +25,7 @@ from . import sampling
 from .config import Settings, params_fingerprint, sampling_arg
 from .clock import (_Ocr, _frame_probe, clock_ranges_to_pts, clock_stamp,
                     find_pts_for_epoch, load_cached_clock, read_clock)
-from .extractor import extract_segment, _offsets
+from .extractor import extract_segment, _offsets, clock_sampling
 from .visual_scan import excluded_samples, saved_findings, serious_overlap
 from .ffmpeg_bin import run_ffmpeg, update_volume_cap_override, volume_cap_override
 from .joiner import overlaps_filled_gap, read_join_gaps
@@ -1791,6 +1791,7 @@ class JobWorker(QThread):
                     force=r.seg_index in force_retry)
             finally:
                 r.rel_path = rel_path
+            r.ts_end, r.sample_span = seg.ts_end, seg.sample_span
             want = wanted_by_idx[r.seg_index] - len(r.excluded_samples)
             if r.frames_extracted != want or self.cancelled:
                 r.status = "failed"
@@ -2555,6 +2556,7 @@ class JobWorker(QThread):
                 mode=stats.mode,
                 policy=stats.policy,
                 ts_offset=round(seg.ts_base, 3) if seg.ts_offset >= 0 else -1.0,
+                ts_end=seg.ts_end, sample_span=seg.sample_span,
                 pts_start=(round(seg.ts_base, 3) if seg.ts_offset >= 0
                            else round(seg.start, 3)) if s.keep_pts else 0.0,
             )
@@ -3047,7 +3049,8 @@ class JobWorker(QThread):
                 offsets = sampling.build_offsets(
                     s.sampling_mode, sampling_arg(s), self._sampling_span(seg),
                     seg.frames, fps, s.skip_first_frame)
-                if offsets and offsets[-1][1] >= seg.dur - 1e-6:
+                if (offsets and offsets[-1][1] >= seg.dur - 1e-6
+                        and not clock_sampling(seg, s.sampling_mode, sampling_arg(s), fps)):
                     return False
             reference = {"tag": camera_tag(path), "day0": day0, "fps": info.fps,
                          "ranges": [(seg.start, seg.end)], "frames": [seg.frames], "pairs": [pair],
@@ -4081,6 +4084,9 @@ class JobWorker(QThread):
         want = seg.photo_limit if seg.photo_limit >= 0 else sampling.expected_count(
             s.sampling_mode, arg, self._sampling_span(seg), r.frames,
             info.fps_float, s.skip_first_frame)
+        by_clock = clock_sampling(seg, s.sampling_mode, arg, info.fps_float)
+        if by_clock:
+            mode_key = "osd1:" + mode_key
         r.excluded_samples = []
         if s.anomaly_policy == "skip" and info.path in self._scan_findings:
             events = self._scan_findings[info.path][2]
@@ -4116,6 +4122,17 @@ class JobWorker(QThread):
                 seq_start = max(self._next_seq(frames_dir, prefix, ext),
                                 self._next_seq(frames_dir, self._cam_name, ext)
                                 if self._cam_name else 0)
+            if by_clock and getattr(self._file_state, "reserved_start", None) is None:
+                # 旧版少抽后原位补抽，仅复用本段索引声明的号码，不能占用相邻段。
+                names = self._index_names(meta_dir, frames_dir, seg.idx)
+                pattern = re.compile(rf"{re.escape(prefix)}_(\d+){re.escape(ext)}")
+                numbers = [int(m[1]) for name in names if (m := pattern.fullmatch(name))]
+                if numbers and len(numbers) == len(names):
+                    base = min(numbers)-1-int(s.skip_first_frame)
+                    if base >= 0 and all(
+                            n in numbers or not os.path.exists(os.path.join(frames_dir, f"{prefix}_{n:04d}{ext}"))
+                            for n in range(base+1, base+want+1+int(s.skip_first_frame))):
+                        seq_start = base
             # 仅切换来源时复用本段的原编号，避免同一段追加一套同样张数的图片。
             previous_mode = str(prev.get("mode") or "")
             if (getattr(self._file_state, "reserved_start", None) is None

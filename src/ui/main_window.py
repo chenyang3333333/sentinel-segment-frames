@@ -203,6 +203,7 @@ class _SetScan:
     scan_workers: int = 0
     fine_path: str = ""
     remaining: tuple = ()
+    output_prerequisite: bool = False
 
 
 @dataclass
@@ -1135,11 +1136,10 @@ class MainWindow(ScanReview, QMainWindow):
                 self.ed_wallclock.textEdited, self.ck_verify.toggled,
                 self.ck_strict_end_osd.toggled, self.ck_keep_pts.toggled,
                 self.ck_land.toggled, self.ck_scan.toggled,
-                self.ck_deep_scan.toggled, self.ck_extract.toggled,
+                self.ck_extract.toggled,
                 self.ck_combined_frames_segment.toggled):
             signal.connect(self._reload_detail_settings)
         self._activate_phase("idle", log=False)
-        self.ck_deep_scan.toggled.connect(self._visual_settings_changed)
         self._visual_settings_changed()
         self._resource_timer = QTimer(self)
         self._resource_timer.setInterval(750)
@@ -2110,7 +2110,8 @@ class MainWindow(ScanReview, QMainWindow):
             running = len(self._rescan_inflight)
             queued = len({path for path, _kind in self._rescan_queue})
             rows.append({
-                "status": "运行中", "kind": "扫描", "set": self._work_source_tag(scan),
+                "status": "运行中", "kind": "分段前精扫" if scan.output_prerequisite else "扫描",
+                "set": self._work_source_tag(scan),
                 "detail": (f"跑 {running} 路 · 等 {queued} 路 · "
                            f"额度 {self._rescan_limit} 路 · "
                            + self._priority_label()),
@@ -2155,7 +2156,7 @@ class MainWindow(ScanReview, QMainWindow):
                 detail = f"{len(work.tasks)} 个镜头"
             else:
                 kind = "分段输出"
-                detail = f"{len(work.requested)} 条任务"
+                detail = f"{len(work.requested)} 条任务" + (" · 先精扫当前镜头" if work.fine_path else "")
             rows.append({
                 "status": "已排队", "kind": kind, "set": self._work_source_tag(work),
                 "detail": detail, "eta": self._queue_wait_text(position, wait_seconds),
@@ -3658,11 +3659,6 @@ class MainWindow(ScanReview, QMainWindow):
         g.addWidget(suite_header)
         g.addWidget(self.box_queue)
 
-        self.ck_deep_scan = QCheckBox("深度扫描")
-        self.ck_deep_scan.setToolTip(
-            "全帧提高分析分辨率并加密画面时钟采样，取消勾选恢复扫描设置中的模式。")
-        self.ck_deep_scan.setChecked(False)
-
         self.ck_extract = QCheckBox("同时抽帧")
         self.ck_extract.setChecked(True)
         self.ck_extract.setToolTip(
@@ -3723,14 +3719,9 @@ class MainWindow(ScanReview, QMainWindow):
         for button in (self.btn_scan, self.btn_start_unstarted):
             button.setFixedSize(110, 32)
         controls.addWidget(self.btn_scan, 0, 0)
-        controls.addWidget(self.ck_deep_scan, 0, 1)
-        self.ck_fine_clock = QCheckBox("精扫跳时")
-        self.ck_fine_clock.setToolTip("点开始处理时，先精扫当前选中镜头的画面时钟，再处理本批任务。")
-        controls.addWidget(self.ck_fine_clock, 0, 2)
         controls.addWidget(self.btn_start_unstarted, 1, 0)
         controls.addWidget(self.ck_extract, 1, 1)
-        controls.addWidget(self.ck_combined_frames_segment, 1, 2)
-        controls.setColumnStretch(3, 1)
+        controls.addWidget(self.ck_combined_frames_segment, 1, 2, 1, 2)
         self._add_scan_controls(controls)
         bv.addLayout(controls)
         self.btn_del_job = QPushButton("删除所选")
@@ -6319,8 +6310,6 @@ class MainWindow(ScanReview, QMainWindow):
         self.ed_mark_out.setPlaceholderText("终点")
         self.ck_extract.setChecked(s.extract_frames)
         self.ck_combined_frames_segment.setChecked(s.frames_from_segment(standalone=False))
-        if hasattr(self, "ck_deep_scan"):
-            self.ck_deep_scan.setChecked(bool(s.detect_freezes))
         self.priority_group.blockSignals(True)
         (self.ck_parallel_scan if s.parallel_scan else self.ck_merge_priority
          if s.merge_priority else self.ck_output_priority).setChecked(True)
@@ -6391,7 +6380,7 @@ class MainWindow(ScanReview, QMainWindow):
             "concurrency", "scan_concurrency", "container_mode",
             "parallel_scan", "merge_priority", "detect_freezes", "performance_mode",
             "visual_mode", "visual_sensitivity", "visual_checks", "visual_gpu",
-            "visual_cache", "anomaly_policy",
+            "visual_cache", "anomaly_policy", "fine_clock_before_start",
         )
 
     def _apply_set_settings(self, data: dict | None) -> None:
@@ -7070,8 +7059,6 @@ class MainWindow(ScanReview, QMainWindow):
         s.job_nos = [self._job_no(j, i) for i, j in enumerate(keep, 1)]
         s.job_names = [j.get("name", "") or "" for j in keep]
         s.extract_frames = self.ck_extract.isChecked()
-        if hasattr(self, "ck_deep_scan"):
-            s.detect_freezes = self.ck_deep_scan.isChecked()
         s.sampling_mode = self.cmb_sampling.currentData() or "time"
         set_sampling_arg(s, self.sp_sampling.value())
         s.skip_first_frame = self.ck_skip_first.isChecked()
@@ -8433,7 +8420,8 @@ class MainWindow(ScanReview, QMainWindow):
         kind = self._priority_kind()
         if kind is current:
             return False
-        if kind is _SetOutput and (self._pending_job_rows or self.worker is not None):
+        if kind is _SetOutput and (self._pending_job_rows or self.worker is not None
+                                   or self._starting_job_row >= 0 or self._task_progress_active):
             return True
         return any(isinstance(work, kind) for work in self._set_work)
 
@@ -8467,6 +8455,7 @@ class MainWindow(ScanReview, QMainWindow):
     def _begin_set_scan(self, work: _SetScan) -> None:
         self._scan_pause.clear()
         self._active_set_scan = work
+        self._restart_scan_options = False
         self._activate_phase("scan")
         self._visual_settings_changed()
         scan_workers = self._configured_scan_workers()
@@ -8481,7 +8470,8 @@ class MainWindow(ScanReview, QMainWindow):
             "info",
             f"原视频扫描：{os.path.basename(work.folder)} 并发上限 {scan_workers} 路")
         self._set_scan_updates.clear()
-        self.log("info", f"开始扫描「{os.path.basename(work.folder)}」"
+        title = "分段前精扫" if work.output_prerequisite else "开始扫描"
+        self.log("info", f"{title}「{os.path.basename(work.folder)}」"
                          + ("（强制重扫）" if work.force else ""))
         if work.remaining:
             self._start_batch([], "both", limit=scan_workers, remaining=work.remaining)
@@ -8514,21 +8504,8 @@ class MainWindow(ScanReview, QMainWindow):
                 return
             if not self._viewing_set(queued_scan):
                 return
-            # 恢复出的“当前套扫描”不应永远停在跨套队列里。用户再次点扫描
-            # 或空闲启动时，把它从队列提升为当前扫描。
-            if self.settings.parallel_scan or self._prefer_other(_SetScan):
-                self._continue_work_queue()
-                return
-            if self._task_is_running() or self._pending_job_rows:
-                return
-            try:
-                self._set_work.remove(queued_scan)
-            except ValueError:
-                return
-            self._save_set_queue()
-            self._refresh_source_set_header()
-            self._scan_waiting = False
-            self._begin_set_scan(queued_scan)
+            # 已排队的扫描也由统一调度器选取，不因切回该套或重复点击插队。
+            self._continue_work_queue()
             return
         if not self.files:
             QMessageBox.information(self, "提示", "队列里没有视频。")
@@ -8546,6 +8523,7 @@ class MainWindow(ScanReview, QMainWindow):
                                    & Qt.KeyboardModifier.ShiftModifier),
                         scan_workers=self._configured_scan_workers(), fine_path=fine_path)
         if (not self._task_is_running() and not self._pending_job_rows
+                and self._starting_job_row < 0 and not self._task_progress_active
                 and not self._set_work and not self._merge_queue):
             # 空闲时直接启动，先落盘再启动会让程序恰好退出时留下永久“排队 1”。
             self._scan_waiting = False
@@ -8559,8 +8537,9 @@ class MainWindow(ScanReview, QMainWindow):
             return
         self._refresh_scan_buttons()
         self._refresh_scan_cells()
-        if self._task_is_running() or self._pending_job_rows:
-            self.log("info", f"「{os.path.basename(work.folder)}」扫描已排队")
+        if (self._task_is_running() or self._pending_job_rows or self._starting_job_row >= 0
+                or self._task_progress_active):
+            self.log("info", f"「{os.path.basename(work.folder)}」扫描已排队 · {self._priority_label()}")
         else:
             self._continue_work_queue()
 
@@ -8725,7 +8704,7 @@ class MainWindow(ScanReview, QMainWindow):
         if self._scan_pause.is_set() and self._rescan_queue:
             return
         scan = self._active_set_scan
-        if (self._rescan_queue and scan and not scan.fine_path
+        if (self._rescan_queue and scan and not scan.output_prerequisite
                 and self._prefer_other(_SetScan)):
             if not self._rescan_inflight:
                 self._save_completed_scan(scan)
@@ -8919,7 +8898,9 @@ class MainWindow(ScanReview, QMainWindow):
         if not active and not queued:
             return
         limit = max(1, min(RESCAN_LIMIT, self._rescan_limit))
-        if active:
+        if active and self._active_set_scan and self._active_set_scan.output_prerequisite:
+            self.status_label.setText(f"分段前精扫 · {os.path.basename(self._active_set_scan.fine_path)}")
+        elif active:
             self.status_label.setText(
                 f"原视频扫描：运行 {active} 路，排队 {queued} 路，最多 {limit} 路并发")
 
@@ -8941,7 +8922,7 @@ class MainWindow(ScanReview, QMainWindow):
         scan = self._active_set_scan
         visible = self._scan_visible()
         self._scan_pause.clear()
-        if scan and getattr(self, "_restart_scan_options", False):
+        if scan and not scan.fine_path and getattr(self, "_restart_scan_options", False):
             self._restart_scan_options = False
             self._start_batch(list(scan.files), "both", force=False, limit=self._rescan_limit)
             return
@@ -11174,7 +11155,7 @@ class MainWindow(ScanReview, QMainWindow):
             waiting = _SetOutput(tuple(self.files), folder, self._jobs, [], settings)
             self._set_work.append(waiting)
         waiting.batch = waiting.batch or batch
-        if batch and self.ck_fine_clock.isChecked():
+        if batch and self.settings.fine_clock_before_start:
             waiting.fine_path = self.cur_path
         waiting.requested.extend(requested)
         self._dedupe_output_requested(waiting)
@@ -11281,10 +11262,10 @@ class MainWindow(ScanReview, QMainWindow):
         if not self.files:
             QMessageBox.information(self, "开始处理", "请先添加素材。")
             return
-        if self.ck_fine_clock.isChecked() and self.cur_path not in self.files:
+        if self.settings.fine_clock_before_start and self.cur_path not in self.files:
             QMessageBox.information(self, "精扫跳时", "请先选中要精扫的镜头。")
             return
-        if self._needs_set_output_queue() or self.ck_fine_clock.isChecked():
+        if self._needs_set_output_queue() or self.settings.fine_clock_before_start:
             self._enqueue_set_output(rows, batch=True)
             return
         appending = self._batch_controls_background() or self.worker is not None or bool(self._pending_job_rows)
@@ -11382,6 +11363,8 @@ class MainWindow(ScanReview, QMainWindow):
         if success or not (0 <= row < len(self._jobs)):
             return
         no = self._job_no(self._jobs[row], row + 1)
+        if self._set_work:
+            QTimer.singleShot(0, self._continue_work_queue)
         self.status_label.setText(f"任务 {no:02d} 启动失败")
         self._refresh_task_progress_cell(row)
         self._sync_job_buttons()
@@ -12006,7 +11989,8 @@ class MainWindow(ScanReview, QMainWindow):
     def _continue_work_queue(self) -> None:
         if self._service_priority_scan():
             return
-        if self._background_job_running() or self._scan_busy() or self._starting_job_row >= 0:
+        if (self._background_job_running() or self._scan_busy() or self._starting_job_row >= 0
+                or self._task_progress_active):
             return
         if self._set_work and self._normalize_set_work_queue():
             self._save_set_queue()
@@ -12054,7 +12038,8 @@ class MainWindow(ScanReview, QMainWindow):
                           if isinstance(item, self._priority_kind())), 0)
             work = self._set_work[index]
             if isinstance(work, _SetOutput) and work.fine_path:
-                scan = _SetScan(work.files, work.folder, dict(self.cache), fine_path=work.fine_path)
+                scan = _SetScan(work.files, work.folder, dict(self.cache), fine_path=work.fine_path,
+                                output_prerequisite=True)
                 work.fine_path = ""
                 self._save_set_queue()
                 self._begin_set_scan(scan)
