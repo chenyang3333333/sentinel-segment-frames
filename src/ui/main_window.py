@@ -44,7 +44,7 @@ from ..joblist import read_task_names
 from ..joiner import _private_join_report, join_report_path, join_set_root, read_join_gaps, run_join
 from ..landing_cache import LandingCache
 from ..manifest import (camera_short, camera_tag, clean_component, frame_index_names, load_payload,
-                        rows_from_payload, split_camera, task_storage_name)
+                        numbered_task_names, rows_from_payload, split_camera, task_storage_name)
 from ..pending import archive_pending, pending_counts, pending_output_dir, read_descriptor, repair_pending
 from ..paths import APP_NAME, TOOL_VERSION, allow_run, logs_dir, output_root, source_set_dir
 from ..phase_policy import detect_phase_profile
@@ -1457,6 +1457,7 @@ class MainWindow(QMainWindow):
                    reconcile: bool = False, reload_results: bool = True,
                    reuse_set_state: bool = False) -> None:
         """任务列表改动后只走这一个口：表格、轨道段块、选中态一次对齐。"""
+        self._number_duplicate_jobs()
         if reload_results:
             self._reload_job_results(
                 preserve_progress=preserve_progress, reconcile=reconcile,
@@ -10583,6 +10584,14 @@ class MainWindow(QMainWindow):
         self._resync_selection()
 
     # ------------------------------------------------------------ 任务命名
+    def _number_duplicate_jobs(self) -> None:
+        protected = self._protected_job_rows()
+        for row, name in enumerate(numbered_task_names(self._jobs, protected)):
+            job = self._jobs[row]
+            if row not in protected and name and name != task_storage_name(job, row + 1, ""):
+                self._remember_job_output(row)
+                job["name"] = name
+
     def _check_job_name(self, text: str) -> tuple[str, str]:
         """校验并规范化任务名，返回 (名称, 错误说明)。错误说明非空表示不能用。
 

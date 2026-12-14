@@ -203,7 +203,7 @@ class OutputIdentityTest(unittest.TestCase):
             os.path.basename(ctx["meta"]), "同名任务")
         self.assertEqual(ctx["name"], "同名任务_前")
 
-    def test_run_keeps_same_name_for_same_named_jobs(self) -> None:
+    def test_run_numbers_same_named_jobs_on_same_track(self) -> None:
         worker = JobWorker(
             [self.front], Settings(), self.tmp, batch_dir=self.tmp,
             jobs=[
@@ -236,7 +236,7 @@ class OutputIdentityTest(unittest.TestCase):
                 mock.patch("src.worker.load_cached_clock", return_value=None):
             worker.run()
 
-        self.assertEqual(captured, ["同名任务", "同名任务"])
+        self.assertEqual(captured, ["同名任务-1", "同名任务-2"])
         self.assertTrue(any("文件耗时" in line for line in logs))
         self.assertTrue(any("任务耗时" in line for line in logs))
 

@@ -361,6 +361,45 @@ def task_segment_name(action: str, ext: str, index: int, total: int) -> str:
     return f"{stem}.{ext}"
 
 
+def numbered_task_names(jobs: list[dict], protected=()) -> list[str]:
+    """按主轨、完整任务名分组。已编号的名称保留，后续同名任务接着分配。"""
+    names = [clean_component(j.get("name") or "", 40) for j in jobs]
+    groups = {}
+    taken = set()
+    numbered = set()
+    for row, (job, name) in enumerate(zip(jobs, names)):
+        if not name:
+            continue
+        master = job.get("master") or ""
+        track = camera_short(master).casefold() if master else ""
+        key = (track, name.casefold())
+        taken.add(key)
+        groups.setdefault(key, []).append(row)
+        action, sep, tail = name.partition("_")
+        base = re.sub(r"-[1-9]\d*$", "", action)
+        if base != action:
+            numbered.add((track, (base + sep + tail).casefold()))
+    for key, rows in groups.items():
+        if len(rows) == 1 and key not in numbered:
+            continue
+        index = 1
+        for row in rows:
+            if row in protected:
+                index += 1
+                continue
+            action, sep, tail = names[row].partition("_")
+            while True:
+                suffix = f"-{index}"
+                index += 1
+                candidate = (action[:40-len(suffix)] + suffix + sep + tail)[:40].rstrip(" .")
+                target = (key[0], candidate.casefold())
+                if target not in taken:
+                    break
+            taken.add(target)
+            names[row] = candidate
+    return names
+
+
 def task_storage_name(job: dict, no: int, ranges: str) -> str:
     name = clean_component(str(job.get("name") or "").strip(), 40)
     if name:

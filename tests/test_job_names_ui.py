@@ -329,12 +329,26 @@ class JobNamesTest(unittest.TestCase):
         self.w.undo_job()
         self.assertEqual([j["name"] for j in self.w._jobs], ["", "", ""])
 
-    def test_apply_picked_names_allows_two_tasks_to_share_name(self):
+    def test_apply_picked_names_numbers_duplicate_names(self):
         got = self.w._apply_picked_names(
             [0, 1, 2], ["同一任务名称", "同一任务名称", "另一个名称"], "x.xlsx")
         self.assertEqual(got, 3)
         self.assertEqual([j["name"] for j in self.w._jobs],
-                         ["同一任务名称", "同一任务名称", "另一个名称"])
+                         ["同一任务名称-1", "同一任务名称-2", "另一个名称"])
+
+    def test_number_duplicate_actions_on_one_track(self):
+        w = self.w
+        name = "并排停放_地下停车场_多云"
+        for job, master in zip(w._jobs, ("前.mp4", "后.mp4", "前.mp4")):
+            job["master"] = master
+        w._apply_picked_names([0, 1, 2], [name] * 3, "测试")
+        self.assertEqual([j["name"] for j in w._jobs],
+                         ["并排停放-1_地下停车场_多云", name, "并排停放-2_地下停车场_多云"])
+        w._jobs[1]["master"] = "前.mp4"
+        w._sync_jobs()
+        self.assertEqual(w._jobs[1]["name"], "并排停放-3_地下停车场_多云")
+        w._sync_jobs()
+        self.assertEqual(w.tbl_jobs.item(1, 1).text(), w._jobs[1]["name"])
 
     def test_naming_dialog_always_targets_all_task_rows(self):
         """主表只选中一行时，命名窗口仍必须覆盖全部任务。"""

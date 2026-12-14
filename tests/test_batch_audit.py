@@ -78,7 +78,7 @@ class BatchAuditTest(unittest.TestCase):
         self.assertEqual(len(result["image_problems"]), 1)
         self.assertIn("缺失任务", audit_report_markdown(result))
 
-    def test_same_name_different_master_uses_one_global_storage_variant(self) -> None:
+    def test_same_name_different_master_keeps_original_name(self) -> None:
         snapshot = {
             "files": [
                 r"E:\素材\前_merged.mp4",
@@ -106,7 +106,7 @@ class BatchAuditTest(unittest.TestCase):
         second = [row for row in rows if row["job_no"] == 2]
         self.assertTrue(all(os.path.basename(row["video"]) == "同名动作.mp4"
                             for row in first))
-        self.assertTrue(all(os.path.basename(row["video"]) == "同名动作_2.mp4"
+        self.assertTrue(all(os.path.basename(row["video"]) == "同名动作.mp4"
                             for row in second))
         self.assertEqual(len({row["video"] for row in rows}), 8)
         self.assertTrue(all(

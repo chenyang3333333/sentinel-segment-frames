@@ -11,12 +11,12 @@ import json
 import os
 import re
 import sys
-from collections import Counter, defaultdict
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fractions import Fraction
 from pathlib import Path
 
-from .manifest import DIR_META, DIR_PENDING, DIR_RECORD, camera_short, task_segment_name
+from .manifest import DIR_META, DIR_PENDING, DIR_RECORD, camera_short, numbered_task_names, task_segment_name
 from .paths import long_path
 from .probe import count_packets, first_last_pts, probe_media
 from .session_backup import resolve_snapshot_paths
@@ -52,13 +52,13 @@ def expected_batch_outputs(root: str, snapshot: str | os.PathLike | dict,
                            ) -> list[dict]:
     """按快照和当前输出结构列出每个应当生成的镜头文件。
 
-    同名动作在同一镜头目录内按任务/区间顺序使用 `_2`、`_3`。返回值同时保留
+    同一主轨的同名动作按任务顺序编号。返回值同时保留
     `base_video`，供审计同名潜在覆盖风险。
     """
     data = _batch_snapshot(snapshot)
     files = [str(p) for p in (data.get("files") or []) if p]
     jobs = [j for j in (data.get("jobs") or []) if isinstance(j, dict)]
-    used_names: Counter[str] = Counter()
+    numbered = numbered_task_names(jobs)
     rows: list[dict] = []
     root_abs = os.path.abspath(root)
     for job_index, job in enumerate(jobs, 1):
@@ -66,9 +66,7 @@ def expected_batch_outputs(root: str, snapshot: str | os.PathLike | dict,
         name = str(job.get("name") or "").strip()
         if not name:
             continue
-        variant = used_names[name.casefold()]
-        used_names[name.casefold()] += 1
-        storage_name = name if variant == 0 else f"{name}_{variant + 1}"
+        storage_name = numbered[job_index - 1]
         mtag = camera_short(master) if master else ""
         ranges = _job_ranges(job.get("ranges") or "") or [("", "")]
         job_no = int(job.get("no") or job_index)

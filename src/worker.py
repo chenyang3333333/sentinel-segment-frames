@@ -34,7 +34,7 @@ from .manifest import (DIR_FRAMES, DIR_IMAGE, DIR_META, DIR_PENDING, DIR_RECORD,
                        build_frame_prefix, build_plan_id, build_seg_name,
                        camera_short, camera_tag, clean_component, frame_index_names,
                        load_payload, rows_from_payload, segments_from_payload,
-                       task_identity, task_segment_name, task_storage_name,
+                       numbered_task_names, task_identity, task_segment_name, task_storage_name,
                        update_frames, update_row_from_file, write_manifest)
 from .paths import logs_dir  # noqa: F401  (保留给日志路径扩展)
 from .phase_policy import detect_phase_profile
@@ -395,9 +395,9 @@ class JobWorker(QThread):
         self._job_meta = {"idx": 1, "label": "", "master": ""}   # 当前任务（映射记录用）
         self._map_rows: list[dict] = []           # 内置时间 ↔ 本镜头 PTS 的映射记录（全批次累积）
         self._tags: dict[str, str] = {}           # 图片名前缀 → 源文件路径（重名时加后缀）
-        self._task_name = ""                      # 当前动作名（图片文件夹名，同名任务共用）
-        self._rec_name = ""                       # _记录 里的任务文件夹名（同名加 _2 防互覆）
-        self._storage_name = ""                   # 当前任务实际落盘名；同名不同任务会稳定加 _2
+        self._task_name = ""                      # 当前动作名，含主轨内的同名编号
+        self._rec_name = ""                       # _记录 里的任务文件夹名
+        self._storage_name = ""                   # 视频和抽帧目录共用的落盘名
         self._job_identity = ""                   # 任务编号+名称+时间段+主镜头+源文件签名
         self._cam_name = ""                       # 旧图片名前缀，补抽时兼容续号
         self._cam_tag = ""                        # 当前镜头文件夹名（左置/右对应）
@@ -581,7 +581,7 @@ class JobWorker(QThread):
 
     def _claim_task_storage_name(self, root: str, base: str,
                                  identity: str) -> str:
-        """任务名由用户负责；不再自动追加 _2、_3、_4。"""
+        """编号在整批预检时统一分配，单条重试沿用已保存的名称。"""
         used_key = os.path.normcase(os.path.abspath(root))
         self._used_task_dirs.add(f"{used_key}|{base.lower()}")
         return base
@@ -630,6 +630,7 @@ class JobWorker(QThread):
         names = Counter()
         total_span = 0.0
         ranges_all: list[tuple[float, float, int]] = []
+        numbered = numbered_task_names(jobs)
         for index, job in enumerate(jobs, 1):
             no = int(job.get("no") or index)
             ranges_text = str(job.get("ranges") or "")
@@ -656,8 +657,8 @@ class JobWorker(QThread):
                     os.path.normcase(os.path.abspath(master))
                     == os.path.normcase(os.path.abspath(p)) for p in self.files):
                 warnings.append(f"任务 {no:02d} 的主镜头不在输入队列，已按自动处理")
-            base = task_storage_name(job, no, ranges_input)
-            names[base] += 1
+            base = numbered[index - 1] or task_storage_name(job, no, ranges_input)
+            names[(master, job.get("name") or base)] += 1
             identity = self._task_identity(no, base, ranges_input, master)
             planned[id(job)] = (
                 base, self._claim_task_storage_name(
@@ -954,7 +955,6 @@ class JobWorker(QThread):
                 label = job.get("label") or self._range_label(ranges_text)
                 no = int(job.get("no") or ji)
                 jname = (job.get("name") or "").strip()
-                # 动作名：图片文件夹直接用它（同名任务共用一个文件夹，序号接着排）；
                 # 没填名称才退回「任务01_时间起__时间止」
                 base = clean_component(jname, 40)
                 if not base:
