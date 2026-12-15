@@ -10,7 +10,9 @@
 - 构建注意：在 Git Bash 环境打包会把 Git 自带的 `libcrypto-3-x64.dll`、`libssl-3-x64.dll` 带进目录版，需用系统 PATH 的 PowerShell 构建；`--distpath` 不清理旧目录，每次使用新的空构建目录。目录版不再包含 `api-ms-win-*`、`ucrtbase.dll`，PyInstaller 6.22.3 默认排除，属正常。
 - 本地运行数据在 exe 同级的 `dist\config`，不是项目根的 `config`。队列文件 `set_queue.json` 恢复时不会剔除已完成任务，重跑会增量跳过已有产物。
 
-发行构建目录为 build/release222/pkg。旧版备份在 build/release221e/previous。
+发行构建目录为 build/release222/pkg。两种 EXE 自检均显示 2.2.2，本地 dist 两种版本已替换为同一构建并核对哈希，配置和任务数据保留，旧版备份在 build/release221e/previous。
+
+- GitHub 已同步源码提交 `164fb1d`、标签 `v2.2.2` 和 Release `v2.2.2`，附件 `sentinel-segment-frames.exe` 232384290 字节，GitHub SHA256 摘要 `b8d073c47fb5de65a9ab2c967e55b2b6187cd287128045931421ca263ef1a4f4`，与本地构建一致。v2.2.1 只推送了源码，没有发 Release。上传脚本为 `_tmp/github_release.py`，附件接口要求请求体为文件原始内容，不能做 multipart 包装。
 
 ## 2026-12-14 v2.2.1 分段优先调度和跳秒补抽
 
