@@ -2506,11 +2506,15 @@ class JobWorker(QThread):
             os.path.normcase(os.path.abspath(os.path.join(job_dir, old.rel_path)))
             for old in rows_from_payload(prior) if old.rel_path
         }
-        for name in names:
-            target = os.path.join(seg_dir, name)
-            if (os.path.exists(target)
-                    and os.path.normcase(os.path.abspath(target)) not in recorded_paths):
-                raise RuntimeError(f"段文件名与已有输出冲突：{target}")
+        # 重拍覆盖：登记里没有的同名旧分段（登记目录丢失或被清理）不再拦截，
+        # 新分段写完后整体替换旧文件；旧照片和旧索引在下方随重置一并清除。
+        stale = [name for name in names
+                 if os.path.exists(os.path.join(seg_dir, name))
+                 and os.path.normcase(os.path.abspath(os.path.join(seg_dir, name)))
+                 not in recorded_paths]
+        if stale:
+            self.log_signal.emit(
+                "warn", f"发现 {len(stale)} 个未登记的同名旧分段，重拍时覆盖：{stale[0]}")
         if s.extract_frames and self.task != "segment":
             os.makedirs(frames_root, exist_ok=True)
             check_writable(frames_root, "抽帧目录")
@@ -2524,6 +2528,9 @@ class JobWorker(QThread):
                 job_identity=self._job_identity)
         except OSError:
             pass
+        if stale:
+            # 旧分段不在登记里，旧照片同样不可信，按新一轮重抽处理。
+            state_reset = True
         if state_reset and s.extract_frames and self.task != "segment":
             self._purge_task_frames(frames_root, ext)
 

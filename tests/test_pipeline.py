@@ -683,25 +683,31 @@ class PipelineTest(unittest.TestCase):
                     {(self.w._phase_profile.segment_workers,
                       self.w._phase_profile.follower_encoder_threads)})
 
-    def test_duplicate_segment_target_is_rejected_before_overwriting(self):
+    def test_unrecorded_segment_target_is_overwritten_on_reshoot(self):
+        """登记里没有的同名旧输出按重拍覆盖：不再中止，旧照片和旧索引一并清除。"""
         self.settings.segment_mode = "ranges"
         self.settings.time_base = "pts"
         info = SimpleNamespace(duration=10.0, width=320, height=180, fps=Fraction(30),
                                fps_float=30.0)
         ctx = self.w._camera_dirs(self.source, self.tmp)
         target = os.path.join(ctx["video"], "靠近_段0002.mp4")
+        os.makedirs(ctx["video"], exist_ok=True)
+        os.makedirs(ctx["image"], exist_ok=True)
         with open(target, "wb") as f:
             f.write(b"existing video")
+        stale = [os.path.join(ctx["image"], n) for n in ("靠近_段0002_0001.jpg", "_index.csv")]
+        for path in stale:
+            with open(path, "wb") as f:
+                f.write(b"stale")
         with mock.patch.object(self.w, "_source_media", return_value=(info, [], {}, {})), \
                 mock.patch.object(self.w, "_ensure_space"), \
                 mock.patch("src.worker.plan_ranges",
                            return_value=([_seg(1), _seg(2)], PlanStats())), \
                 mock.patch.object(self.w, "_run_pipeline") as pipeline:
-            with self.assertRaisesRegex(RuntimeError, "已有输出冲突"):
-                self.w._process_file(0, self.source, ranges_text="1-2;2-3")
-        pipeline.assert_not_called()
-        with open(target, "rb") as f:
-            self.assertEqual(f.read(), b"existing video")
+            self.w._process_file(0, self.source, ranges_text="1-2;2-3")
+        pipeline.assert_called_once()
+        self.assertTrue(all(not os.path.exists(path) for path in stale),
+                        "重拍时应当清除本任务的旧照片和旧索引")
 
     def test_stalled_segment_retried_once(self):
         """看门狗判卡死（-3）后应当自动重跑一次，而不是直接判这段失败。"""

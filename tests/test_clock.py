@@ -13,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.clock import (ClockAnchor, clock_ranges_to_pts,  # noqa: E402
-                       find_pts_for_epoch, scan_clock_jumps)
+                       find_pts_for_epoch, parse_osd_text, scan_clock_jumps)
 from src.extractor import interval_count  # noqa: E402
 from src.planner import plan_ranges  # noqa: E402
 from src.timecode import parse_clock_value  # noqa: E402
@@ -872,6 +872,26 @@ class TestParseClockValue(unittest.TestCase):
                                _hms(18, 3, 30.05), places=3)
         self.assertAlmostEqual(parse_clock_value("18:03:30.500")[0],
                                _hms(18, 3, 30.5), places=3)
+
+
+class TestParseOsdText(unittest.TestCase):
+    def test_normal_text(self):
+        value = parse_osd_text("2026-12-13 13:51:21")
+        self.assertEqual(value, dt.datetime(2026, 12, 13, 13, 51, 21))
+
+    def test_semicolon_before_seconds_is_colon(self):
+        """小尺寸窗口帧里秒前的冒号常被识别成分号，不能因此丢掉秒。"""
+        value = parse_osd_text(" 2026-12-13 13:51;20")
+        self.assertEqual(value, dt.datetime(2026, 12, 13, 13, 51, 20))
+
+    def test_missing_seconds_is_rejected(self):
+        """缺秒不能按 :00 解析，否则会凭空早几十秒并把落点搜索带偏。"""
+        self.assertIsNone(parse_osd_text("2026-12-13 13:51"))
+        self.assertIsNone(parse_osd_text("2026-12-13 13:51 20"))
+
+    def test_unreadable_text_is_rejected(self):
+        self.assertIsNone(parse_osd_text(""))
+        self.assertIsNone(parse_osd_text("2026-12-13 25:61:00"))
 
 
 class TestIntervalCount(unittest.TestCase):

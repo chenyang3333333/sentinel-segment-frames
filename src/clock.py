@@ -42,7 +42,7 @@ _MIN_OSD_CONFIDENCE = 0.55
 
 # 常见的 OCR 误识替换：下划线/全角/中文标点 → 标准符号
 _FIX = {
-    "：": ":", "；": ";", "，": ",", "。": ".", "．": ".",
+    "：": ":", "；": ":", ";": ":", "，": ",", "。": ".", "．": ".",
     "—": "-", "–": "-", "－": "-", "＿": "_", "｜": "|",
     "／": "/", "　": " ",
 }
@@ -463,7 +463,9 @@ def parse_osd_text(text: str) -> "_dt.datetime | None":
         return None
     rest = s[m.end():]
     hms = _HMS_RE.search(rest)
-    if not hms:
+    if not hms or hms.group(3) is None:
+        # 设备时码恒为「时:分:秒」。缺秒多半是秒前的冒号被识别丢，
+        # 此时按 :00 解析会凭空早几十秒，把落点搜索整体带偏，必须视为识别失败。
         return None
     try:
         hour, minute = int(hms.group(1)), int(hms.group(2))
