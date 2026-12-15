@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import bisect
 import datetime as _dt
 import gc
 import hashlib
@@ -67,6 +68,43 @@ class ClockAnchor:
     scan_blind_ranges: list = field(default_factory=list)
 
     # ---------- 换算 ----------
+    def _parsed(self) -> tuple:
+        """把 jumps 预解析成浮点数组并缓存，供二分查找使用。
+
+        jumps 只会整体赋值、不会原地修改，所以按列表身份和长度做缓存键；
+        缓存放普通实例属性，不进入 to_dict 的存盘内容。
+        """
+        jumps = self.jumps
+        key = (id(jumps), len(jumps), self.offset)
+        cache = self.__dict__.get("_parsed_cache")
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        pts_list: list = []
+        off_list: list = []
+        big_list: list = []
+        before_list: list = []
+        running = self.offset
+        for item in jumps:
+            try:
+                p, o = float(item[0]), float(item[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            big = bool(item[2]) if len(item) > 2 else False
+            before = running
+            if big and len(item) > 3:
+                try:
+                    before = float(item[3])
+                except (TypeError, ValueError):
+                    before = running
+            pts_list.append(p)
+            off_list.append(o)
+            big_list.append(big)
+            before_list.append(before)
+            running = o
+        parsed = (pts_list, off_list, big_list, before_list)
+        self.__dict__["_parsed_cache"] = (key, parsed)
+        return parsed
+
     def offset_at(self, pts: float) -> float:
         """该 PTS 处的「画面时间 - PTS」偏移量。
 
@@ -74,29 +112,21 @@ class ClockAnchor:
         一个全局 offset。缓慢漂移在相邻采样点之间线性插值；突变点保持硬切换，
         不跨跳变插值。
         """
-        off = self.offset
-        prev_pts = 0.0
-        for item in self.jumps:
-            try:
-                p, o = float(item[0]), float(item[1])
-            except (TypeError, ValueError, IndexError):
-                continue
-            big = bool(item[2]) if len(item) > 2 else False
-            before = off
-            if big and len(item) > 3:
-                try:
-                    before = float(item[3])
-                except (TypeError, ValueError):
-                    before = off
-            if pts < p - 1e-6:
-                if p <= prev_pts + 1e-9:
-                    return off
-                target = before if big else o
-                ratio = max(0.0, min(1.0, (pts - prev_pts) / (p - prev_pts)))
-                return off + (target - off) * ratio
-            off = o
-            prev_pts = p
-        return off
+        pts_at, off_at, big_at, before_at = self._parsed()
+        if not pts_at:
+            return self.offset
+        # 与原逐项判断 pts < p - 1e-6 等价：pts >= p - 1e-6 即视为已过该跳变。
+        passed = bisect.bisect_right(pts_at, pts + 1e-6)
+        off = off_at[passed - 1] if passed else self.offset
+        if passed >= len(pts_at):
+            return off
+        p = pts_at[passed]
+        prev_pts = pts_at[passed - 1] if passed else 0.0
+        if p <= prev_pts + 1e-9:
+            return off
+        target = before_at[passed] if big_at[passed] else off_at[passed]
+        ratio = max(0.0, min(1.0, (pts - prev_pts) / (p - prev_pts)))
+        return off + (target - off) * ratio
 
     def osd_epoch_at(self, pts: float) -> float:
         return self.offset_at(pts) + pts
@@ -145,7 +175,14 @@ class ClockAnchor:
 
     def pts_near_epoch(self, epoch: float, guess: float, duration: float) -> float:
         """回拨让同一画面时间出现多次时，选最接近当前播放位置的一次。"""
-        cuts = [event["pts"] for event in self.jump_events() if 0 < event["pts"] < duration]
+        key = (id(self.jumps), len(self.jumps), self.offset)
+        cache = self.__dict__.get("_jump_events_cache")
+        if cache is None or cache[0] != key:
+            cache = (key, self._build_jump_events())
+            self.__dict__["_jump_events_cache"] = cache
+        events = cache[1]
+        cuts = [event["pts"] for event in events
+                if 0 < event["pts"] < duration]
         if not cuts:
             return self.pts_of_epoch(epoch)
         matches = []
@@ -174,6 +211,15 @@ class ClockAnchor:
 
         缓慢漂移（每 200 秒零点几秒）不返回：换算时已逐点修正，画到轨道上只是噪点。
         """
+        key = (id(self.jumps), len(self.jumps), self.offset)
+        cache = self.__dict__.get("_jump_events_cache")
+        if cache is None or cache[0] != key:
+            cache = (key, self._build_jump_events())
+            self.__dict__["_jump_events_cache"] = cache
+        # 返回副本，避免调用方改动事件字典后污染缓存。
+        return [dict(event) for event in cache[1]]
+
+    def _build_jump_events(self) -> list[dict]:
         events: list[dict] = []
         prev_off = self.offset
         for item in self.jumps:

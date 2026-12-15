@@ -126,6 +126,8 @@ class ScanReview:
         self._visual_settings_changed()
         self._reload_detail_settings()
         save_settings(s)
+        # 轨道标记按勾选项显示，设置一变就按新选项重画。
+        self._sync_tracks()
         if previous != self._visual_options and self._active_set_scan and not self._active_set_scan.fine_path:
             self._restart_scan_options = True
             self.log("info", "扫描设置已更新，当前套将按新设置复核，复用匹配的画面缓存")

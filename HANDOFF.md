@@ -1,5 +1,17 @@
 # HANDOFF — 哨兵分段抽帧
 
+## 2026-12-15 v2.2.2 进度显示和轨道整理提速
+
+- 进度显示：切套后回到后台正在处理的套时，`_switch_set` 接回状态的条件（文件夹和素材都一致）与显示判定 `_viewing_background_set`（仅素材一致）不一致，任务表读到空状态。现统一条件，并新增 `_sync_background_view_state()` 在读取、刷新前对齐界面状态和执行状态（`src/ui/main_window.py`）。
+- 轨道整理提速：`ClockAnchor.offset_at` 原先每次线性遍历全部跳变点（车22 主镜头 1185 个），`_sync_tracks` 换算 4784 次约 25 秒且在主线程执行。现改为预解析后二分查找，`jump_events` 和 `_display_from_local` 加缓存（`src/clock.py`、`src/ui/main_window.py`）。新旧算法 58,813 点对照一致。
+- 轨道标记按「异常扫描设置」勾选项显示，事件类型与检测项的对应表在 `src/visual_scan.py` 的 `CHECK_OF`。重复帧归「重复和冻结」，漂移和不同步归「多路同步和漂移」，花屏归「黑屏和花屏」。
+- 验证：全量单元测试 837 项中 836 项通过，失败项为 `test_multirange_workflow.test_four_cameras_keep_other_segments_when_one_is_retried`（未找到可复用的分段清单），未在改动前的版本上复核。进度显示和轨道筛选没有在界面上人工验证。
+- 排查经验：主线程卡顿时用 `D:\开发环境\pyspy\bin\py-spy.exe dump --pid <进程号>` 采样。全量测试不要和打包同时运行，同时运行会出现数百个相互干扰的错误。
+- 构建注意：在 Git Bash 环境打包会把 Git 自带的 `libcrypto-3-x64.dll`、`libssl-3-x64.dll` 带进目录版，需用系统 PATH 的 PowerShell 构建；`--distpath` 不清理旧目录，每次使用新的空构建目录。目录版不再包含 `api-ms-win-*`、`ucrtbase.dll`，PyInstaller 6.22.3 默认排除，属正常。
+- 本地运行数据在 exe 同级的 `dist\config`，不是项目根的 `config`。队列文件 `set_queue.json` 恢复时不会剔除已完成任务，重跑会增量跳过已有产物。
+
+发行构建目录为 build/release222/pkg。旧版备份在 build/release221e/previous。
+
 ## 2026-12-14 v2.2.1 分段优先调度和跳秒补抽
 
 - 分段启动、交接期间，手动扫描等待调度，恢复和重复点击不再直接插队。任务中心区分分段前精扫和普通扫描。

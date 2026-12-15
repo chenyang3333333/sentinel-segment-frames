@@ -22,7 +22,18 @@ LABELS = {"jump": "疑似跳帧", "repeat": "重复帧", "freeze": "疑似冻结
 COLORS = {"jump": "#ff555f", "repeat": "#ffa34f", "freeze": "#ff912b",
           "black": "#808998", "corrupt": "#a2a9af", "decode": "#a2a9af",
           "sync": "#4baaff", "drift": "#4baaff", "join": "#ff6262", "clock": "#ffd34e"}
+# 每种事件属于扫描设置里的哪个检测项，轨道显示按它筛选。
+CHECK_OF = {"clock": "clock", "drop": "drop", "dup": "drop", "sparse": "drop",
+            "decode": "drop",
+            "jump": "jump", "freeze": "freeze", "repeat": "freeze",
+            "black": "black", "corrupt": "black",
+            "sync": "sync", "drift": "sync", "join": "join"}
 DEFAULT_CHECKS = ("clock", "drop", "jump", "freeze", "black", "sync", "join")
+
+
+def check_of(kind) -> str:
+    """事件类型对应的检测项；未知类型按码流丢帧处理。"""
+    return CHECK_OF.get(str(kind or ""), "drop")
 
 
 @dataclass(frozen=True)

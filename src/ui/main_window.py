@@ -1553,8 +1553,12 @@ class MainWindow(ScanReview, QMainWindow):
         live_issues = self._task_issues.get(live_row)
         live_locations = self._task_output_locations.get(live_row)
         live_progress = self._task_progress_values.get(live_row) if live_row >= 0 else None
+        # 界面与后台执行共用同一份状态时，清空会抹掉正在跑的实时进度。
+        shared_background = (self._background_session is not None
+                             and self._task_progress_values is self._background_state.progress)
         if not reuse_set_state and (reconcile or not preserve_progress
-                                    or viewing_background_set or stale_results):
+                                    or (viewing_background_set and not shared_background)
+                                    or stale_results):
             self._task_progress_values.clear()
             self._task_results.clear()
             self._task_output_locations.clear()
@@ -2944,9 +2948,12 @@ class MainWindow(ScanReview, QMainWindow):
             self._background_set_marks = {"in": self.mark_in, "out": self.mark_out}
             self._background_set_context = self._session_context()
         self._visible_set_folder = folder
+        # 与 _viewing_background_set 保持同一判定：素材一致就算回到执行套，
+        # 否则界面会一直挂在「别的套在后台跑」的状态，进度永远不刷新。
         returning = (self._jobs_running_in_other_set is not None
-                     and os.path.normcase(folder) == os.path.normcase(self._last_batch)
-                     and set(files) == set(self._active_paths))
+                     and set(files) == set(self._active_paths)
+                     and (not self._last_batch
+                          or os.path.normcase(folder) == os.path.normcase(self._last_batch)))
         self._reserve_preview()
         self.clear_queue()
         self._jobs = []
@@ -7493,26 +7500,52 @@ class MainWindow(ScanReview, QMainWindow):
         return master_path, master_anchor, master_info
 
     def _display_from_local(self, path: str, seconds: float) -> float:
-        """本轨 PTS → 主镜头 PTS 轴；主镜头自身不经过任何反向换算。"""
+        """本轨 PTS → 主镜头 PTS 轴；主镜头自身不经过任何反向换算。
+
+        结果带缓存：同一套素材下轨道会反复整理（点击轨道、重排任务），
+        事件的换算点固定，缓存后重复整理不再逐条重算。
+        """
+
+        def signature(anchor) -> tuple:
+            # jumps 只整体赋值，但对象字段可能被原地修改，所以身份和内容一起比对。
+            if anchor is None:
+                return None
+            return (id(anchor), id(anchor.jumps), len(anchor.jumps),
+                    anchor.offset, bool(anchor.ok))
+
         master_path, master_anchor, master_info = self._timeline_master()
-        if (master_anchor is not None and getattr(master_anchor, "ok", False)
-                and self._timeline_base_epoch is not None):
-            if not master_path or os.path.normcase(path) == os.path.normcase(master_path):
-                value = float(seconds)
+        value = float(seconds)
+        if (master_anchor is None or not getattr(master_anchor, "ok", False)
+                or self._timeline_base_epoch is None):
+            return max(0.0, value)
+        is_master = (not master_path
+                     or os.path.normcase(path) == os.path.normcase(master_path))
+        anchor = None if is_master else self._anchor_for_path(path)
+        local_sig = signature(anchor)
+        duration = float(master_info.duration) if master_info is not None else None
+        head = (signature(master_anchor), self._timeline_base_epoch,
+                duration, self.cur_path)
+        memo = self.__dict__.get("_display_memo")
+        if memo is None or memo[0] != head:
+            memo = (head, {})
+            self.__dict__["_display_memo"] = memo
+        key = (path, value)
+        hit = memo[1].get(key)
+        if hit is not None and hit[0] == local_sig:
+            return hit[1]
+        if not is_master:
+            if anchor is None or not getattr(anchor, "ok", False):
+                pass
             else:
-                anchor = self._anchor_for_path(path)
-                if anchor is None or not getattr(anchor, "ok", False):
-                    value = float(seconds)
-                else:
-                    epoch = anchor.osd_epoch_at(seconds)
-                    near = getattr(master_anchor, "pts_near_epoch", None)
-                    value = float(near(epoch, seconds, master_info.duration)
-                                  if callable(near) and master_info is not None
-                                  else master_anchor.pts_of_epoch(epoch))
-            if master_info is not None:
-                value = min(max(0.0, value), float(master_info.duration or value))
-            return value
-        return max(0.0, float(seconds))
+                epoch = anchor.osd_epoch_at(value)
+                near = getattr(master_anchor, "pts_near_epoch", None)
+                value = float(near(epoch, value, master_info.duration)
+                              if callable(near) and master_info is not None
+                              else master_anchor.pts_of_epoch(epoch))
+        if master_info is not None:
+            value = min(max(0.0, value), float(master_info.duration or value))
+        memo[1][key] = (local_sig, value)
+        return value
 
     def _local_from_display(self, path: str, seconds: float) -> float:
         """主镜头 PTS 轴 → 本轨 PTS；主镜头停点直接使用轴位置。"""
@@ -7862,26 +7895,31 @@ class MainWindow(ScanReview, QMainWindow):
             paths, master_path=master)
         display_segs = self._display_segments(segs)
         tracks = []
+        # 轨道只显示「异常扫描设置」里勾选的检测项；勾选即显示，不论记录是哪次扫描留下的。
+        shown_checks = set(self._visual_options.checks)
         for p in paths:
             t = TimelineTrack(key=p, label=camera_tag(p), duration=axis_duration)
             data = self._track_data.setdefault(p, {})
-            t.jumps = [self._display_event(p, ev)
-                       for ev in (data.get("jumps") or [])
-                       if isinstance(ev, dict) and f"clock:{float(ev.get('pts', 0)):.4f}"
-                       not in data.get("scan_ignored", [])]
+            t.jumps = [] if "clock" not in shown_checks else [
+                self._display_event(p, ev)
+                for ev in (data.get("jumps") or [])
+                if isinstance(ev, dict) and f"clock:{float(ev.get('pts', 0)):.4f}"
+                not in data.get("scan_ignored", [])]
             t.defects = [self._display_event(p, ev, "span")
                          for ev in (data.get("defects") or [])
-                         if isinstance(ev, dict) and visual.event_key(ev) not in data.get("scan_ignored", [])]
+                         if isinstance(ev, dict) and visual.event_key(ev) not in data.get("scan_ignored", [])
+                         and visual.check_of(ev.get("kind", "drop")) in shown_checks]
             forward = {round(float(ev.get("pts", 0)), 4) for ev in t.jumps}
             for ev in visual.findings(data):
-                if ev["kind"] in visual.COLORS:
+                if (ev["kind"] in visual.COLORS
+                        and visual.check_of(ev["kind"]) in shown_checks):
                     shown = self._display_event(p, ev, "span")
                     if ev["kind"] != "clock" or round(shown["pts"], 4) not in forward:
                         t.defects.append(shown)
             if "join_gaps" not in data:
                 data["join_gaps"] = read_join_gaps(p)
             t.clock_errors = []
-            for ev in data.get("join_gaps") or []:
+            for ev in (data.get("join_gaps") or []) if "join" in shown_checks else []:
                 if not isinstance(ev, dict):
                     continue
                 item = dict(ev)
@@ -8330,6 +8368,7 @@ class MainWindow(ScanReview, QMainWindow):
     def _execution_state(self) -> _TaskState:
         """后台信号只写执行套，界面核对只写可见套。"""
         if self._background_session is not None:
+            self._sync_background_view_state()
             return self._background_state
         return self._visible_task_state()
 
@@ -8405,6 +8444,18 @@ class MainWindow(ScanReview, QMainWindow):
     def _viewing_background_set(self) -> bool:
         return (self._jobs_running_in_other_set is not None
                 and set(self.files) == set(self._active_paths))
+
+    def _sync_background_view_state(self) -> None:
+        """正在看后台执行的那套时，让界面状态和执行状态共用同一份。
+
+        后台执行期间信号只写后台状态；若界面仍持有另一份空状态，任务表会一直
+        显示 0%，任务结束后又因读不到结果退化成「待核对」。
+        """
+        if (self._background_session is None
+                or not self._viewing_background_set()
+                or self._task_progress_values is self._background_state.progress):
+            return
+        self._bind_visible_state(self._background_state)
 
     def _current_set_work(self, kind):
         return next((work for work in self._set_work
@@ -10505,6 +10556,7 @@ class MainWindow(ScanReview, QMainWindow):
         self.log("info", f"撤销一步：标记 {mark}，任务剩 {len(self._jobs)} 条")
 
     def _refresh_jobs(self) -> None:
+        self._sync_background_view_state()
         self._refresh_task_summary()
         self.tbl_jobs.blockSignals(True)          # 重填期间别触发选中联动
         self._job_buttons = []
@@ -10539,7 +10591,8 @@ class MainWindow(ScanReview, QMainWindow):
                         else:
                             item.setToolTip("点击定位到本任务的起点")
                     elif j == 5:
-                        attached = self._jobs_running_in_other_set is None
+                        attached = (self._jobs_running_in_other_set is None
+                                    or self._viewing_background_set())
                         item.setToolTip("点击查看各镜头的结果" if attached and self._task_issues.get(i)
                                         else "上次输出已完成，点击打开这条任务的成品目录"
                                         if attached and self._task_results.get(i) == "completed"
@@ -10602,13 +10655,16 @@ class MainWindow(ScanReview, QMainWindow):
     def _job_row_action(self, row: int) -> None:
         if not allow_run("job_row_action"):
             return
-        if self._jobs_running_in_other_set is None and row == self._running_job_row():
+        if (row == self._running_job_row()
+                and (self._jobs_running_in_other_set is None
+                     or self._viewing_background_set())):
             self.toggle_pause()
             return
         self.start_job_one(row)
 
     def _open_job_output(self, row: int) -> None:
-        if self._jobs_running_in_other_set is not None:
+        if (self._jobs_running_in_other_set is not None
+                and not self._viewing_background_set()):
             return
         for issue in self._task_issues.get(row, {}).values():
             path = pending_output_dir(issue.folder) if issue.pending and issue.folder else ""
@@ -11952,11 +12008,14 @@ class MainWindow(ScanReview, QMainWindow):
         return -1
 
     def _sync_job_buttons(self) -> None:
+        self._sync_background_view_state()
         self._sync_task_run_controls()
         running_row = self._running_job_row()
         protected = self._protected_job_rows()
         waiting = self._set_output_rows()
-        attached = self._jobs_running_in_other_set is None
+        # 正在看后台执行的那套时，按钮按执行套处理，否则无法暂停或查看进度。
+        attached = (self._jobs_running_in_other_set is None
+                    or self._viewing_background_set())
         for row, button in enumerate(self._job_buttons):
             result = self._task_results.get(row) if attached else None
             if row in waiting:
