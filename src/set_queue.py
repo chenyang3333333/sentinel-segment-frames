@@ -33,7 +33,7 @@ def save_queue(items) -> tuple[bool, str]:
             json.dump(data, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
         return True, ""
-    except OSError as exc:
+    except (OSError, TypeError, ValueError) as exc:
         try:
             if os.path.exists(tmp):
                 os.remove(tmp)
@@ -60,3 +60,28 @@ def clear_queue() -> None:
             os.remove(_path())
     except OSError:
         pass
+
+
+def load_merge_session() -> dict:
+    """合成页全部输入独立于待执行队列，任务出队后仍可恢复。"""
+    path = os.path.join(session_backup.config_dir(), "merge_session.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("tasks"), list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_merge_session(data: dict) -> tuple[bool, str]:
+    path = os.path.join(session_backup.config_dir(), "merge_session.json")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(path + ".tmp", path)
+        return True, ""
+    except (OSError, TypeError, ValueError) as exc:
+        return False, str(exc)

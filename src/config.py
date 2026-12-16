@@ -140,6 +140,7 @@ class Settings:
     task_sheet_pinned: bool = False       # 固定拍摄表路径后不能取消
     batch_name_history: dict[str, list[str]] = field(default_factory=dict)
     batch_name_hidden: dict[str, list[str]] = field(default_factory=dict)
+    last_manual_set: str = ""
     source_set_history: list[str] = field(default_factory=list)
     ui_split: str = ""                   # 四处分栏的尺寸 JSON：下次启动照原样恢复
 
@@ -270,13 +271,14 @@ def set_sampling_arg(s: Settings, value: float) -> None:
         s.sampling_value = float(value)
 
 
-def save_settings(s: Settings) -> None:
+def save_settings(s: Settings) -> bool:
     s.batch_name_history = clean_action_history(s.batch_name_history)
     try:
         with open(config_path(), "w", encoding="utf-8") as f:
             json.dump(dict(asdict(s), preview_quality=0), f, ensure_ascii=False, indent=2)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def params_fingerprint(s: Settings) -> str:

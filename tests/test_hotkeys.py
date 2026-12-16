@@ -339,7 +339,7 @@ class MiscTest(HotkeyBase):
         }
         w.ed_mark_in.setFocus()
         self.app.processEvents()
-        with mock.patch(
+        with mock.patch.object(w, "_output_root_for_current_set", return_value="测试套"), mock.patch(
                 "src.ui.main_window.save_session_snapshot",
                 return_value=(True, "")) as save:
             handled = self.press(
@@ -361,16 +361,6 @@ class MiscTest(HotkeyBase):
         self.assertTrue(record["clock_done"])
         self.assertTrue(record["defect_done"])
 
-    def test_manual_save_is_preserved_on_normal_close(self):
-        w = self.w
-        w._manual_snapshot_saved = True
-        with mock.patch(
-                "src.ui.main_window.save_session_snapshot",
-                return_value=(True, "")) as save:
-            w._save_session(clean=True)
-        self.assertIs(save.call_args.kwargs["clean"], True)
-        self.assertIs(save.call_args.kwargs["manual"], True)
-
     def test_exit_prompt_yes_saves_once(self):
         w = self.w
         w.files = [FAKE]
@@ -381,12 +371,12 @@ class MiscTest(HotkeyBase):
                 mock.patch(
                     "src.ui.main_window.QMessageBox.question",
                     return_value=QMessageBox.StandardButton.Yes) as ask, \
-                mock.patch.object(w, "_save_session") as save, \
+                mock.patch.object(w, "save_current_tasks") as save, \
                 mock.patch(
-                    "src.ui.main_window.discard_session_snapshot") as discard:
+                    "src.ui.main_window.save_session_snapshot") as discard:
             w._save_before_exit()
         ask.assert_called_once()
-        save.assert_called_once_with(clean=True, manual=True)
+        save.assert_called_once_with()
         discard.assert_not_called()
 
     def test_exit_prompt_no_does_not_save_tasks(self):
@@ -399,24 +389,24 @@ class MiscTest(HotkeyBase):
                 mock.patch(
                     "src.ui.main_window.QMessageBox.question",
                     return_value=QMessageBox.StandardButton.No), \
-                mock.patch.object(w, "_save_session") as save, \
+                mock.patch.object(w, "save_current_tasks") as save, \
                 mock.patch(
-                    "src.ui.main_window.discard_session_snapshot",
+                    "src.ui.main_window.save_session_snapshot",
                     return_value=(True, "")) as discard:
             w._save_before_exit()
         save.assert_not_called()
-        discard.assert_called_once()
-        self.assertFalse(w._manual_snapshot_saved)
+        discard.assert_not_called()
 
     def test_clean_manual_snapshot_is_restored(self):
         w = self.w
+        w.settings.last_manual_set = "已保存的套"
         data = {"version": 1, "clean": True, "manual": True,
                 "jobs": [], "marks": {"in": None, "out": None}, "files": []}
         with mock.patch(
                 "src.ui.main_window.load_session_snapshot",
                 return_value=data):
             w._restore_session()
-        self.assertTrue(w._manual_snapshot_saved)
+        self.assertEqual(w._visible_set_folder, w.settings.last_manual_set)
 
     def test_manual_snapshot_restores_queue_scan_and_marks(self):
         w = self.w
@@ -487,12 +477,13 @@ class MiscTest(HotkeyBase):
 
     def test_ctrl_s_reports_save_failure(self):
         w = self.w
+        w._jobs = [{"no": 1, "ranges": "00:00:00-00:00:10"}]
         with mock.patch(
                 "src.ui.main_window.save_session_snapshot",
                 return_value=(False, "disk full")):
             self.assertTrue(self.press(
                 Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier))
-        self.assertEqual(w.status_label.text(), "任务保存失败")
+        self.assertIn("任务保存失败", w.status_label.text())
         self.assertIn("disk full", w.log_view.toPlainText())
 
     def test_window_title_and_preview_controls_at_wide_size(self):

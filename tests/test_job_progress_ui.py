@@ -1730,8 +1730,8 @@ class JobProgressUiTest(unittest.TestCase):
         for folder in (a, b):
             for _ in range(2):
                 self.assertTrue(save_session_snapshot(w._jobs, {}, w.files, batch_dir=folder)[0])
-        w._save_session()
-        w._schedule_session_save()
+        save_session_snapshot(w._jobs, {}, w.files, context={"session_folder": b})
+        w._save_set_tasks(b, w._jobs)
         w._set_work.append(_SetScan(tuple(w.files), b, {}))
         w._scan_waiting = True
         self.assertEqual(w._forget_set_record(a, merge=False), "")
@@ -1747,9 +1747,9 @@ class JobProgressUiTest(unittest.TestCase):
         self.assertEqual(w._forget_set_record(b, merge=False), "")
         self.assertFalse(w._scan_waiting or w._set_work)
         self.assertFalse(w.files or w._jobs or w._history or w._visible_set_folder)
-        self.assertFalse(w._session_timer.isActive())
+        self.assertIsNone(w._read_set(batch_dir=b))
         self.assertIsNone(load_session_snapshot())
-        w._save_session()
+        w._save_before_exit()
         self.assertFalse(has_batch_snapshot(b))
         self.assertFalse(w.settings.source_set_history)
 

@@ -240,6 +240,78 @@ class ResultStateRestoreTest(unittest.TestCase):
         data = load_session_snapshot(batch_dir=batch) or {}
         self.assertEqual(data["task_states"][key]["result"], "pending")
 
+    def test_reselect_raw_folder_without_snapshot(self):
+        w = self.w
+        w.files = []
+        w._jobs = []
+        folder = os.path.join(self.tmp, "车29")
+        out = os.path.join(self.tmp, "输出")
+        os.makedirs(folder)
+        os.makedirs(out)
+        source = os.path.join(folder, "前_merged.mp4")
+        with open(source, "wb") as f:
+            f.write(b"fixture")
+        w.ed_out.setText(out)
+        with mock.patch.object(w, "_start_probe"), mock.patch.object(w, "_prefetch_siblings"):
+            w._switch_source_set(folder, out)
+        self.assertEqual(w.files, [source])
+        self.assertEqual(w._visible_set_folder, os.path.join(out, "车29"))
+        batch = w._visible_set_folder
+        self.assertIsNone(load_session_snapshot(batch_dir=batch))
+        w._jobs = [{"no": 1, "ranges": "00:00:01-00:00:02", "count": 1}]
+        self.assertTrue(w.save_current_tasks())
+        saved = load_session_snapshot(batch_dir=batch)
+        self.assertTrue(saved["manual"])
+        w._jobs[0]["no"] = 2
+        w._save_set_tasks(batch, w._jobs)
+        w._update_saved_task_states(batch, w.files, w._jobs, "failed")
+        self.assertEqual(load_session_snapshot(batch_dir=batch), saved)
+        self.assertEqual(w._read_set(batch_dir=batch)["jobs"][0]["no"], 2)
+        self.assertTrue(w.save_current_tasks())
+        self.assertEqual(load_session_snapshot(batch_dir=batch)["jobs"][0]["no"], 2)
+        self.assertIsNone(load_session_snapshot())
+        self.assertEqual(w._forget_set_record(batch, merge=False), "")
+        self.assertIsNone(w._read_set(batch_dir=batch))
+        self.assertIsNone(load_session_snapshot(batch_dir=batch))
+        self.assertIsNone(load_session_snapshot(batch_dir=out))
+
+    def test_delete_reselect_enqueue_and_switch(self):
+        w = self.w
+        w.files, w._jobs = [], []
+        out = os.path.join(self.tmp, "输出")
+        os.makedirs(out)
+        w.ed_out.setText(out)
+        folders = [os.path.join(self.tmp, name) for name in ("车29", "车30")]
+        for folder in folders:
+            os.makedirs(folder)
+            with open(os.path.join(folder, "前_merged.mp4"), "wb") as f:
+                f.write(b"fixture")
+        with mock.patch.object(w, "_start_probe"), mock.patch.object(w, "_prefetch_siblings"), \
+                mock.patch.object(w, "_continue_work_queue"), \
+                mock.patch("src.ui.main_window.save_set_queue", return_value=(True, "")), \
+                mock.patch("src.ui.main_window.QMessageBox.critical") as error:
+            w._switch_source_set(folders[0], out)
+            batch = os.path.join(out, "车29")
+            w._jobs = [{"no": 24, "ranges": "00:00:01-00:00:02", "count": 1}]
+            self.assertTrue(w.save_current_tasks())
+            w._enqueue_set_output([0], batch=True)
+            self.assertEqual(w._set_output_rows(), {0})
+            self.assertEqual(w._forget_set_record(batch, merge=False), "")
+            self.assertFalse(w._set_work)
+            w._switch_source_set(folders[0], out)
+            self.assertFalse(w._jobs)
+            w._jobs = [{"no": 65, "ranges": "00:00:03-00:00:04", "count": 1}]
+            w._enqueue_set_output([0], batch=True)
+            w._switch_source_set(folders[1], out)
+            w._switch_source_set(batch, out)
+            error.assert_not_called()
+            self.assertEqual([j["no"] for j in w._jobs], [65])
+            self.assertEqual(w._task_progress_text(0), "排队")
+            self.assertEqual(len(w._set_work), 1)
+            self.assertEqual(w._set_work[0].folder, batch)
+            self.assertIsNone(load_session_snapshot(batch_dir=batch))
+            self.assertIsNone(load_session_snapshot(batch_dir=out))
+
     def test_switch_twice_while_same_row_is_running(self):
         from src.paths import source_set_dir
         w = self.w
@@ -278,6 +350,11 @@ class ResultStateRestoreTest(unittest.TestCase):
             with mock.patch.object(w, "_start_probe"), mock.patch.object(w, "_prefetch_siblings"), \
                     mock.patch.object(w, "_read_saved_job_result", side_effect=saved), \
                     mock.patch("src.ui.main_window.QMessageBox.critical") as error:
+                # 旧版重新选素材时可能在输出根目录留下同套快照。
+                old = [*w._jobs[:-1], dict(w._jobs[-1], no=65)]
+                self.assertTrue(save_session_snapshot(old, {}, w.files, batch_dir=out)[0])
+                w.settings.source_set_history = [out, roots[0], roots[1]]
+                self.assertEqual([p for p, _ in w._source_set_choices(out)], roots)
                 for pct in (60, 85):
                     w._switch_source_set(roots[1], out)
                     error.assert_not_called()
@@ -285,10 +362,12 @@ class ResultStateRestoreTest(unittest.TestCase):
                     w._set_task_progress(0, pct)
                     self.assertEqual(w._task_progress_values, {0: 100, 1: 100, 2: 100})
                     self.assertEqual(w._task_progress_text(2), "失败")
-                    w._switch_source_set(roots[0], out)
+                    w._switch_source_set(out if pct == 85 else roots[0], out)
                     error.assert_not_called()
                     self.assertEqual(w.files, [paths[0]])
                     self.assertEqual(w._task_progress_text(0), "100%")
+                    self.assertEqual(w._visible_set_folder, roots[0])
+                    self.assertIsNone(w._background_session)
                     self.assertEqual(w._task_progress_text(2), f"{pct}%")
                 w._switch_source_set(roots[1], out)
                 w._on_task_finished(0, "completed")

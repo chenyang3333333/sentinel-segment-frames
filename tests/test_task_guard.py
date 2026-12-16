@@ -55,6 +55,150 @@ class TaskGuardTest(unittest.TestCase):
         self.load_patch.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_background_scan_without_tasks_survives_restart_and_delete(self):
+        from src.session_backup import delete_session_snapshot, has_batch_snapshot
+        w = self.w
+        path = str(Path(self.tmp, "前.mp4"))
+        Path(path).touch()
+        folder = str(Path(self.tmp, "输出", "甲"))
+        scan = _SetScan((path,), folder, {})
+        w._active_set_scan = scan
+        w._set_scan_updates[path] = {"clock_done": True, "defect_done": True, "freezes": [{"pts": 5}]}
+        w._save_completed_scan(scan)
+        w._active_set_scan = None
+        w._set_drafts.clear()
+        self.assertTrue(has_batch_snapshot(folder))
+        self.assertIsNone(load_session_snapshot(batch_dir=folder))
+        data = w._read_set(batch_dir=folder)
+        self.assertEqual(data["jobs"], [])
+        self.assertEqual(w._restore_scan_records(data, [path]), 1)
+        self.assertEqual(w._track_data[path]["freezes"], [{"pts": 5}])
+        self.assertTrue(delete_session_snapshot(batch_dir=folder)[0])
+        self.assertIsNone(w._read_set(batch_dir=folder))
+
+    def test_exit_yes_saves_scan_only_sets_and_blocks_on_failure(self):
+        w = self.w
+        folders = [str(Path(self.tmp, name)) for name in ("甲", "乙")]
+        for folder in folders:
+            path = str(Path(folder, "前.mp4"))
+            w._stage_set([], {}, [path], batch_dir=folder,
+                         context={"scan_records": {path: {"clock_done": True}}})
+        with (mock.patch.dict(os.environ, {"QT_QPA_PLATFORM": "windows"}),
+              mock.patch.object(w, "isVisible", return_value=True),
+              mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+              mock.patch.object(QMessageBox, "warning") as warn):
+            with mock.patch("src.ui.main_window.save_session_snapshot",
+                            side_effect=[(False, "只读"), (True, "")]) as save:
+                self.assertFalse(w._save_before_exit())
+                self.assertEqual(save.call_count, 2)
+                warn.assert_called_once()
+            self.assertTrue(w._save_before_exit())
+        for folder in folders:
+            self.assertTrue(load_session_snapshot(batch_dir=folder)["scan_records"])
+
+    def test_global_save_and_queue_first_restore(self):
+        from src.set_queue import load_merge_session
+        w = self.w
+        out = str(Path(self.tmp, "输出"))
+        w.ed_out.setText(out)
+        roots, files = [], []
+        for name in ("甲", "乙"):
+            path = Path(self.tmp, name, "前_merged.mp4")
+            path.parent.mkdir()
+            path.touch()
+            files.append([str(path)])
+            roots.append(source_set_dir(out, files[-1], create=True))
+        w.files = files[0]
+        w._visible_set_folder = roots[0]
+        w._jobs = [{"no": 65, "name": "重选", "ranges": "00:00:04-00:00:06"}]
+        other = [{"no": 7, "name": "另一套", "ranges": "00:00:01-00:00:03"}]
+        w._stage_set(other, {}, files[1], batch_dir=roots[1])
+        w._active_set_scan = _SetScan(tuple(files[1]), roots[1], {})
+        w._rescan_queue = [(files[1][0], "clock")]
+        w._set_scan_updates[files[1][0]] = {"clock_done": True, "duration": 23}
+        w._merge_tasks = [{"source_root": self.tmp, "folder": str(Path(self.tmp, "甲")),
+                           "status": "待处理", "progress": "0%", "output": ""}]
+        w._merge_queue = [w._merge_tasks[0]["folder"]]
+        w._pending_job_rows.append(0)
+        self.assertTrue(w.save_current_tasks())
+        self.assertEqual(len(load_merge_session()["tasks"]), 1)
+        self.assertEqual(load_session_snapshot(batch_dir=roots[0])["jobs"][0]["no"], 65)
+        second = load_session_snapshot(batch_dir=roots[1])
+        self.assertEqual(second["jobs"], other)
+        self.assertEqual(second["scan_records"][files[1][0]]["duration"], 23)
+        items = load_set_queue()
+        self.assertEqual([i["type"] for i in items], ["scan", "output", "merge"])
+        self.assertEqual(items[0]["remaining"], [[files[1][0], "clock"]])
+        w._pending_job_rows.clear()
+        w._active_set_scan = None
+        w._rescan_queue.clear()
+        w._merge_queue.clear()
+        w._merge_tasks.clear()
+        w._restore_merge_session()
+        self.assertEqual(len(w._merge_tasks), 1)
+        w._set_drafts.clear()
+        w._jobs = [dict(w._jobs[0], no=24)]
+        save_session_snapshot(w._jobs, {}, files[0], batch_dir=roots[0])
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                mock.patch.object(w, "_continue_work_queue"):
+            w._restore_set_queue()
+        self.assertEqual([j["no"] for j in w._jobs], [65])
+        self.assertEqual(w._set_output_rows(), {0})
+        self.assertEqual(w._task_progress_text(0), "排队")
+        w._set_work = type(w._set_work)(v for v in w._set_work if isinstance(v, _SetOutput))
+        w._jobs = [dict(w._jobs[0])]
+        with mock.patch.object(w, "_continue_work_queue"):
+            self.assertTrue(w._start_next_set_work())
+        self.assertEqual(list(w._pending_job_rows), [0])
+
+    def test_switch_dialog_tables_and_filter(self):
+        from PyQt6.QtWidgets import QDialog, QTreeWidget, QLineEdit
+        w = self.w
+        out = str(Path(self.tmp, "输出"))
+        path = Path(self.tmp, "车10", "前_merged.mp4")
+        path.parent.mkdir()
+        path.touch()
+        folder = source_set_dir(out, [str(path)], create=True)
+        w.files = [str(path)]
+        w._jobs = [{"no": i, "ranges": "00:00:01-00:00:02"} for i in (1, 2, 3)]
+        w._task_results = {0: "completed", 1: "pending"}
+        w._stage_set(w._jobs, {}, w.files, batch_dir=folder)
+        w._merge_tasks = [{"source_root": str(path.parent), "folder": str(path.parent / "前"),
+                           "status": "完成", "progress": "100%"}]
+        rows = []
+        def inspect(dialog):
+            dialog.show()
+            table = dialog.findChild(QTreeWidget)
+            query = dialog.findChild(QLineEdit)
+            item = table.topLevelItem(0)
+            rows.append([item.text(i) for i in range(8)])
+            query.setText("不存在")
+            self.assertTrue(item.isHidden())
+            query.setText("车10")
+            self.assertFalse(item.isHidden())
+            dialog.hide()
+            return QDialog.DialogCode.Accepted
+        with mock.patch.object(QDialog, "exec", new=inspect), \
+                mock.patch.object(w, "_merge_set_candidates", return_value=[(str(path.parent), 4)]):
+            self.assertEqual(w._pick_source_set_folder(out), folder)
+            self.assertEqual(w._pick_merge_set_folder(self.tmp), str(path.parent))
+        self.assertEqual(rows[0][1:5], ["3", "1", "1", "1"])
+        self.assertEqual(rows[1][1:5], ["4", "1", "0", "3"])
+        self.assertTrue(all("未保存" in row[7] for row in rows))
+
+    def test_decline_retry_never_queues_or_deletes(self):
+        w = self.w
+        w._jobs = [{"no": 23, "name": "靠近", "ranges": "00:00:01-00:00:03"}]
+        w._task_results = {0: "pending"}
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as ask, \
+                mock.patch.object(w, "_trash_job_outputs") as trash, mock.patch.object(w, "_start_task") as start:
+            w.start_job_one(0)
+            self.assertIn("任务 23", ask.call_args.args[2])
+            self.assertFalse(w._pending_job_rows)
+            self.assertFalse(w._set_work)
+            trash.assert_not_called()
+            start.assert_not_called()
+
     def test_segment_does_not_start_while_merge_is_running(self):
         self.w._join_task = object()
         self.w.files = [os.path.join(self.tmp, "前.mp4")]
@@ -79,6 +223,7 @@ class TaskGuardTest(unittest.TestCase):
         trash.assert_called_once_with(str(output))
         self.assertEqual(len(w._jobs), 1)
 
+    @mock.patch.object(QMessageBox, "question", new=mock.Mock(return_value=QMessageBox.StandardButton.Yes))
     def test_retry_cleans_only_its_outputs_before_starting(self):
         w = self.w
         base = Path(self.tmp)
@@ -136,6 +281,7 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual(len(w._jobs), 2)
         self.assertTrue(all(path.exists() for path in outputs[1]))
 
+    @mock.patch.object(QMessageBox, "question", new=mock.Mock(return_value=QMessageBox.StandardButton.Yes))
     def test_retry_waits_until_background_job_finishes(self):
         w = self.w
         w._jobs = [{"no": 1}, {"no": 2}]
@@ -549,7 +695,7 @@ class TaskGuardTest(unittest.TestCase):
         warn.assert_not_called()
         self.assertEqual(self.w.files, [new])
         self.assertEqual(self.w._jobs[0]["master"], new)
-        self.assertEqual(load_session_snapshot(batch_dir=batch)["files"], [new])
+        self.assertEqual(self.w._read_set(batch_dir=batch)["files"], [new])
 
     def test_switch_skips_saving_current_set_after_its_files_are_deleted(self):
         """当前套文件被删除后，不应因保存失效路径而阻止切换到其他套。"""
@@ -598,7 +744,7 @@ class TaskGuardTest(unittest.TestCase):
             os.path.join(self.tmp, "已删除.mp4"): {"clock_done": True},
         }
         self.w._save_completed_scan(SimpleNamespace(folder=batch, files=(a, "gone.mp4")))
-        data = load_session_snapshot(batch_dir=batch)
+        data = self.w._read_set(batch_dir=batch)
         self.assertIn(a, data["scan_records"])
         self.assertNotIn(os.path.join(self.tmp, "已删除.mp4"), data["scan_records"])
         self.assertEqual(data["scan_records"][a]["jumps"][0]["delta"], 2.0)
@@ -613,7 +759,8 @@ class TaskGuardTest(unittest.TestCase):
                 mock.patch.object(self.w, "_refresh_source_set_header"):
             self.assertTrue(self.w._save_set_tasks(
                 os.path.join(self.tmp, "101"), [{"no": 1}], [background]))
-        self.assertEqual(save.call_args.args[2], [background])
+        save.assert_not_called()
+        self.assertEqual(self.w._read_set(batch_dir=os.path.join(self.tmp, "101"))["files"], [background])
 
     def test_priority_drains_then_falls_back_to_other_work(self):
         w = self.w
@@ -863,7 +1010,7 @@ class TaskGuardTest(unittest.TestCase):
         self.assertEqual(w._last_batch, roots[0])
         self.assertIn("后台处理中：041", w.lbl_source_set.text())
         self.assertTrue(w._track_data[str(right)]["clock_done"])
-        self.assertEqual(load_session_snapshot(batch_dir=roots[0])["jobs"][0]["name"], "旧套正在处理")
+        self.assertEqual(w._read_set(batch_dir=roots[0])["jobs"][0]["name"], "旧套正在处理")
         w._set_task_progress(0, 60)
         self.assertEqual(w.tbl_jobs.item(0, 5).text(), "未开始")
         self.assertIn("旧套正在处理", w.progress.toolTip())

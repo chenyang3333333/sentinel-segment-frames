@@ -255,7 +255,6 @@ class ScanReview:
             ignored = set(data.get("scan_ignored") or [])
             ignored.symmetric_difference_update({vs.event_key(ev)})
             data["scan_ignored"] = sorted(ignored)
-            self._schedule_session_save()
             self._sync_tracks()
             self._refresh_jobs()
             self._refresh_review_count()

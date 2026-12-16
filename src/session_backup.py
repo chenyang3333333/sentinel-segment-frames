@@ -1,17 +1,4 @@
-"""任务快照：程序意外崩溃后恢复任务列表、首尾标记与文件队列。
-
-保存什么：任务列表（编号/名称/时间段/主镜头/标签/段数）、未排任务的首尾标记、
-输入队列文件路径。存 config_dir() 下 tasks_snapshot.json。
-
-什么时候存：任务或标记一变就防抖落盘（主窗口控制节奏）、任务开跑前立刻存、
-退出前立刻存。崩溃丢的最多是最近 1 秒内的编辑。
-
-怎么存：先写 .tmp 再 os.replace 原子替换（进程中途被杀也不会留下半个文件）；
-替换前把上一份好快照复制成 .bak。读取时主文件坏了自动退到 .bak，两边都坏
-返回 None（启动时走设置里的旧恢复路径，不至于什么都丢）。
-
-所有 IO 都吞异常并返回 (成功?, 消息)：快照只是保险，绝不能因为它把程序弄崩。
-"""
+"""手动保存任务和输入队列。每套使用自己的记录目录，主文件损坏时读取同套备份。"""
 from __future__ import annotations
 
 import json
@@ -193,10 +180,56 @@ def load_session_snapshot(*, batch_dir: str = "") -> dict | None:
     return None
 
 
+def _scan_path(folder: str) -> str:
+    return os.path.join(folder, "_记录", "扫描记录.json")
+
+
+def save_scan_records(folder: str, data: dict) -> None:
+    """只写扫描结果，避免自动提交未保存的任务和标记。"""
+    if not folder or not data.get("scan_records"):
+        return
+    path = _scan_path(folder)
+    payload = {k: data[k] for k in ("files", "scan_records", "clock_errors") if k in data}
+    payload["version"] = _VERSION
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as stream:
+        json.dump(_encode_snapshot_paths(payload, path), stream, ensure_ascii=False)
+    os.replace(path + ".tmp", path)
+
+
+def with_scan_records(folder: str, snapshot: dict | None) -> dict | None:
+    """手动快照含完整扫描状态，仅叠加之后完成的同套扫描。"""
+    if not folder:
+        return snapshot
+    path = _scan_path(folder)
+    try:
+        task = _path(batch_dir=folder)
+        if snapshot and os.path.isfile(task) and os.stat(task).st_mtime_ns > os.stat(path).st_mtime_ns:
+            return snapshot
+        with open(path, encoding="utf-8") as stream:
+            raw = json.load(stream)
+        if not isinstance(raw, dict) or raw.get("version") != _VERSION:
+            return snapshot
+        scan = resolve_snapshot_paths(raw, path)
+        files = scan.get("files")
+        if not isinstance(files, list) or not files or not all(isinstance(p, str) for p in files):
+            return snapshot
+        result = dict(snapshot or {"files": files, "jobs": [], "marks": {"in": None, "out": None}})
+        for key in ("scan_records", "clock_errors"):
+            if isinstance(scan.get(key), dict):
+                result[key] = {**(result.get(key) or {}), **{
+                    p: v for p, v in scan[key].items() if p in result["files"] and p in files
+                    and isinstance(v, dict if key == "scan_records" else list)}}
+        return result if result.get("scan_records") else snapshot
+    except (OSError, ValueError, KeyError, TypeError):
+        return snapshot
+
+
 def has_batch_snapshot(batch_dir: str) -> bool:
     """用于界面提示。点击恢复时仍由读取逻辑验证快照。"""
     return bool(batch_dir) and (
-        os.path.isfile(_path(batch_dir=batch_dir))
+        os.path.isfile(_scan_path(batch_dir))
+        or os.path.isfile(_path(batch_dir=batch_dir))
         or os.path.isfile(_path(bak=True, batch_dir=batch_dir)))
 
 
@@ -253,8 +286,10 @@ def forget_session_copies(folder: str, files: list[str]) -> str:
 def delete_session_snapshot(*, batch_dir: str = "") -> tuple[bool, str]:
     """删除某个套（或当前会话）的任务快照记录，保留素材和输出。"""
     removed = False
-    for bak in (False, True):
-        path = _path(bak, batch_dir=batch_dir)
+    paths = [_path(bak, batch_dir=batch_dir) for bak in (False, True)]
+    if batch_dir:
+        paths.append(_scan_path(batch_dir))
+    for path in paths:
         try:
             if os.path.isfile(path):
                 os.remove(path)

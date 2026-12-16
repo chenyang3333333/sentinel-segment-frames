@@ -429,9 +429,9 @@ def scan_video(path, duration, fps, options, progress, cancel, paused, force=Fal
 
 def saved_findings(root, files):
     """只把文件签名一致的本套结果用于输出控制。"""
-    from .session_backup import load_session_snapshot
+    from .session_backup import load_session_snapshot, with_scan_records
     from .clock import ClockAnchor
-    records = (load_session_snapshot(batch_dir=root) or {}).get("scan_records", {})
+    records = (with_scan_records(root, load_session_snapshot(batch_dir=root)) or {}).get("scan_records", {})
     out = {}
     for path in files:
         data = records.get(path) or {}

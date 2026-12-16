@@ -182,7 +182,7 @@ class RescanScheduleTest(unittest.TestCase):
             w._on_rescan_clock(first[1], anchor)
             w._continue_work_queue()
             self.assertEqual(w._rescan_inflight, {second[1]: "defects"})
-            record = load_session_snapshot(batch_dir=first[0])["scan_records"][first[1]]
+            record = w._read_set(batch_dir=first[0])["scan_records"][first[1]]
             self.assertEqual([event["pts"] for event in record["jumps"]], [12.0])
             self.assertEqual(record["defects"][0]["missing"], 3)
             self.assertEqual(w.files, [visible[1]])
@@ -192,7 +192,7 @@ class RescanScheduleTest(unittest.TestCase):
             w._on_rescan_clock(second[1], anchor)
             w._switch_source_set(first[0], output)
             self.assertEqual(w._track_data[first[1]]["jumps"][0]["pts"], 12.0)
-            self.assertTrue(load_session_snapshot(batch_dir=second[0])["scan_records"][second[1]]["defect_failed"])
+            self.assertTrue(w._read_set(batch_dir=second[0])["scan_records"][second[1]]["defect_failed"])
 
     def test_单条采样进度按全队列折算(self):
         paths = _paths(4)

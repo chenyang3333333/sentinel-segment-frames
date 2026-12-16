@@ -63,6 +63,8 @@ class MergeAutoScanTest(unittest.TestCase):
         self.assertEqual(os.path.basename(scan.folder), "114")
         self.assertEqual(set(scan.files), {
             os.path.abspath(task["output"]) for task in self.tasks})
+        self.assertIsNone(load_session_snapshot(batch_dir=scan.folder))
+        self.assertTrue(self.w.save_current_tasks())
         snapshot = load_session_snapshot(batch_dir=scan.folder)
         self.assertEqual(set(snapshot["files"]), set(scan.files))
         self.w._maybe_queue_auto_scan(self.tasks[-1])
