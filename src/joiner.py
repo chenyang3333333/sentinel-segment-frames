@@ -684,6 +684,9 @@ def run_join(paths: list[str], out_path: str,
                 tag=os.path.basename(out_path),
                 kind="encode" if candidate == "cpu" else "gpu",
             )
+            if rc == -2 or (cancel is not None and cancel.is_set()):
+                rc = -2
+                break
             if (rc == 0 and os.path.isfile(part)
                     and os.path.getsize(part) > 0):
                 clear_encoder_failure(candidate)
@@ -716,6 +719,8 @@ def run_join(paths: list[str], out_path: str,
                 os.remove(part)
         except OSError:
             pass
+        if rc == -2 or (cancel is not None and cancel.is_set()):
+            raise RuntimeError("已取消合并")
         raise RuntimeError(f"拼接失败（退出码 {rc}）：{tail}")
     report = ""
     try:

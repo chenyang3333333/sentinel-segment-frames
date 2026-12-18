@@ -1403,6 +1403,52 @@ class JobProgressUiTest(unittest.TestCase):
             loaded = load_settings()
         self.assertEqual(loaded.merge_project_fps, 0.0)
 
+    def test_switch_and_queue_while_merge_probes_fps(self):
+        from threading import Event
+        w = self.w
+        w.ed_merge_root.setText(self.tmp)
+        w.cmb_merge_mode.setCurrentIndex(0)
+        self.app.processEvents()
+        w.settings.merge_project_fps = 0
+        w._task_progress_active = False
+        w.sp_gpu.setValue(4)
+        roots = [Path(self.tmp, "素材", name) for name in ("甲", "乙")]
+        for root in roots:
+            folder = root / "前"
+            folder.mkdir(parents=True)
+            (folder / "clip.mp4").touch()
+            w._merge_tasks.append(dict(folder=str(folder), source_root=str(root),
+                                       status="待处理", progress="0%"))
+        w._show_merge_set(str(roots[0]))
+        release = Event()
+        def probe(path):
+            release.wait(5)
+            return SimpleNamespace(fps_float=25)
+        with (mock.patch("src.ui.main_window.probe_media", side_effect=probe),
+              mock.patch.object(w, "_pick_merge_set_folder", return_value=str(roots[1])),
+              mock.patch.object(w, "_refresh_performance_mode")):
+            try:
+                w.start_merge_all()
+                from src.proc_guard import GATE
+                self.assertEqual(GATE.gpu_sessions, 4)
+                self.assertIsNotNone(w._merge_probe_pool)
+                w.switch_merge_set()
+                self.assertTrue(w.btn_join.isEnabled())
+                w.btn_join.click()
+                self.app.processEvents()
+                self.assertEqual(w._merge_queue, [str(roots[0] / "前")])
+                self.assertEqual([work.folder for work in w._set_work], [str(roots[1])])
+                self.assertFalse(w.btn_join.isEnabled())
+            finally:
+                release.set()
+            with mock.patch.object(w, "_run_next_merge") as resume:
+                deadline = time.monotonic() + 3
+                while w._merge_probe_pool and time.monotonic() < deadline:
+                    QTest.qWait(20)
+                resume.assert_called_once()
+            self.assertEqual(w._merge_tasks[0]["project_fps"], 25)
+            self.assertNotIn("project_fps", w._merge_tasks[1])
+
     def test_merge_project_fps_uses_direction_majority_and_higher_tie(self):
         w = self.w
         base = Path(self.tmp, "123")

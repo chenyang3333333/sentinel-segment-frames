@@ -486,7 +486,7 @@ class JobWorker(QThread):
         self._pause.set()
         self.log_signal.emit("info", f"已继续：恢复 {count} 个进程")
 
-    def cancel(self) -> None:
+    def cancel(self, *, force_cleanup: bool = True) -> None:
         self._cancel.set()
         for ahead in (self.ahead_in, self.ahead_out):
             if ahead:
@@ -494,7 +494,9 @@ class JobWorker(QThread):
         self._pause.set()
         resume_all(output_only=True)
         self.log_signal.emit("warn", "正在停止，等待当前 ffmpeg 退出…")
-        threading.Thread(target=self._force_stop, daemon=True).start()
+        # 切套后不能再全局强杀，否则可能误停下一套刚启动的进程。
+        if force_cleanup:
+            threading.Thread(target=self._force_stop, daemon=True).start()
 
     def _force_stop(self, grace: float = 6.0) -> None:
         """先给 6 秒体面退出，还不走就强杀 —— 免得「停止」按下去半天没反应，

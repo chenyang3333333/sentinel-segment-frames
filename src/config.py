@@ -141,6 +141,7 @@ class Settings:
     batch_name_history: dict[str, list[str]] = field(default_factory=dict)
     batch_name_hidden: dict[str, list[str]] = field(default_factory=dict)
     last_manual_set: str = ""
+    hidden_merge_sets: list[str] = field(default_factory=list)
     source_set_history: list[str] = field(default_factory=list)
     ui_split: str = ""                   # 四处分栏的尺寸 JSON：下次启动照原样恢复
 

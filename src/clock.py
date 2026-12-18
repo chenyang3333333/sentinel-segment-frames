@@ -732,6 +732,9 @@ def _run_frame_pipe_progress(cmd: list[str], timeout: float, duration: float,
                     if seconds is not None and on_progress is not None:
                         try:
                             on_progress(max(0.0, min(0.99, seconds / duration)))
+                        except InterruptedError:
+                            cp.kill()
+                            return
                         except Exception:  # noqa: BLE001
                             pass
 
@@ -1201,6 +1204,8 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
         if on_sample is not None and not refined:
             try:
                 on_sample(i, n)
+            except InterruptedError:
+                raise
             except Exception:  # noqa: BLE001
                 on_sample = None
         got = saved if saved is not None else read_at(t, precise=refined and i == 0)
@@ -1305,6 +1310,8 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
         if on_progress is not None:
             try:
                 on_progress(text)
+            except InterruptedError:
+                raise
             except Exception:  # noqa: BLE001
                 pass
 

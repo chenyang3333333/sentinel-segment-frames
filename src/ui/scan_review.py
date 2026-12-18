@@ -28,8 +28,12 @@ class ScanReview:
         self.btn_review = QPushButton("异常列表")
         self.btn_scan_pause = QPushButton("暂停扫描")
         self.btn_scan_pause.setEnabled(False)
+        self.btn_scan_stop = QPushButton("停止本套")
+        self.btn_scan_stop.setEnabled(False)
+        self.btn_scan_stop.setToolTip("停止正在扫描的一套，继续下一套扫描")
         buttons = ((self.btn_visual, self._edit_visual),
                    (self.btn_scan_pause, self._toggle_scan_pause),
+                   (self.btn_scan_stop, self.stop_scan_set),
                    (self.btn_review, self._review_events))
         for col, (btn, slot) in enumerate(buttons, 1):
             btn.clicked.connect(slot)

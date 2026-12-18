@@ -597,6 +597,8 @@ class _JoinTask(QRunnable):
             total = [0.0]
 
             def _phase(text: str) -> None:
+                if self.cancel_event.is_set():
+                    raise InterruptedError("已取消合并")
                 m = re.search(r"预计\s*([\d.]+)s", text or "")
                 if m:
                     total[0] = max(0.1, float(m.group(1)))
@@ -705,6 +707,9 @@ class _ClockTask(QRunnable):
 
 
     def _progress(self, text):
+        cancel = getattr(self, "cancel_event", None)
+        if cancel and cancel.is_set():
+            raise InterruptedError("已停止扫描")
         pause = getattr(self, "pause_event", None)
         while pause and pause.is_set():
             if self.cancel_event.wait(.15):
@@ -904,6 +909,8 @@ class MainWindow(ScanReview, QMainWindow):
         self.settings: Settings = load_settings()
         self._scan_pause = threading.Event()
         self._visual_cancel = threading.Event()
+        self._scan_stopping = False
+        self._merge_stopping_keys: set[str] = set()
         self._visual_options = visual.Options()
         self._active_phase = "idle"
         self._phase_progress_at = {"segment": 0.0, "scan": 0.0, "merge": 0.0}
@@ -1085,6 +1092,8 @@ class MainWindow(ScanReview, QMainWindow):
         self._merge_results: list[dict] = []
         self._merge_auto_scanned: set[str] = set()
         self._visible_set_folder = ""
+        self._merge_probe_pool = None
+        self._merge_probe_progress = {}
         self._merge_preflight_cache: dict[
             str, tuple[tuple, float, dict[str, MediaInfo]]] = {}
         self._auto_detect_done = False
@@ -1814,8 +1823,12 @@ class MainWindow(ScanReview, QMainWindow):
             self.log("warn", self.status_label.text())
             return False
         scans = sum(isinstance(item, _SetScan) for item in work)
+        merge_counts = Counter(self._merge_task_root(t) for t in self._merge_tasks)
         self.status_label.setText(
-            f"已保存 {total} 条任务 · 分段 {len(drafts)} 套 · 合成 {len(self._merge_tasks)} 路 · 扫描排队及运行 {scans} 套")
+            f"已保存 {total} 条任务 · 分段 {len(drafts)} 套 · 合成记录 {len(self._merge_tasks)} 路"
+            f"（运行 {len(self._merge_active)} 路） · 扫描排队及运行 {scans} 套")
+        for root, count in merge_counts.items():
+            self.log("info", f"合成记录 {count} 路 · {root}")
         self.log("ok", self.status_label.text())
         return True
 
@@ -2453,6 +2466,12 @@ class MainWindow(ScanReview, QMainWindow):
         key = self._merge_set_key(folder)
         if not key:
             return "未选择素材套。"
+        if merge:
+            queued = {self._merge_set_key(p) for p in self._merge_queue}
+            if (any(self._merge_set_key(self._merge_task_root(t)) == key for t in self._merge_task_by_output.values())
+                    or any(self._merge_set_key(self._merge_task_root(t)) == key and self._merge_set_key(t["folder"]) in queued
+                           for t in self._merge_tasks)):
+                return "该套正在合并，请先停止或等待完成。"
         unavailable = [item for item in self._unavailable_queue
                        if not ((item.get("type") == "merge") == merge
                                and self._merge_set_key(item.get("folder", "")) == key)]
@@ -2467,11 +2486,6 @@ class MainWindow(ScanReview, QMainWindow):
             def matches(task):
                 return self._merge_set_key(self._merge_task_root(task)) == key
 
-            queued = {self._merge_set_key(p) for p in self._merge_queue}
-            if (any(matches(t) for t in self._merge_task_by_output.values())
-                    or any(matches(t) and self._merge_set_key(t["folder"]) in queued
-                           for t in self._merge_tasks)):
-                return "该套正在合并，请先停止或等待完成。"
             # 合并让位时一条排队记录可能含多套镜头，逐镜头核对归属。
             remaining = deque()
             for work in self._set_work:
@@ -2903,12 +2917,12 @@ class MainWindow(ScanReview, QMainWindow):
     def _unfinished_work(self, waiting=None) -> list:
         """将执行中的任务和仍在等待的任务合成可恢复队列。"""
         work = []
-        if self._active_set_scan:
+        if self._active_set_scan and not self._scan_stopping:
             remaining = tuple(dict.fromkeys([*self._rescan_inflight.items(), *self._rescan_queue]))
             work.append(replace(self._active_set_scan, remaining=remaining or self._active_set_scan.remaining))
         jobs = self._processing_jobs()
         rows = []
-        if self._task_progress_active:
+        if self._task_progress_active and getattr(self.worker, "cancelled", False) is not True:
             rows.extend(row for row in self._task_run_rows
                         if self._execution_state.results.get(row) not in
                         ("completed", "pending", "failed", "stopped", "held"))
@@ -2920,7 +2934,8 @@ class MainWindow(ScanReview, QMainWindow):
             folder = self._last_batch if self._background_session else self._output_root_for_current_set()
             work.append(_SetOutput(files, folder, jobs, requested,
                                    self._background_set_settings or self.settings, self._batch_run_active))
-        active = list(self._merge_task_by_output.values())
+        active = [task for key, task in self._merge_task_by_output.items()
+                  if key not in self._merge_stopping_keys]
         by_path = {self._merge_set_key(t["folder"]): t for t in self._merge_tasks}
         active.extend(by_path[self._merge_set_key(f)] for f in self._merge_queue
                       if self._merge_set_key(f) in by_path)
@@ -4013,6 +4028,10 @@ class MainWindow(ScanReview, QMainWindow):
         self.btn_start_unstarted.setProperty("compactAction", True)
         self.btn_start_unstarted.setToolTip("按列表顺序处理当前套所有未开始的任务。")
         self.btn_start_unstarted.clicked.connect(self._on_task_run_control)
+        self.btn_output_stop = QPushButton("停止本套")
+        self.btn_output_stop.setEnabled(False)
+        self.btn_output_stop.setToolTip("停止正在输出的一套，保留其他套的队列")
+        self.btn_output_stop.clicked.connect(self.stop_output_set)
         self.btn_queue_pause = QPushButton("暂停队列")
         self.btn_queue_pause.setEnabled(False)
         self.btn_queue_pause.setToolTip("只暂停后续任务；当前任务继续完成")
@@ -4049,7 +4068,7 @@ class MainWindow(ScanReview, QMainWindow):
         self.btn_restore_set_tasks.clicked.connect(self.restore_set_tasks)
         for button in (self.btn_del_job, self.btn_clear_jobs,
                        self.btn_pick_names, self.btn_restore_set_tasks,
-                       self.btn_queue_pause):
+                       self.btn_queue_pause, self.btn_output_stop):
             button.setProperty("compactAction", True)
             bar.addWidget(button)
         bar.addStretch(1)
@@ -4419,6 +4438,10 @@ class MainWindow(ScanReview, QMainWindow):
         for text, value in ENCODER_CHOICES:
             self.cmb_merge_encoder.addItem(text, value)
         self.cmb_merge_encoder.setVisible(False)
+        self.btn_merge_set_stop = QPushButton("停止本套")
+        self.btn_merge_set_stop.setEnabled(False)
+        self.btn_merge_set_stop.setToolTip("停止当前合并套的所有镜头，其他套继续")
+        self.btn_merge_set_stop.clicked.connect(self.stop_merge_set)
         self._refresh_merge_start_button()
 
         actions = QHBoxLayout()
@@ -4445,11 +4468,6 @@ class MainWindow(ScanReview, QMainWindow):
         self.btn_merge_queue_pause.setEnabled(False)
         self.btn_merge_queue_pause.setToolTip("只暂停后续合并；当前进程继续完成")
         self.btn_merge_queue_pause.clicked.connect(self.toggle_merge_queue_pause)
-        self.btn_merge_stop = QPushButton("停止")
-        self.btn_merge_stop.setEnabled(False)
-        self.btn_merge_stop.setObjectName("danger")
-        self.btn_merge_stop.setToolTip("停止当前合并并清空后续合并队列")
-        self.btn_merge_stop.clicked.connect(self.stop_merge_job)
 
         task_box = QGroupBox("输入队列")
         task_box.setMinimumHeight(140)
@@ -4516,7 +4534,7 @@ class MainWindow(ScanReview, QMainWindow):
         merge_actions.addWidget(btn_clean_merge)
         merge_actions.addWidget(self.btn_merge_pause)
         merge_actions.addWidget(self.btn_merge_queue_pause)
-        merge_actions.addWidget(self.btn_merge_stop)
+        merge_actions.addWidget(self.btn_merge_set_stop)
         v.insertLayout(1, merge_actions)
         v.addWidget(existing, 2)
         return w
@@ -4787,9 +4805,9 @@ class MainWindow(ScanReview, QMainWindow):
         return round(value, 3)
 
     def _merge_set_project_fps(self, source_root: str,
-                               on_progress=None) -> float:
+                               on_progress=None, *, background=False) -> float | None:
         """四路并行探测全部片段，先求每路主帧率，再按四路多数票决定项目帧率。"""
-        manual = float(self.settings.merge_project_fps or 0.0)
+        manual = float((self._merge_run_settings or self.settings).merge_project_fps or 0.0)
         if manual > 0:
             return manual
         key = os.path.normcase(os.path.abspath(source_root))
@@ -4826,32 +4844,84 @@ class MainWindow(ScanReview, QMainWindow):
 
         infos: dict[str, MediaInfo] = {}
 
-        def _probe(path: str):
-            info = (self.cache.get(path) or {}).get("info")
-            return path, info or probe_media(path)
-
         unique_paths = list(dict.fromkeys(all_paths))
-        if unique_paths:
-            workers = self._merge_preflight_workers(len(task_videos))
-            if on_progress is not None:
-                on_progress(0, len(unique_paths))
-            done = 0
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(_probe, path): path
-                           for path in unique_paths}
-                for future in as_completed(futures):
-                    path = futures[future]
-                    try:
-                        resolved, info = future.result()
-                    except Exception:  # noqa: BLE001
-                        info = None
-                    if info is not None:
-                        infos[resolved] = info
-                        self.cache.setdefault(resolved, {})["info"] = info
-                    done += 1
-                    if on_progress is not None:
-                        on_progress(done, len(unique_paths))
+        workers = self._merge_preflight_workers(len(task_videos))
+        pending = []
+        for path in unique_paths:
+            info = (self.cache.get(path) or {}).get("info")
+            if info:
+                infos[path] = info
+            else:
+                pending.append(path)
 
+        def finish():
+            return self._finish_merge_fps(key, signature, tasks, task_videos, infos)
+
+        if background and pending:
+            # 工作线程只读媒体，主线程负责更新对应套的缓存和调度。
+            pool = ThreadPoolExecutor(max_workers=workers)
+            self._merge_probe_pool = pool
+            self._merge_probe_progress = {t["folder"]: 0 for t in tasks}
+            GATE.set_probe_cap(workers)
+            futures = {pool.submit(probe_media, path): path for path in pending}
+            self._refresh_merge_start_button()
+            self.log("info", f"合并帧率扫描：{os.path.basename(source_root)} 使用 {workers} 路并发")
+
+            def poll():
+                if self._merge_probe_pool is not pool:
+                    return
+                for future in list(futures):
+                    if future.done():
+                        path = futures.pop(future)
+                        if not future.cancelled() and future.exception() is None and future.result():
+                            infos[path] = future.result()
+                if futures:
+                    done = len(unique_paths) - len(futures)
+                    percent = int(100 * done / len(unique_paths))
+                    if percent not in self._merge_probe_progress.values():
+                        self._merge_probe_progress = dict.fromkeys(self._merge_probe_progress, percent)
+                        if self._merge_set_key(self._merge_view_set) == key:
+                            self.refresh_merge_tasks()
+                    self.status_label.setText(
+                        f"预检测帧率：{os.path.basename(source_root)}｜{done}/{len(unique_paths)} 个片段")
+                    QTimer.singleShot(100, poll)
+                    return
+                self._cancel_merge_probe()
+                for path, info in infos.items():
+                    self.cache.setdefault(path, {})["info"] = info
+                finish()
+                self._run_next_merge()
+
+            QTimer.singleShot(0, poll)
+            return None
+
+        if unique_paths and on_progress:
+            on_progress(0, len(unique_paths))
+        if pending:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(probe_media, path): path for path in pending}
+                for done, future in enumerate(as_completed(futures), len(infos) + 1):
+                    path = futures[future]
+                    if future.exception() is None and future.result():
+                        infos[path] = future.result()
+                        self.cache.setdefault(path, {})["info"] = future.result()
+                    if on_progress:
+                        on_progress(done, len(unique_paths))
+        elif unique_paths and on_progress:
+            on_progress(len(unique_paths), len(unique_paths))
+        return finish()
+
+    def _cancel_merge_probe(self):
+        pool = self._merge_probe_pool
+        if pool is not None:
+            self._merge_probe_pool = None
+            self._merge_probe_progress.clear()
+            pool.shutdown(wait=False, cancel_futures=True)
+            GATE.set_probe_cap(max(1, int(
+                self._merge_run_settings.merge_scan_concurrency if self._merge_run_settings
+                else getattr(self._phase_profile, "merge_probe_workers", 2))))
+
+    def _finish_merge_fps(self, key, signature, tasks, task_videos, infos):
         direction_rates: list[float] = []
         for _task, videos in task_videos:
             rates = [self._canonical_merge_fps(infos[path].fps_float)
@@ -4956,9 +5026,9 @@ class MainWindow(ScanReview, QMainWindow):
                 roots.add(os.path.normcase(os.path.abspath(path)))
 
         for task in self._merge_tasks:
-            add_root(str(task.get("source_root") or task.get("folder") or ""))
+            add_root(self._merge_task_root(task))
         for task in self._merge_task_by_output.values():
-            add_root(str(task.get("source_root") or task.get("folder") or ""))
+            add_root(self._merge_task_root(task))
         for direction_folder in self._merge_queue:
             add_root(os.path.dirname(os.path.abspath(direction_folder)))
         for work in self._set_work:
@@ -4966,7 +5036,7 @@ class MainWindow(ScanReview, QMainWindow):
                 continue
             add_root(work.folder)
             for task in work.tasks:
-                add_root(str(task.get("source_root") or task.get("folder") or ""))
+                add_root(self._merge_task_root(task))
         return roots
 
     def _merge_set_queue_state(self, folder: str) -> tuple[str, bool]:
@@ -4995,10 +5065,12 @@ class MainWindow(ScanReview, QMainWindow):
 
     def _pick_merge_set_folder(self, root: str) -> str:
         """合并页切换套弹窗：从根目录下的编号素材套中选择。"""
-        candidates = self._merge_set_candidates(root)
+        hidden = set(self.settings.hidden_merge_sets or [])
+        candidates = [(path, count) for path, count in self._merge_set_candidates(root)
+                      if self._merge_set_key(path) not in hidden]
         available = {self._merge_set_key(folder) for folder, _ in candidates}
         for folder, count in Counter(self._merge_task_root(t) for t in self._merge_tasks).items():
-            if self._merge_set_key(folder) not in available and os.path.isdir(folder):
+            if folder and self._merge_set_key(folder) not in available:
                 candidates.append((folder, count))
         if not candidates:
             return QFileDialog.getExistingDirectory(
@@ -5034,6 +5106,9 @@ class MainWindow(ScanReview, QMainWindow):
         for _state_order, folder, count, state, addable in candidate_rows:
             item = QTreeWidgetItem(choices)
             stats = self._merge_stats(folder, count, state)
+            if not os.path.isdir(folder):
+                stats[-1] += " · 目录不可用"
+                addable = False
             def inputs(tasks):
                 return [(t.get("folder"), t.get("files")) for t in tasks
                         if self._merge_set_key(self._merge_task_root(t)) == self._merge_set_key(folder)]
@@ -5084,12 +5159,11 @@ class MainWindow(ScanReview, QMainWindow):
             folder = item.data(0, Qt.ItemDataRole.UserRole)
             menu = QMenu(dlg)
             action = menu.addAction("删除此套记录（保留输出）…")
-            action.setEnabled(self._merge_set_key(folder) in self._merge_queued_set_roots())
             if menu.exec(choices.viewport().mapToGlobal(pos)) != action:
                 return
             if QMessageBox.question(
                     dlg, "删除合并套记录",
-                    f"删除「{os.path.basename(folder)}」的合并记录并取消该套排队？\n"
+                    f"删除「{os.path.basename(folder)}」的合并记录并从列表移除？可通过选择其他素材文件夹重新加入。\n"
                     f"{folder}\n素材和合并成品都保留。",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
@@ -5098,10 +5172,12 @@ class MainWindow(ScanReview, QMainWindow):
             if message:
                 QMessageBox.warning(dlg, "删除合并套记录", message)
                 return
-            state, addable = self._merge_set_queue_state(folder)
-            count = len(self._merge_targets(folder))
-            self._set_stats_row(item, folder, self._merge_stats(folder, count, state), folder)
-            item.setData(0, Qt.ItemDataRole.UserRole + 1, addable)
+            key = self._merge_set_key(folder)
+            if key not in self.settings.hidden_merge_sets:
+                self.settings.hidden_merge_sets.append(key)
+            if save_settings(self.settings) is False:
+                QMessageBox.warning(dlg, "删除合并套记录", "设置保存失败，重启后该素材目录可能重新显示。")
+            choices.takeTopLevelItem(choices.indexOfTopLevelItem(item))
             filter_sets(query.text())
             self.log("info", f"已清除合并套记录：{folder}（输出保留）")
 
@@ -5120,6 +5196,13 @@ class MainWindow(ScanReview, QMainWindow):
         return (chosen.data(0, Qt.ItemDataRole.UserRole)
                 if answer == QDialog.DialogCode.Accepted and chosen
                 and not chosen.isHidden() else "")
+
+    def _unhide_merge_set(self, folder: str) -> None:
+        key = self._merge_set_key(folder)
+        if key in self.settings.hidden_merge_sets:
+            self.settings.hidden_merge_sets.remove(key)
+            if save_settings(self.settings) is False:
+                self.log("warn", "重新加入合并套后未能保存列表设置")
 
     def add_merge_folder(self) -> None:
         """选一个父目录，把所有含视频的直接子目录作为独立任务。"""
@@ -5152,6 +5235,7 @@ class MainWindow(ScanReview, QMainWindow):
                 "output": "", "source_root": source_root,
             })
             added.append(path)
+        self._unhide_merge_set(source_root)
         self._show_merge_set(source_root)
         self._follow_merge_set_after_add(added, source_root)
 
@@ -5187,6 +5271,7 @@ class MainWindow(ScanReview, QMainWindow):
                 "output": "", "source_root": source_root,
             })
             added.append(path)
+        self._unhide_merge_set(source_root)
         self._show_merge_set(source_root)
         if not added:
             self.log("info", f"已显示合并套「{os.path.basename(source_root)}」")
@@ -5400,6 +5485,9 @@ class MainWindow(ScanReview, QMainWindow):
             if task.get("merge_root") and (task["merge_root"] != merge_root
                                            or task.get("merge_mode") != merge_mode):
                 task = {"folder": task["folder"]}
+            if task["folder"] in self._merge_probe_progress:
+                task = dict(task, status="处理中",
+                            progress=f"检测帧率 {self._merge_probe_progress[task['folder']]}%")
             pct = self._merge_progress_pct(task)
             total_weight += weight
             done_weight += weight * pct / 100.0
@@ -5629,6 +5717,9 @@ class MainWindow(ScanReview, QMainWindow):
 
     def _refresh_merge_start_button(self) -> None:
         """合并可运行或可排队时始终点亮；已排队后按钮自身显示状态。"""
+        stop_root = self._merge_stop_root()
+        self.btn_merge_set_stop.setEnabled(bool(stop_root) and not self._merge_stopping_keys)
+        self.btn_merge_set_stop.setToolTip(f"停止「{os.path.basename(stop_root)}」全部合并镜头，其他套继续" if stop_root else "没有正在合并的套")
         queued = self._current_merge_set_work() is not None
         running = self._merge_set_running()
         other_running = not running and bool(
@@ -5893,7 +5984,7 @@ class MainWindow(ScanReview, QMainWindow):
         self.start_merge_one(task["folder"])
 
     def _run_next_merge(self) -> None:
-        if self._scan_busy():
+        if getattr(self, "_closing", False) or self._merge_probe_pool is not None or self._scan_busy():
             return
         if (self.worker is not None and not self.worker.scan_priority_waiting.is_set()
                 or self._repair_task is not None
@@ -5926,7 +6017,6 @@ class MainWindow(ScanReview, QMainWindow):
             self.btn_merge_pause.setEnabled(True)
             self.btn_merge_pause.setText("继续")
             self.btn_merge_queue_pause.setEnabled(bool(self._merge_queue))
-            self.btn_merge_stop.setEnabled(True)
             self.status_label.setText("合并已暂停：当前进程已挂起，继续时从原位置接着合并")
             return
         if self._merge_queue_paused:
@@ -5948,7 +6038,13 @@ class MainWindow(ScanReview, QMainWindow):
         while (self._merge_queue and not self._merge_stopped
                and running < worker_limit):
             folder = self._merge_queue.pop(0)
-            if self._start_merge_folder(folder):
+            started = self._start_merge_folder(folder)
+            if self._merge_probe_pool is not None:
+                self._merge_queue.insert(0, folder)
+                self.refresh_merge_tasks()
+                self._refresh_merge_start_button()
+                return
+            if started:
                 running += 1
         if self._merge_queue or self._merge_active:
             active = self._merge_running_count()
@@ -5958,7 +6054,6 @@ class MainWindow(ScanReview, QMainWindow):
             self.btn_merge_pause.setEnabled(True)
             self.btn_merge_pause.setText("暂停")
             self.btn_merge_queue_pause.setEnabled(bool(self._merge_queue))
-            self.btn_merge_stop.setEnabled(True)
             self.status_label.setText(
                 f"合并中：运行 {active} 路"
                 + (f"｜挂起 {paused} 路" if paused else "")
@@ -5984,7 +6079,6 @@ class MainWindow(ScanReview, QMainWindow):
         self.btn_merge_pause.setText("暂停")
         self.btn_merge_queue_pause.setEnabled(False)
         self.btn_merge_queue_pause.setText("暂停队列")
-        self.btn_merge_stop.setEnabled(False)
         self.btn_start.setEnabled(True)
         self.btn_frames_all.setEnabled(True)
         self.status_label.setText(
@@ -6016,57 +6110,9 @@ class MainWindow(ScanReview, QMainWindow):
             encoder = "cpu"
         source_root = os.path.abspath(task.get("source_root") or folder)
         set_name = os.path.basename(os.path.normpath(source_root))
-        QApplication.processEvents(
-            QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-        active_ids = {id(item) for item in self._merge_task_by_output.values()}
-        progress_tasks = [
-            item for item in self._merge_tasks
-            if os.path.normcase(os.path.abspath(
-                item.get("source_root") or item["folder"]))
-            == os.path.normcase(source_root)
-            and id(item) not in active_ids
-        ]
-        preflight_workers = self._merge_preflight_workers(
-            max(1, len(progress_tasks)))
-        self.status_label.setText(
-            f"正在 {preflight_workers} 路并行预检测帧率：{set_name}…")
-        self.log(
-            "info",
-            f"合并帧率扫描：{set_name} 使用 {preflight_workers} 路并发")
-        last_report = [-1.0, -1]
-
-        def report_preflight(done: int, total: int) -> None:
-            total = max(1, int(total))
-            done = max(0, min(total, int(done)))
-            pct = int(round(done / total * 100))
-            now = time.monotonic()
-            if done not in (0, total) and now - last_report[0] < 0.20:
-                return
-            last_report[:] = [now, pct]
-            for item in progress_tasks:
-                item["status"] = "处理中"
-                item["progress"] = f"检测帧率 {pct}%"
-            self.status_label.setText(
-                f"正在四路并行预检测帧率：{set_name}｜{done}/{total} 个片段")
-            self.refresh_merge_tasks()
-            QApplication.processEvents(
-                QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-
-        restore_probe_cap = max(1, int(
-            (self._merge_run_settings.merge_scan_concurrency
-             if self._merge_run_settings is not None else
-             getattr(self._phase_profile, "merge_probe_workers", 2)) or 2))
-        GATE.set_probe_cap(preflight_workers)
-        try:
-            project_fps = self._merge_set_project_fps(
-                source_root, on_progress=report_preflight)
-        finally:
-            GATE.set_probe_cap(restore_probe_cap)
-        for item in progress_tasks:
-            if item is not task:
-                item["status"] = "待处理"
-                item["progress"] = "0%"
-        self.refresh_merge_tasks()
+        project_fps = self._merge_set_project_fps(source_root, background=True)
+        if project_fps is None:
+            return False
         direction = self._merge_direction(folder, videos)
         output_dir = os.path.join(merge_root, set_name)
         output = os.path.join(output_dir, f"{direction}_merged.mp4")
@@ -6137,7 +6183,6 @@ class MainWindow(ScanReview, QMainWindow):
         self.btn_merge_pause.setEnabled(True)
         self.btn_merge_pause.setText("暂停")
         self.btn_merge_queue_pause.setEnabled(bool(self._merge_queue))
-        self.btn_merge_stop.setEnabled(True)
         self.btn_start.setEnabled(False)
         self.btn_frames_all.setEnabled(False)
         run_settings = self._merge_run_settings or self.collect_settings()
@@ -6204,42 +6249,65 @@ class MainWindow(ScanReview, QMainWindow):
             self._run_next_merge()
         self._refresh_source_set_header()
 
-    def stop_merge_job(self) -> None:
-        """停止当前合并，取消后续队列；当前 .part 文件由 run_join 清理。"""
-        self._armed_merge_sets.discard(
-            self._merge_set_key(self._merge_view_set))
-        self._merge_stopped = True
-        self._merge_paused = False
-        self._merge_queue_paused = False
-        cancelled = {os.path.normcase(os.path.abspath(path)) for path in self._merge_queue}
+    def _merge_stop_root(self) -> str:
+        roots = [self._merge_task_root(t) for t in self._merge_task_by_output.values()]
+        if not roots:
+            by_folder = {self._merge_set_key(t["folder"]): self._merge_task_root(t)
+                         for t in self._merge_tasks if t.get("folder")}
+            roots = [by_folder.get(self._merge_set_key(path), "") for path in self._merge_queue]
+        visible = self._merge_set_key(self._merge_view_set)
+        return next((r for r in roots if self._merge_set_key(r) == visible), roots[0] if roots else "")
+
+    def stop_merge_set(self) -> None:
+        if not allow_run("stop_merge_set"):
+            return
+        folder = self._merge_stop_root()
+        if not folder or self._merge_stopping_keys:
+            return
+        key = self._merge_set_key(folder)
+        self._armed_merge_sets.discard(key)
+        waiting = {self._merge_set_key(p) for p in self._merge_queue}
+        removed = set()
         for task in self._merge_tasks:
-            if os.path.normcase(os.path.abspath(task["folder"])) in cancelled:
-                task["status"] = "已停止"
-                task["progress"] = "等待"
-        self._merge_queue.clear()
-        self._checkpoint_running()
-        self.refresh_merge_tasks()
-        resume_all(output_only=True)
-        self.btn_merge_pause.setEnabled(False)
-        self.btn_merge_pause.setText("暂停")
-        self.btn_merge_queue_pause.setEnabled(False)
+            path = self._merge_set_key(task["folder"])
+            if path in waiting and self._merge_set_key(self._merge_task_root(task)) == key:
+                task.update(status="已停止", progress="等待")
+                removed.add(path)
+        if self._merge_queue and self._merge_set_key(self._merge_queue[0]) in removed:
+            self._cancel_merge_probe()
+        self._merge_queue = [p for p in self._merge_queue if self._merge_set_key(p) not in removed]
+        remaining = deque()
+        for work in self._set_work:
+            if not isinstance(work, _SetMerge):
+                remaining.append(work)
+                continue
+            tasks = [t for t in work.tasks if self._merge_set_key(t.get("source_root") or work.folder) != key]
+            if tasks:
+                remaining.append(replace(work, tasks=tasks, folder=tasks[0].get("source_root") or work.folder))
+        self._set_work = remaining
+        if self._merge_paused:
+            resume_all(output_only=True)
+        self._merge_paused = self._merge_queue_paused = False
         self.btn_merge_queue_pause.setText("暂停队列")
-        self.btn_merge_stop.setEnabled(False)
-        if self._merge_active:
-            for runner in list(self._merge_active.values()):
-                runner.cancel()
-            self.status_label.setText(
-                f"正在停止 {len(self._merge_active)} 路合并…")
-        elif self._join_task is not None and callable(
-                getattr(self._join_task, "cancel", None)):
-            self._join_task.cancel()
-            self.status_label.setText("正在停止合并…")
-        else:
-            self._run_next_merge()
+        for output, task in self._merge_task_by_output.items():
+            if self._merge_set_key(self._merge_task_root(task)) == key:
+                self._merge_stopping_keys.add(output)
+                task.update(status="已停止", progress="停止中")
+                self._merge_active[output].cancel()
+        self._save_set_queue()
+        self.refresh_merge_tasks()
+        self._refresh_merge_start_button()
+        self.log("info", f"停止本套合并：{folder}")
+        if not self._merge_stopping_keys:
+            if not self._merge_active and not self._merge_queue:
+                self._merge_stopped = True
+            self._schedule_next_merge()
 
     def _on_merge_progress(self, output: str, text: str) -> None:
         self._phase_progress_at["merge"] = time.monotonic()
         key = os.path.normcase(os.path.abspath(output))
+        if key in self._merge_stopping_keys:
+            return
         task = self._merge_task_by_output.get(key)
         if task is not None:
             detail = str(text or "")
@@ -6291,6 +6359,8 @@ class MainWindow(ScanReview, QMainWindow):
         key = os.path.normcase(os.path.abspath(output))
         task = self._merge_task_by_output.pop(key, None)
         self._merge_active.pop(key, None)
+        stopped_set = key in self._merge_stopping_keys
+        self._merge_stopping_keys.discard(key)
         self._checkpoint_running()
         if task is not None:
             task["status"] = "完成"
@@ -6299,7 +6369,6 @@ class MainWindow(ScanReview, QMainWindow):
         self._join_task = next(iter(self._merge_active.values()), None)
         self.btn_merge_pause.setEnabled(bool(self._merge_active or self._merge_queue))
         self.btn_merge_queue_pause.setEnabled(bool(self._merge_queue))
-        self.btn_merge_stop.setEnabled(bool(self._merge_active or self._merge_queue))
         self.refresh_merge_tasks()
         self.refresh_merge_results()
         self._refresh_source_set_header()
@@ -6309,7 +6378,8 @@ class MainWindow(ScanReview, QMainWindow):
         if mode == "重编码" and encoder:
             mode += f"/{encoder}"
         self.log("ok", f"合并完成（{mode}）：{(payload or {}).get('output', '')}")
-        self._maybe_queue_auto_scan(task)
+        if not stopped_set:
+            self._maybe_queue_auto_scan(task)
         merge_finished = not self._merge_active and not self._merge_queue
         self._schedule_next_merge()
         if merge_finished:
@@ -6386,20 +6456,30 @@ class MainWindow(ScanReview, QMainWindow):
         key = os.path.normcase(os.path.abspath(output))
         task = self._merge_task_by_output.pop(key, None)
         self._merge_active.pop(key, None)
+        stopped_set = key in self._merge_stopping_keys
+        self._merge_stopping_keys.discard(key)
         self._checkpoint_running()
         duplicate = "已有同名合并结果或记录" in str(message)
         if task is not None:
             task["status"] = (
-                "已停止" if self._merge_stopped or "取消" in str(message)
+                "已停止" if stopped_set or self._merge_stopped or "取消" in str(message)
                 else "重复" if duplicate else "失败")
             if task["status"] in ("失败", "重复"):
                 task["error"] = message
         self._join_task = next(iter(self._merge_active.values()), None)
         self.btn_merge_pause.setEnabled(bool(self._merge_active or self._merge_queue))
         self.btn_merge_queue_pause.setEnabled(bool(self._merge_queue))
-        self.btn_merge_stop.setEnabled(bool(self._merge_active or self._merge_queue))
         self.refresh_merge_tasks()
         self.refresh_merge_results()
+        if stopped_set:
+            if task is not None:
+                task["progress"] = "已停止"
+            if not self._merge_active and not self._merge_queue:
+                self._merge_stopped = True
+            self.log("info", f"已停止合并：{output}")
+            self._refresh_merge_start_button()
+            self._schedule_next_merge()
+            return
         if duplicate:
             self.log("warn", f"已跳过重复合并：{message}")
         else:
@@ -6587,6 +6667,11 @@ class MainWindow(ScanReview, QMainWindow):
             "combined_frames_from_segment": s.combined_frames_from_segment,
         }
         editing_background = self._viewing_background_set()
+        if self._active_phase == "merge":
+            if self._merge_run_settings is not None:
+                self._merge_run_settings.gpu_sessions = s.gpu_sessions
+            GATE.set_gpu_sessions(s.gpu_sessions or (
+                1 if selected_encoder(s) in ("h264_qsv", "h264_mf") else 2))
         if self.worker is not None:
             if self._task_progress_active:
                 if self._jobs_running_in_other_set is None or editing_background:
@@ -6607,6 +6692,8 @@ class MainWindow(ScanReview, QMainWindow):
                 work.settings = replace(work.settings, **updates)
             elif isinstance(work, _SetScan):
                 work.scan_workers = self._configured_scan_workers()
+            elif isinstance(work, _SetMerge):
+                work.settings.gpu_sessions = s.gpu_sessions
         if self._set_work:
             self._save_set_queue()
         save_settings(s)
@@ -7207,6 +7294,10 @@ class MainWindow(ScanReview, QMainWindow):
             self._phase_profile = profile
             self._maintenance_pool.setMaxThreadCount(merge_limit)
             heavy = merge_limit
+            # 合并也要应用本批次的硬件编码会话数，避免沿用启动默认值或上次扫描的额度。
+            run_settings = self._merge_run_settings or self.settings
+            GATE.set_gpu_sessions(run_settings.gpu_sessions or (
+                1 if selected_encoder(run_settings) in ("h264_qsv", "h264_mf") else 2))
             GATE.set_probe_cap(profile.merge_probe_workers)
         elif stage == "segment":
             self._maintenance_pool.setMaxThreadCount(1)
@@ -9062,6 +9153,60 @@ class MainWindow(ScanReview, QMainWindow):
         self._refresh_scan_buttons()
         self._pump_rescan()
 
+    def _drop_set_work(self, kind, folder: str) -> None:
+        key = self._merge_set_key(folder)
+        if kind is _SetOutput:
+            self._retry_approvals = {entry for entry in self._retry_approvals if entry[0] != key}
+        self._set_work = deque(w for w in self._set_work
+                               if not (isinstance(w, kind) and self._merge_set_key(w.folder) == key))
+        self._scan_waiting = any(isinstance(w, _SetScan) for w in self._set_work)
+
+    def stop_scan_set(self) -> None:
+        if not allow_run("stop_scan_set"):
+            return
+        scan = self._active_set_scan
+        if not scan or self._scan_stopping:
+            return
+        self._scan_stopping = True
+        self._drop_set_work(_SetScan, scan.folder)
+        if scan.output_prerequisite:
+            # 取消前置精扫时不能让依赖它的输出跳过检查直接启动。
+            self._drop_set_work(_SetOutput, scan.folder)
+        self._rescan_queue.clear()
+        self._restart_scan_options = False
+        self._visual_cancel.set()
+        self._scan_pause.clear()
+        self._save_set_queue()
+        self._refresh_scan_buttons()
+        self.status_label.setText("正在停止本套扫描…")
+        self._finish_scan_stop()
+
+    def _finish_scan_stop(self, path: str = "") -> bool:
+        if not self._scan_stopping:
+            return False
+        if path:
+            kind = self._rescan_inflight.pop(path, "")
+            self._scan_file_progress.pop((path, kind), None)
+            self._batch_running.discard(path)
+            self._track_pending.discard(path)
+        if self._batch_running:
+            return True
+        scan = self._active_set_scan
+        if self._set_scan_updates:
+            self._save_completed_scan(scan)
+        self._set_scan_updates.clear()
+        self._active_set_scan = None
+        self._visual_cancel = threading.Event()
+        self._scan_stopping = False
+        self._activate_phase("idle", log=False)
+        self._refresh_scan_buttons()
+        self._refresh_scan_cells()
+        self.status_label.setText(f"已停止扫描：{os.path.basename(scan.folder)}")
+        if self._merge_queue:
+            self._run_next_merge()
+        QTimer.singleShot(40, self._continue_work_queue)
+        return True
+
     def _pump_rescan(self) -> None:
         """把待扫队列填进扫描池：在跑的不超过池大小，剩下的排队等位。"""
         if self._scan_pause.is_set() and self._rescan_queue:
@@ -9244,7 +9389,13 @@ class MainWindow(ScanReview, QMainWindow):
             else f"扫描中 {active_count} 路" if scanning
             else "扫描全队列")
         self.btn_scan.setEnabled(not waiting and not scanning)
-        self.btn_scan_pause.setEnabled(bool(self._rescan_queue or self._rescan_inflight))
+        self.btn_scan_stop.setEnabled(bool(self._active_set_scan) and not self._scan_stopping)
+        if self._active_set_scan:
+            name = os.path.basename(getattr(self._active_set_scan, "folder", ""))
+            self.btn_scan_stop.setToolTip(f"停止「{name}」分段前精扫及对应输出排队"
+                                          if getattr(self._active_set_scan, "output_prerequisite", False)
+                                          else f"停止「{name}」扫描，其他套继续")
+        self.btn_scan_pause.setEnabled(not self._scan_stopping and bool(self._rescan_queue or self._rescan_inflight))
         self.btn_scan_pause.setText("继续扫描" if self._scan_pause.is_set() else "暂停扫描")
         self._update_scan_queue_status()
         self._refresh_source_set_header()
@@ -9323,6 +9474,8 @@ class MainWindow(ScanReview, QMainWindow):
         QTimer.singleShot(40, self._continue_work_queue)
 
     def _on_rescan_clock(self, path: str, anchor) -> None:
+        if self._finish_scan_stop(path):
+            return
         self._rescan_at[path] = time.monotonic()
         self._rescan_mtime[path] = self._file_mtime(path)
         self._rescan_size[path] = self._file_size(path)
@@ -9368,6 +9521,8 @@ class MainWindow(ScanReview, QMainWindow):
         self._rescan_step_done(path, "clock")
 
     def _on_rescan_defects(self, path: str, report) -> None:
+        if self._finish_scan_stop(path):
+            return
         self._rescan_at[path] = time.monotonic()
         self._rescan_mtime[path] = self._file_mtime(path)
         self._rescan_size[path] = self._file_size(path)
@@ -9407,6 +9562,8 @@ class MainWindow(ScanReview, QMainWindow):
         self._rescan_step_done(path, "defects")
 
     def _on_rescan_error(self, path: str, message: str) -> None:
+        if self._finish_scan_stop(path):
+            return
         kind = self._rescan_inflight.get(path, "")
         self._track_pending.discard(path)
         if kind in ("clock", "defects"):
@@ -11708,6 +11865,26 @@ class MainWindow(ScanReview, QMainWindow):
             self._continue_work_queue()
         self._sync_job_buttons()
 
+    def stop_output_set(self) -> None:
+        if not allow_run("stop_output_set"):
+            return
+        if not (self._task_progress_active or self._pending_job_rows):
+            return
+        folder = self._last_batch if self._background_session else self._output_root_for_current_set()
+        self._drop_set_work(_SetOutput, folder)
+        self._queue_rows = [row for row in self._queue_rows if row not in self._pending_job_rows]
+        self._pending_job_rows.clear()
+        self._pending_retry_jobs.clear()
+        self._batch_run_paused = self._batch_queue_paused = False
+        self._discard_ahead()
+        if self.worker is not None and self._task_progress_active:
+            self.worker.cancel(force_cleanup=False)
+        self._save_set_queue()
+        self._sync_job_buttons()
+        self.log("info", f"停止本套输出：{folder}")
+        if self.worker is None:
+            QTimer.singleShot(0, self._continue_work_queue)
+
     def _discard_ahead(self):
         if self._ahead is not None:
             self._ahead.cancel()
@@ -11736,6 +11913,10 @@ class MainWindow(ScanReview, QMainWindow):
     def _sync_task_run_controls(self) -> None:
         worker = self.worker
         stopping = worker is not None and getattr(worker, "cancelled", False) is True
+        if self._last_batch and self._task_progress_active:
+            self.btn_output_stop.setToolTip(f"停止「{os.path.basename(self._last_batch)}」输出，其他套继续")
+        self.btn_output_stop.setEnabled(bool(self._task_progress_active or self._pending_job_rows)
+                                        and not stopping)
         has_unstarted = bool(self._unstarted_job_rows())
         if has_unstarted or not self._batch_controls_background():
             waiting = self._waiting_set_output() is not None
@@ -11804,7 +11985,7 @@ class MainWindow(ScanReview, QMainWindow):
 
     def _background_job_running(self) -> bool:
         return (self.worker is not None or self._join_task is not None
-                or bool(self._merge_active)
+                or self._merge_probe_pool is not None or bool(self._merge_active)
                 or self._repair_task is not None or self._audit_task is not None)
 
     def _segmentation_output_busy(self) -> bool:
@@ -13480,6 +13661,10 @@ class MainWindow(ScanReview, QMainWindow):
             self.lbl_seg_pct.setText("100%")
         if not frames_only:
             self._report_consistency()
+        if stopped and self._task_progress_active:
+            for index, row in enumerate(self._task_run_rows):
+                if row not in self._execution_state.results:
+                    self._on_task_finished(index, "stopped")
         if stopped:
             status, level = "已停止", "warn"
         elif (not ok and any(result == "pending" for result in self._execution_state.results.values())
@@ -13866,6 +14051,7 @@ class MainWindow(ScanReview, QMainWindow):
             event.ignore()
             return
         self._closing = True
+        self._cancel_merge_probe()
         self._visual_cancel.set()
         self._scan_pause.clear()
         self._performance_cancel.set()

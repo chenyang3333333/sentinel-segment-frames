@@ -96,6 +96,64 @@ class TaskGuardTest(unittest.TestCase):
         for folder in folders:
             self.assertTrue(load_session_snapshot(batch_dir=folder)["scan_records"])
 
+    def test_remove_discovered_merge_set_from_menu(self):
+        from PyQt6.QtWidgets import QDialog, QTreeWidget, QMenu
+        w = self.w
+        roots = [str(Path(self.tmp, name)) for name in ("车21", "车20")]
+        for folder in roots:
+            camera = Path(folder, "前")
+            camera.mkdir(parents=True)
+            (camera / "a.mp4").touch()
+        seen = []
+        def menu_action(menu, pos):
+            action = menu.actions()[0]
+            seen.append(action.isEnabled())
+            return action if action.isEnabled() else None
+        def inspect(dialog):
+            dialog.show()
+            table = dialog.findChild(QTreeWidget)
+            if not seen:
+                item = table.topLevelItem(0)
+                table.customContextMenuRequested.emit(table.visualItemRect(item).center())
+            seen.append([table.topLevelItem(i).text(0) for i in range(table.topLevelItemCount())])
+            dialog.hide()
+            return QDialog.DialogCode.Rejected
+        with (mock.patch.object(QDialog, "exec", new=inspect),
+              mock.patch.object(QMenu, "exec", new=menu_action),
+              mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+              mock.patch.object(w, "_merge_set_candidates", return_value=[(r, 1) for r in roots])):
+            w._pick_merge_set_folder(self.tmp)
+            w._pick_merge_set_folder(self.tmp)
+            w._unhide_merge_set(roots[0])
+            w._pick_merge_set_folder(self.tmp)
+        self.assertEqual(seen, [True, ["车20"], ["车20"], ["车21", "车20"]])
+        self.assertTrue(Path(roots[0], "前", "a.mp4").exists())
+
+    def test_missing_merge_folder_can_be_removed(self):
+        from PyQt6.QtWidgets import QDialog, QTreeWidget, QMenu
+        w = self.w
+        folder = str(Path(self.tmp, "车31"))
+        w._merge_tasks = [dict(folder=str(Path(folder, cam)), source_root=folder,
+                               status="待处理", progress="0%", output="") for cam in "前右后左"]
+        self.assertTrue(w.save_current_tasks())
+        self.assertIn("合成记录 4 路（运行 0 路）", w.status_label.text())
+        def inspect(dialog):
+            dialog.show()
+            table = dialog.findChild(QTreeWidget)
+            item = table.topLevelItem(0)
+            self.assertIn("目录不可用", item.text(7))
+            table.customContextMenuRequested.emit(table.visualItemRect(item).center())
+            self.assertEqual(table.topLevelItemCount(), 0)
+            dialog.hide()
+            return QDialog.DialogCode.Rejected
+        with (mock.patch.object(QDialog, "exec", new=inspect),
+              mock.patch.object(QMenu, "exec", new=lambda menu, pos: menu.actions()[0]),
+              mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes)):
+            w._pick_merge_set_folder(self.tmp)
+        self.assertFalse(w._merge_tasks)
+        from src.set_queue import load_merge_session
+        self.assertFalse(load_merge_session().get("tasks"))
+
     def test_global_save_and_queue_first_restore(self):
         from src.set_queue import load_merge_session
         w = self.w
@@ -1269,15 +1327,137 @@ class TaskGuardTest(unittest.TestCase):
         self.assertFalse(self.w._merge_paused)
         self.assertEqual(self.w.btn_merge_pause.text(), "暂停")
 
-    def test_merge_stop_cancels_current_and_clears_queue(self):
-        current = mock.Mock()
-        self.w._join_task = current
-        self.w._merge_queue = ["next"]
-        self.w.stop_merge_job()
-        current.cancel.assert_called_once_with()
-        self.assertTrue(self.w._merge_stopped)
-        self.assertEqual(self.w._merge_queue, [])
+    def test_stop_prerequisite_scan_does_not_start_unchecked_output(self):
+        w = self.w
+        a = _SetOutput(("a",), str(Path(self.tmp, "甲")), [], [], Settings())
+        b = _SetScan(("b",), str(Path(self.tmp, "乙")), {})
+        w._active_set_scan = _SetScan(a.files, a.folder, {}, output_prerequisite=True)
+        w._set_work.extend([a, b])
+        with mock.patch("src.ui.main_window.QTimer.singleShot"):
+            w.stop_scan_set()
+        self.assertEqual(list(w._set_work), [b])
+        self.assertIsNone(w._active_set_scan)
 
+    def test_stop_scan_set_waits_for_cancel_and_advances(self):
+        w = self.w
+        a = _SetScan(("a", "b"), str(Path(self.tmp, "甲")), {})
+        b = _SetScan(("c",), str(Path(self.tmp, "乙")), {})
+        w._active_set_scan = a
+        w._set_work.extend([a, b])
+        w._rescan_inflight.update(a="clock", b="defects")
+        w._batch_running.update(a.files)
+        w._rescan_queue.append(("a", "defects"))
+        event = w._visual_cancel
+        w._refresh_scan_buttons()
+        timer = self.enterContext(mock.patch("src.ui.main_window.QTimer.singleShot"))
+        with mock.patch.object(w, "_begin_set_scan") as start:
+            w.btn_scan_stop.click()
+            self.assertTrue(event.is_set())
+            self.assertFalse(w._rescan_queue)
+            self.assertEqual(list(w._set_work), [b])
+            w._on_rescan_error("a", "停止")
+            self.assertIs(w._active_set_scan, a)
+            w._on_rescan_defects("b", None)
+            self.assertIsNone(w._active_set_scan)
+            self.assertFalse(w._visual_cancel.is_set())
+            self.assertFalse(w._set_scan_updates)
+            self.assertIn(w._continue_work_queue, [c.args[1] for c in timer.call_args_list])
+            w._continue_work_queue()
+            start.assert_called_once_with(b)
+
+    def test_stop_output_set_advances_without_clearing_scan(self):
+        w = self.w
+        a = _SetOutput(("a",), str(Path(self.tmp, "甲")), [], [], Settings())
+        b = _SetOutput(("b",), str(Path(self.tmp, "乙")), [], [], Settings())
+        scan = _SetScan(("a",), a.folder, {})
+        w._set_work.extend([a, b, scan])
+        w._pending_job_rows.append(1)
+        w._pending_retry_jobs[1] = {}
+        w._retry_approvals = {(w._merge_set_key(a.folder), "甲"), (w._merge_set_key(b.folder), "乙")}
+        w._task_progress_active = True
+        w.worker = mock.Mock(cancelled=False)
+        w._sync_task_run_controls()
+        with mock.patch.object(w, "_output_root_for_current_set", return_value=a.folder):
+            w.btn_output_stop.click()
+        w.worker.cancel.assert_called_once_with(force_cleanup=False)
+        self.assertFalse(w._pending_job_rows)
+        self.assertFalse(w._pending_retry_jobs)
+        self.assertEqual(list(w._set_work), [b, scan])
+        self.assertEqual(w._retry_approvals, {(w._merge_set_key(b.folder), "乙")})
+        w._task_progress_active = False
+
+    def test_output_cancel_callback_continues_other_set(self):
+        w = self.w
+        w.worker = mock.Mock(cancelled=False)
+        w.worker.isRunning.return_value = False
+        w._task_progress_active = True
+        w._pending_job_rows.append(1)
+        b = _SetScan(("b",), str(Path(self.tmp, "乙")), {})
+        w._set_work.append(b)
+        timer = self.enterContext(mock.patch("src.ui.main_window.QTimer.singleShot"))
+        with (mock.patch.object(w, "_begin_set_scan") as start,
+              mock.patch.object(w, "_report_consistency"),
+              mock.patch.object(w, "_notify_completion"),
+              mock.patch.object(w, "_output_root_for_current_set", return_value=self.tmp)):
+            w.stop_output_set()
+            w.worker.cancelled = True
+            w._on_finished(False, "取消")
+            self.assertIn(w._continue_work_queue, [c.args[1] for c in timer.call_args_list])
+            w._continue_work_queue()
+            start.assert_called_once_with(b)
+
+    def test_last_cancelled_merge_advances_to_next_set(self):
+        w = self.w
+        output = str(Path(self.tmp, "甲.mp4"))
+        key = w._merge_set_key(output)
+        runner = mock.Mock()
+        w._merge_active[key] = runner
+        w._join_task = runner
+        task = dict(folder=str(Path(self.tmp, "甲", "前")), status="处理中",
+                    output=output, progress="10%", source_root=str(Path(self.tmp, "甲")))
+        w._merge_task_by_output[key] = task
+        w._merge_tasks = [task]
+        b = _SetMerge((), str(Path(self.tmp, "乙")), [{"folder": "b"}],
+                      [], Settings(), self.tmp, "copy", "cpu")
+        w._set_work.append(b)
+        timer = self.enterContext(mock.patch("src.ui.main_window.QTimer.singleShot"))
+        with mock.patch.object(w, "_start_merge_folder", return_value=False) as start:
+            w.stop_merge_set()
+            w._on_merge_error(output, "取消")
+            self.assertIn(w._run_next_merge, [c.args[1] for c in timer.call_args_list])
+            w._run_next_merge()
+            self.assertIn(w._continue_work_queue, [c.args[1] for c in timer.call_args_list])
+            w._continue_work_queue()
+            start.assert_called_once_with("b")
+        self.assertEqual(task["status"], "已停止")
+
+    def test_stop_merge_set_only_removes_matching_cameras(self):
+        w = self.w
+        a, b = [str(Path(self.tmp, n)) for n in ("甲", "乙")]
+        tasks = [dict(source_root=root, folder=str(Path(root, cam)), status="待处理",
+                      progress="0%", output="") for root in (a,b) for cam in "前后左右"]
+        w._merge_tasks = tasks
+        w._merge_view_set = a
+        w._merge_queue = [tasks[2]["folder"], tasks[5]["folder"]]
+        w._set_work.append(_SetMerge((), a, [tasks[3], tasks[6]], [], Settings(), self.tmp, "copy", "cpu"))
+        for i in (0, 1, 4):
+            w._merge_task_by_output[str(i)] = tasks[i]
+            w._merge_active[str(i)] = mock.Mock()
+        w._refresh_merge_start_button()
+        w.btn_merge_set_stop.click()
+        for i in ("0", "1"):
+            w._merge_active[i].cancel.assert_called_once()
+        w._merge_active["4"].cancel.assert_not_called()
+        self.assertEqual(w._merge_queue, [tasks[5]["folder"]])
+        self.assertEqual(w._set_work[0].tasks, [tasks[6]])
+        self.assertEqual(w._set_work[0].folder, b)
+        self.assertFalse(w._merge_stopped)
+        w._merge_active.clear()
+        w._merge_task_by_output.clear()
+
+    def test_merge_only_offers_set_stop(self):
+        self.assertEqual(self.w.btn_merge_set_stop.text(), "停止本套")
+        self.assertFalse(hasattr(self.w, "btn_merge_stop"))
 
 if __name__ == "__main__":
     unittest.main()
