@@ -66,6 +66,7 @@ class ClockAnchor:
     scan_version: int = 0
     fine_scanned: bool = False
     scan_blind_ranges: list = field(default_factory=list)
+    assisted: bool = False
 
     # ---------- 换算 ----------
     def _parsed(self) -> tuple:
@@ -594,7 +595,8 @@ class _Ocr:
                 continue
             text, score = self._first_text_score(result)
             if parse_osd_text(text) is not None:
-                if best_score is None or (score is not None and score > best_score):
+                if (parse_osd_text(best_text) is None or best_score is None
+                        or (score is not None and score > best_score)):
                     best_text, best_score = text, score
                 if score is None or score >= 0.80:
                     break
@@ -604,7 +606,7 @@ class _Ocr:
         self._roi_cache.move_to_end(digest)
         while len(self._roi_cache) > 512:
             self._roi_cache.popitem(last=False)
-        return text, score
+        return best_text, best_score
 
     def _rec_in_roi(self, img) -> str:
         return self._rec_in_roi_scored(img)[0]
@@ -1146,6 +1148,15 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
 
     max_sample_dist = max(1.0 if fine else 5.0, interval * 0.75)
 
+    def sample_is_supported(p, value):
+        if value is None:
+            return False
+        if anchor.assisted and abs(value.timestamp() - p - off) >= jump_min:
+            check = getattr(reader, "confirm", None)
+            if check is not None:
+                return check(p, value.timestamp())
+        return True
+
     def read_at(t: float, *, precise: bool = False):
         if sample_pngs and not precise:
             best = min(range(len(sample_pts)),
@@ -1155,11 +1166,12 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
                     if (0 <= idx < len(sample_pngs)
                             and abs(sample_pts[idx] - t) <= max_sample_dist):
                         value = reader.read(sample_pngs[idx])
-                        if value is not None:
+                        if sample_is_supported(sample_pts[idx], value):
                             return sample_pts[idx], value.timestamp()
         # OCR 偶尔认空一帧（运动模糊/遮挡），±0.5s、±1.5s 补抽，避免直接跳过采样点
         tried: list[float] = []
-        for delta_t in (0.0, -0.5, 0.5, -1.5, 1.5, -3.0, 3.0, -5.0, 5.0):
+        offsets = (0.0, -0.5, 0.5, -1.5, 1.5, -3.0, 3.0, -5.0, 5.0)
+        for delta_t in (offsets[:2] if anchor.assisted else offsets):
             tt = min(max(0.0, t + delta_t), max(0.0, duration - 0.05))
             if any(abs(tt - prev) < 0.05 for prev in tried):
                 continue
@@ -1171,7 +1183,7 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
             except Exception:  # noqa: BLE001
                 continue
             value = reader.read(png) if png else None
-            if value is not None:
+            if sample_is_supported(p, value):
                 return p, value.timestamp()
         return None
 
@@ -1193,7 +1205,7 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
     jumps: list = []
     samples: list = []
     off = anchor.offset
-    last_pts = 0.0
+    last_pts = anchor.first_pts if anchor.assisted else 0.0
     rejected_q_residual: float | None = None
     schedule = deque((i, min(max(1.0, duration - 0.3), duration * i / n), False, None)
                      for i in range(1, n + 1))
@@ -1212,7 +1224,8 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
         if not refined and not fine and not steps:
             end = got[0] if got else t
             deviation = abs(got[1] - (off + end)) if got else None
-            if end - last_pts > 9.0 and (deviation is None or 1.1 <= deviation < jump_min):
+            if (end - last_pts > 9.0 and not (anchor.assisted and deviation is None)
+                    and (deviation is None or 1.1 <= deviation < jump_min)):
                 count = min(8, math.ceil((end - last_pts) / 5.0))
                 schedule.appendleft((i, t, True, got))
                 for part in reversed(range(1, count)):
@@ -1285,7 +1298,7 @@ def scan_clock_jumps(path: str, duration: float, anchor: ClockAnchor,
 
 def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
                scan: bool = True, force: bool = False, on_progress=None, *,
-               fine: bool = False, persist: bool = True) -> ClockAnchor:
+               fine: bool = False, persist: bool = True, peers=()) -> ClockAnchor:
     """读画面内置时间并锚定到 PTS。失败返回 ok=False 的锚点，不抛异常。
 
     scan=True 时会全片采样，把录像机对时造成的 OSD 跳变全部找出来，存进
@@ -1336,20 +1349,27 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
         if base is not None:
             base_idx = i
             break
-    if base is None:
-        return ClockAnchor(ok=False, message="画面里未识别到时间水印")
+    recovery = jump = None
+    if base is None and scan and duration > 4:
+        from .glare import recover_clock
+        _say("片头时间不全，正在交叉校准…")
+        recovery = recover_clock(path, duration, pts, frames, peers, _say)
+    if base is None and recovery is None:
+        return ClockAnchor(ok=False, message="画面里未识别到时间水印，无法确认起始时间")
 
-    first_pts = pts[base_idx] if base_idx < len(pts) else 0.0
-    anchor = ClockAnchor(ok=True, first_osd=base.strftime("%Y-%m-%d %H:%M:%S"),
-                         first_pts=first_pts)
-
-    jump = _scan_for_jump(reader, pts[base_idx:], frames[base_idx:], base)
-    if jump is None:
+    if recovery:
+        anchor, reader = recovery
+    else:
+        first_pts = pts[base_idx] if base_idx < len(pts) else 0.0
+        anchor = ClockAnchor(ok=True, first_osd=base.strftime("%Y-%m-%d %H:%M:%S"),
+                             first_pts=first_pts)
+        jump = _scan_for_jump(reader, pts[base_idx:], frames[base_idx:], base)
+    if not recovery and jump is None:
         # 窗口内没抓到秒跳变：退化为按首帧锚定，误差最多 1 秒
         anchor.offset = base.timestamp() - first_pts
         anchor.jump_error = 1.0
         anchor.message = "未捕获秒跳变，锚定精度约 1 秒"
-    else:
+    elif not recovery:
         lo, hi = jump
         p_old = pts[base_idx + lo]
         p_new = pts[base_idx + hi]
@@ -1368,10 +1388,11 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
             on_decode=lambda value: _say(
                 f"正在顺序扫描全片时钟 {5 + int(value * 60)}%"))
         anchor.jumps = jumps
-        points = [0.0, *(float(sample[0]) for sample in samples), duration]
+        points = [anchor.first_pts if anchor.assisted else 0.0,
+                  *(float(sample[0]) for sample in samples), duration]
         interval = duration / _clock_scan_steps(duration, fine)
-        anchor.scan_blind_ranges = [[round(a, 2), round(b, 2)] for a, b in zip(points, points[1:])
-                                    if b - a > max(5.0, interval * 2.5)]
+        anchor.scan_blind_ranges.extend([round(a, 2), round(b, 2)] for a, b in zip(points, points[1:])
+                                        if b - a > max(5.0, interval * 2.5))
         anchor.scanned = bool(samples) and not anchor.scan_blind_ranges
         anchor.fine_scanned = fine and anchor.scanned
         anchor.scan_version = _SCAN_VERSION
@@ -1381,7 +1402,7 @@ def read_clock(path: str, duration: float = 0.0, use_cache: bool = True,
         mode = "精扫跳时" if fine else "快扫跳时"
         anchor.message += f"｜{mode} {len(samples)} 个采样点，缺时 {n_missing} 处，回拨 {n_rollback} 处"
         if not anchor.scanned:
-            anchor.message += f"，识别盲区 {len(anchor.scan_blind_ranges)} 段，按前后锚点估算"
+            anchor.message += f"，无法确认 {len(anchor.scan_blind_ranges)} 段（秒）{anchor.scan_blind_ranges[:5]}"
     elif duration > 1.0:
         for ratio in (0.45, 0.85):
             t = max(1.0, min(duration - 0.5, duration * ratio))
@@ -1493,6 +1514,8 @@ def clock_ranges_to_pts(ranges: list[tuple[float, float]], anchor: ClockAnchor,
         if p1 - p0 <= 1e-3:
             notes.append(f"{_hms(sb)}-{_hms(sf)} 落在视频两端之外，已跳过")
             continue
+        if any(p0 < b and p1 > a for a, b in getattr(anchor, "scan_blind_ranges", ())):
+            notes.append(f"{_hms(sb)}-{_hms(sf)} 存在时钟识别盲区，按首尾画面时间核对")
         out.append((p0, p1))
         pairs.append((sb, sf))
 

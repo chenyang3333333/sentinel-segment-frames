@@ -700,7 +700,7 @@ class _ClockTask(QRunnable):
                 self.signals.done.emit(
                     self.path,
                     read_clock(self.path, duration, force=self.force, scan=self.scan, fine=self.fine,
-                               persist=self.scan,
+                               persist=self.scan, peers=getattr(self, "peers", ()),
                                on_progress=self._progress))
             except Exception as exc:  # noqa: BLE001
                 self.signals.error.emit(self.path, str(exc))
@@ -9259,6 +9259,7 @@ class MainWindow(ScanReview, QMainWindow):
                 volume_cap=self._rescan_limit if self.settings.performance_mode == "custom" else None,
                 fine=(self._visual_options.mode == "deep" or
                       self._active_set_scan is not None and path == self._active_set_scan.fine_path))
+            task.peers = tuple(self._active_set_scan.files if self._active_set_scan else self.files)
             task.pause_event = self._scan_pause
             task.cancel_event = self._visual_cancel
             task.signals.done.connect(self._on_rescan_clock)
@@ -9346,7 +9347,9 @@ class MainWindow(ScanReview, QMainWindow):
             elif active == "clock" or path in self._track_pending:
                 clock = "时钟 扫描"
             elif data.get("clock_failed"):
-                clock = "时钟 失败"
+                clock = "时钟 部分无法确认" if data.get("anchor") else "时钟 无法确认"
+            elif getattr(data.get("anchor"), "assisted", False):
+                clock = "时钟 辅助校准"
             elif isinstance(data.get("anchor"), ClockAnchor) and (
                     not data["anchor"].scanned or data["anchor"].scan_version != _SCAN_VERSION):
                 clock = "时钟 待扫描"
@@ -9376,7 +9379,8 @@ class MainWindow(ScanReview, QMainWindow):
                 count = len(data.get("visual") or [])
                 if count:
                     item.setText(f"{clock}｜{codec} · 画面 {count}")
-            item.setToolTip(f"{path}\n{clock}｜{codec}{queue_note}\n{engine}".rstrip())
+            detail = getattr(data.get("anchor"), "message", "")
+            item.setToolTip(f"{path}\n{clock}｜{codec}{queue_note}\n{engine}\n{detail}".rstrip())
 
     def _refresh_scan_buttons(self) -> None:
         waiting = self._current_set_work(_SetScan) is not None
@@ -9503,7 +9507,7 @@ class MainWindow(ScanReview, QMainWindow):
             self._apply_current_clock(path, anchor)
         if self._scan_visible():
             self._sync_tracks()
-        if anchor.ok and record["clock_failed"]:
+        if anchor.ok and (record["clock_failed"] or getattr(anchor, "assisted", False)):
             self.log("warn", f"{os.path.basename(path)}：{anchor.message}")
         elif anchor.ok:
             if n and rollbacks:

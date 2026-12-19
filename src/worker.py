@@ -1195,7 +1195,8 @@ class JobWorker(QThread):
         key = (os.path.normcase(os.path.abspath(path)), scan)
         cached, reused = self._warm_cached(
             self._clock_cache, ("clock", key), key,
-            lambda: (read_clock(path, info.duration, scan=scan), False),
+            lambda: (read_clock(path, info.duration, scan=scan,
+                                peers=tuple(getattr(self, "files", ()))), False),
             self._source_cache_limit)
         return cached[0], reused
 
@@ -2326,7 +2327,8 @@ class JobWorker(QThread):
             # 在画面里逐帧找「目标秒」的真实位置，再切
             # 选中主镜头时必须逐帧落点：主镜头是四路的唯一时间基准。
             # 自动模式仍可由用户关闭落点以换取速度。
-            if not selection and (s.land_frames or master):
+            if not selection and (s.land_frames or master or getattr(clock_anchor, "assisted", False)
+                                  or getattr(clock_anchor, "scan_blind_ranges", ())):
                 ranges, _n, clock_pairs = self._land_ranges(
                     path, info, clock_anchor, clock_day0, ranges, clock_pairs, "")
         else:
@@ -3482,6 +3484,9 @@ class JobWorker(QThread):
             raise OsdUnreadableError(
                 f"OSD_UNREADABLE｜画面时间不可读：{anchor.message}。"
                 "已标记并跳过当前文件，继续处理其他镜头。")
+        if getattr(anchor, "scan_blind_ranges", ()):
+            self.log_signal.emit("warn", f"{os.path.basename(path)} 时钟盲区（秒）"
+                                 f"{anchor.scan_blind_ranges[:5]}，继续核对分段首尾")
         if not reused:
             self.log_signal.emit(
                 "info", f"画面时间 {anchor.osd_text_at(0)} → {anchor.osd_text_at(info.duration)}"
